@@ -1,0 +1,13 @@
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+index 8d645cf..828cc3f 100644
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -6588,6 +6588,8 @@ static int w428_rings() {
+ 		int         n = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
+ 		if (n < 0) n = 0;
+ 		if (n > bc5::direct::kComputeRings) n = bc5::direct::kComputeRings;
++		// exp 0443 (tag cr443): kComputeRings is now the backend's compile-time maximum; the device's own count bounds n
++		if (g_dev && n > g_dev->compute_rings()) n = g_dev->compute_rings();
+ #ifndef BC5_LEAN
+ 		std::fprintf(stderr, "[bc5] exp 0428 (tag w428): acb rings %d%s\n", n, n == 0 ? " (off: every acb on the GFX ring)" : " (compute rings, one per guest queue, cross-ring waits kept for the GPU)");
+ #endif

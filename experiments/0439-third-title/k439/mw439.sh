@@ -55,9 +55,22 @@ bash "$K/gate439.sh" > /dev/null 2>&1 || stop "gate439 refuses"
 bash e0439.sh lock "exp0439 mw439$ARM: memory-wall run, bound $BOUND s, until ${MW_UNTIL:-13:30}" > /dev/null 2>&1
 grep -q '^exp0439 ' "$LOCK" || stop "could not take BOX-LOCK"
 bash "$K/memsample439.sh" "$tag" > /dev/null 2>&1 & MS=$!
+# 11-27 night (tag bb439): MW_BB=1 runs the black box beside the run (blackbox.txt, kernel-follow.txt in runs/<tag>, fsynced)
+[ "${MW_BB:-0}" = 1 ] && { mkdir -p "$E/runs/$tag"; BB_PARENT=$$ setsid bash "$K/bb439.sh" "$E/runs/$tag" > /dev/null 2>&1 & }
 trap 'kill "$MS" 2> /dev/null; bash "$E/run0439.sh" collect normal "$tag" > /dev/null 2>&1; bash "$E/e0439.sh" unlock > /dev/null 2>&1' EXIT
 g0=$(gpu_lines); SAVE=$E/save-$tag; mkdir -p "$SAVE" "$E/runs/$tag"
 [ -n "${MW_SAVE_SRC:-}" ] && { cp -a "$MW_SAVE_SRC"/. "$SAVE"/ && chmod -R u+w "$SAVE" || stop "save copy failed"; }
+# 11-27 evening (LESSONS R83): the regular saves go to _SaveData/<title> under the WORKING DIRECTORY, and play439.sh cds to
+# ~/bc5-work (his live folder). The run gets its own: exp 0447's links to ~/bc5-work, a _SaveData that is a copy of the
+# run's save copy, and a derived play439.sh with exactly the cd line changed. MW_DRY=1 prints the paths and starts nothing.
+WD=$E/runs/$tag/wd; mkdir -p "$WD/_SaveData"
+find "$HOME/bc5-work/exp0447/wda-links" -mindepth 1 -maxdepth 1 -type l ! -name _SaveData ! -name '_SaveData-*' -exec cp -P -t "$WD" {} +
+cp -a "$SAVE"/. "$WD/_SaveData"/ || stop "the working directory's save copy failed"
+LA=$E/runs/$tag/play439-mw.sh; sed -e "s#^cd ~/bc5-work\$#cd $WD  \# exp 0439 mw439 (R83): the run's own working directory#" "$K/play439.sh" > "$LA"
+[ "$(diff "$K/play439.sh" "$LA" | grep -c '^>')" = 1 ] && bash -n "$LA" && chmod +x "$LA" || stop "the derived launcher is not one line changed"
+[ ! -L "$WD/_SaveData" ] || stop "the working directory's _SaveData is a link"
+echo "mw439: cwd $WD; save memory $SAVE/<title>/sce_sdmemory (KYTY_BC5_SAVEDATA_DIR); regular saves $WD/_SaveData/<title> (cwd-relative); launcher $LA"
+[ "${MW_DRY:-0}" = 1 ] && { echo "mw439: MW_DRY=1: nothing started"; exit 0; }
 SF=$K/.binary-words.txt; strings -n 6 "$BIN" > "$SF"
 missing=$(for w in $(echo $EXTRA | tr ' ' '
 ' | grep -o '^\(KYTY_\)\?BC5_[A-Z0-9_]*'); do grep -qxF "$w" "$SF" || echo -n "$w "; done)
@@ -66,7 +79,7 @@ echo "mw439: words the binary does not carry: ${missing:-none}"
 # shellcheck disable=SC2086
 systemd-run --user --collect --unit="bc5-0439-$tag" ${MW_SDRUN_P:+-p "$MW_SDRUN_P"} --setenv=MW_DISTROBOX="${MW_DISTROBOX:-0}" --setenv=WAYLAND_DISPLAY="$wl" --setenv=XDG_RUNTIME_DIR="/run/user/$(id -u)" \
     /usr/bin/bash -c 'ulimit -c 0; l=$1; d=$2; shift 2; if [ "${MW_DISTROBOX:-0}" = 1 ]; then exec distrobox enter ubuntu -- env "$@" "$l" "$d"; else exec env "$@" "$l" "$d"; fi' \
-    _ "$K/play439.sh" "$DIR" BC5_GAME_DIR="$DIR" P439_BIN="$BIN" BC5_LEAN="${MW_LEAN:-0}" BC5_LOGS="${MW_LOGS:-1}" PLAY_CAPTURE="${MW_CAPTURE:-1}" WAYLAND_DISPLAY="$wl" KYTY_BC5_SAVEDATA_DIR="$SAVE" $EXTRA > /dev/null 2>&1
+    _ "$LA" "$DIR" BC5_GAME_DIR="$DIR" P439_BIN="$BIN" BC5_LEAN="${MW_LEAN:-0}" BC5_LOGS="${MW_LOGS:-1}" PLAY_CAPTURE="${MW_CAPTURE:-1}" WAYLAND_DISPLAY="$wl" KYTY_BC5_SAVEDATA_DIR="$SAVE" $EXTRA > /dev/null 2>&1
 t=0; while ! pgrep "^kyty_emulator" > /dev/null && [ $t -lt 600 ]; do sleep 0.1; t=$((t + 1)); done
 pgrep "^kyty_emulator" > /dev/null || stop "no emulator within 60 s"
 [ "${MW_ROUTE:-0}" != 1 ] && [ -n "${MW_CMD:-}" ] && echo "$MW_CMD" | tr "|" "

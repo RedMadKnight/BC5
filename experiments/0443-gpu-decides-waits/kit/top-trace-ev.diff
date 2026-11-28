@@ -1,0 +1,31 @@
+--- a/kit/top-trace.sh
++++ b/kit/top-trace.sh
+@@ -5,6 +5,12 @@
+ #   top-trace.sh off       stop, events off, default buffer size back (1408 kb)
+ T=/sys/kernel/tracing
+ EV="gpu_scheduler amdgpu/amdgpu_vm_bo_map amdgpu/amdgpu_vm_bo_unmap amdgpu/amdgpu_cs_ioctl amdgpu/amdgpu_sched_run_job"
++# exp 0443 33.19: what invalidates a userptr and what follows: the re-validation moves, PTE writes without VALID,
++# and the mm events that fire the MMU notifier for anonymous memory (swap-out, migration/compaction, THP collapse)
++EV="$EV amdgpu/amdgpu_bo_move amdgpu/amdgpu_vm_update_ptes vmscan/mm_vmscan_write_folio vmscan/mm_vmscan_writepage"
++EV="$EV migrate/mm_migrate_pages compaction/mm_compaction_migratepages huge_memory/mm_collapse_huge_page"
++# only PTE writes without the VALID bit (AMDGPU_PTE_VALID = bit 0): clears and PRT entries, not every map
++PTEF='!(flags & 1)'
+ case "$1" in
+   on)
+     echo 0 > $T/tracing_on
+@@ -13,6 +19,7 @@
+     for e in $EV; do
+       if [ -e $T/events/$e/enable ]; then echo 1 > $T/events/$e/enable; else echo "no event $e"; fi
+     done
++    [ -e $T/events/amdgpu/amdgpu_vm_update_ptes/filter ] && { echo "$PTEF" > $T/events/amdgpu/amdgpu_vm_update_ptes/filter || echo "filter refused: $PTEF"; }
+     echo 1 > $T/tracing_on
+     echo "trace on: $(cat $T/buffer_size_kb) kb per CPU"
+     ;;
+@@ -30,6 +37,7 @@
+     for e in $EV; do
+       [ -e $T/events/$e/enable ] && echo 0 > $T/events/$e/enable
+     done
++    [ -e $T/events/amdgpu/amdgpu_vm_update_ptes/filter ] && echo 0 > $T/events/amdgpu/amdgpu_vm_update_ptes/filter
+     echo > $T/trace
+     echo 1408 > $T/buffer_size_kb
+     echo 1 > $T/tracing_on

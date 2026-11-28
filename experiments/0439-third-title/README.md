@@ -3124,3 +3124,2421 @@ More starts from the title start (copies of his saves are cp -a, read-only; the 
   - No noise frame in 40 min of WB/WB2, against 3 in 100 min of the old form (RBP, VTP2, WC2; 0 in WC and WF). The
     counts are too small to call, and the ring above says the wait is not the mechanism. So the noise question stays
     open while the tail gain is real.
+
+### fo439: the flip-order catcher (11-25 day, the top session's step 1 of 10:20; F930 a, Q49)
+
+- **What it records** (`k439/mkfo439.py`, after `mkfl439.py`; normal build only; `BC5_0439_FO_CATCH=1`):
+  - one record per flip, kept in a ring of 256;
+  - the jobs: completion and fence items queued at the flip, and whether the job queued last on every ring (GFX and
+    the compute rings) had finished after the flip's drain and after the decompress's drain (`Device::wait_idle(0)`);
+  - the device's submit count at the flip, after each drain, at the post and after the presenter's copy (submits by
+    other threads between the two drains run beside the decompress);
+  - the DCC keys at the flip, and a sample hash of the surface (8,192 words) after the decompress, at the post and
+    after the copy;
+  - the GFX jobs drawing into the buffer while its flip was pending (dc439's per-draw tracker; compute writes are
+    not seen by it);
+  - the vt439 violet count. At the trigger's 100+ the last 64 records are written 8 flips later beside the surface.
+- **FO1** (priv42, normal `81f23b7e`; the old form: no wait-pending, bound 100 ms; Performance, his save copy
+  `fn439-live-p`; 1,205 s; GPU kernel lines 4 -> 4): 17,411 flips; one noise frame caught, count **236**
+  (`frames/vt439-56326.5-236-3840x2160.raw.fo439.txt`, private).
+- **The noise flip** (seq 12602, buffer 3) and the 63 flips before it:
+  - queued items at the flip 0; after the flip's drain (0.50 ms) every ring idle; the decompress done (5.2 ms) with
+    every ring idle again;
+  - between the two drains one submit besides dc439's job, as in every one of the 64 records and in 14,507 of the
+    ride's flips (what it is is not recorded; it does not set the noise flip apart);
+  - the surface hash identical after the decompress, at the post and after the copy;
+  - no GFX job drew into the buffer while its flip was pending.
+  - The one thing that differs from its neighbours: its post came 26.4 ms after the flip (others 4-8 ms). The post
+    comes after the decompress, so it cannot change what the decompress read.
+- **Answer, for this noise frame: nothing ran out of order around the flip.** The frame's work on every ring had
+  finished when the decompress ran, the decompress ran alone, and nothing touched the buffer before the copy. So the
+  noise is already in what the frame left: the data and keys the decompress read did not agree, or the decompress
+  was given the wrong keys.
+- **A defect of FO1's key columns:** they read the registered metadata. For this title the colour target's own
+  DCC_BASE lies 0x28000 lower (dc439's own note). That is the same address dc439's "already plain" test reads.
+  So FO1 cannot say what keys the decompress used. priv43 adds the keys at the CB's DCC_BASE (c00/cff/ccomp) and a
+  count of flips taken as plain while those keys hold picture data. FO2 runs it.
+- Over the whole ride: a ring not idle after the flip's drain in 20 of 17,411 flips; the buffer changed between the
+  decompress and the copy once; GFX draws into a pending buffer 3.
+
+### ctr439: the six counters of the "TIMED OUT" waits (11-25 day, step 4; Q49)
+
+- **Method:** `k439/ctr439.py` walks every PM4 piece of the dumped frame `frames/sr439b-20261125-034116-c0` (sr439b
+  `events.bin`, PIECE records: 201 pieces of 19 submits). It lists each type-3 packet whose body holds a 64-bit address
+  in 0x20000080c0-0x20000082ff. Ring -1 is the title's dcb, rings 0-3 its acbs (compute queues).
+- **What touches them:** only RELEASE_MEM (end-of-pipe writes of the frame number, 0xc6e here) and WAIT_REG_MEM
+  (fn 3, equal, or fn 5, greater-or-equal). No WRITE_DATA, COPY_DATA, ATOMIC_MEM or DMA_DATA; no CPU path.
+  They are cross-queue sync labels between the dcb and the acbs. Some go both ways: the dcb releases 0x2000008100,
+  an acb waits on it, then that acb releases 0x20000080e0, which the dcb waits on.
+- **The labels the FO1 ride's waits timed out on** (all in the 103-dword dcb's IB targets, the soft-CP's replay bound
+  8 ms):
+
+| Label | timed-out waits in FO1 | writer (frame dump) | waiter (frame dump) |
+|---|---|---|---|
+| 0x20000082e0 | 372 | RELEASE_MEM, acb submit 12, compute ring 2 | dcb submit 7, piece 52 |
+| 0x20000080c0 | 125 | RELEASE_MEM, acb submit 12, ring 2 | dcb piece 94 |
+| 0x20000081c0 | 82 | RELEASE_MEM, acb submit 9, ring 3 | dcb piece 94; acb submit 12 |
+| 0x20000080e0 | 19 | RELEASE_MEM, acb submit 12, ring 2 | dcb piece 100 |
+| 0x2000008220 | 6 | RELEASE_MEM, acb submit 9, ring 3 | dcb piece 132 |
+| 0x2000008200 | 1 | RELEASE_MEM, acb submit 12, ring 2 | dcb piece 148 |
+
+- **Why later than the wait:**
+  - The title submits the dcb (submit 7) before the acbs that release these labels (submits 9-15), and those acbs first
+    wait on each other: the writer of 0x20000082e0 waits on 0x20000081c0 from submit 9.
+  - The soft-CP replay that holds the wait runs after the dcb job's fence. When it times out, the label holds the
+    previous frame's value (ref = value + 1). So the dcb's own GPU job had already run past this wait before the
+    compute release for the frame landed.
+  - On the console the GFX command processor stops at this WAIT_REG_MEM until the compute queue's RELEASE_MEM. On
+    BC5 the dcb's work after the wait runs before the compute work it waits for.
+- **Not shown yet:** what the dcb pieces after these waits read from the acbs' output, and whether running them early
+  makes the coloured patches (F933). The frame dump has one frame; the mapping is from it, and the timed-out counts
+  are from FO1's journal.
+
+### Step 3: the colour target 0x5000860000 in the dumped frame (11-25 day)
+
+- The dump's 14,745,600 B (the largest view, 2,560x1,440) is the 2,176x1,224 target in 64-KiB render blocks, 17 x 10 =
+  170 blocks (11,141,120 B), followed by 55 blocks of other data.
+- The 170 blocks of the target are **all zero** at the end of the frame (the 10,653,696-B CB-row dump too). Data
+  begins at block 170, past the target.
+- So an end-of-frame dump cannot name the first pass carrying the patches in this target: it is reused or cleared
+  later in the frame. That needs the per-pass dump (`BC5_0439_PASS_DUMP`) in Performance gameplay while the patches
+  show, which runs after steps 1 and 2.
+
+#### FO2: the keys at the target's own DCC_BASE (priv43, normal `561f4888`; 10:56-11:16, the old form, Performance, 1,200 s; GPU kernel lines 4 -> 4)
+
+- 21,441 flips; one noise frame, count **231** (`frames/vt439-57166.5-231-3840x2160.raw.fo439.txt`).
+- The keys now come from the colour target's own DCC_BASE (registered metadata - 0x28000, confirmed in every record).
+  At the flip: about 7,400 keys 0x00, 23,000-25,500 0xFF and 96,700-99,000 picture data.
+- After a working decompress the only keys that are not 0xFF are the 0x00 ones (7,424, in 63 of the 64 records). The
+  decompress turns every picture-data key into 0xFF.
+- **The noise flip (seq 3006, buffer 3):** queued items 0, every ring idle after the flip's drain (0.97 ms), the
+  decompress job finished (2.52 ms, inside the others' 2.4-5.0 ms), every ring idle after it, the hash unchanged to the
+  copy, no draw into the pending buffer. **After the decompress 104,641 keys were still not 0xFF: exactly the 7,424
+  0x00 keys plus the 97,217 picture-data keys it found.** The job ran and completed, and changed no key.
+- Both noise flips (FO1, FO2) had a late post: 26.4 and 73.6 ms after the flip against 4-10 ms for the others. The
+  post comes after the decompress, so this is a companion of the frame, not its cause, as far as these records show.
+- **Answer to step 1, in one sentence: nothing ran out of order. The frame's work on every ring had finished, and
+  the decompress ran alone and completed, but in the noise frame it changed no DCC key. So the present read a
+  still-compressed surface as plain.**
+- Next (priv44, FO3): the CB block dc439 built each decompress from (CB_COLOR0 words, the EXT words, ATTRIB2/3,
+  CB_DCC_CONTROL, MRT) per record, and a count and record dump of decompresses that left the keys compressed. Those
+  flips can then be compared with the working ones, visible or not.
+
+#### FO3: the CB block of a decompress that changed no key (priv44, normal `9014193a`; 11:21-, the old form, Performance)
+
+- The new count fired 4 s into the run (the title's start), at flip 67 (buffer 2): after the decompress 128,342 keys not
+  0xFF = the 7,424 0x00 keys + all 120,918 picture-data keys it found. The flips before and after it, on both
+  buffers, left only the 7,424 (`frames/fo439-noeffect-67.txt`).
+- **The CB block it was built from is identical, word for word, to the block of every working decompress of buffer
+  2 in the record**: BASE 0x5005160000, INFO 0x10008024, DCC_CONTROL 0x00080208, DCC_BASE 0x5007140000, ATTRIB2
+  0x03bfc86f, ATTRIB3 0x4dc6c000, CB_DCC_CONTROL 0x10, MRT 0. Its job ran alone on idle rings, took 0.81 ms (others
+  0.93-1.02), and the keys stayed as they were at the post and after the copy.
+- So the decompress IB is the same every time and the GPU ran it to completion; in this flip its draw changed no
+  block. Whatever decides that is GPU-side state the IB does not set. Candidates, none tested:
+  - predication or COND_EXEC state left on the GFX ring by the title's last dcb (the cs439 count has CLEAR_STATE pops
+    inside COND_EXEC);
+  - the state-stack push/pop around the draw restoring or missing a register that disables the draw (a scissor, a
+    target mask, CB_COLOR_CONTROL);
+  - the draw skipped for another reason the job's fence cannot show.
+- FO3's whole ride (1,200 s, 18,948 flips): 2 decompresses changed no key, flip 67 (at the start, no violet) and
+  **flip 3488, the ride's one noise frame (count 224, `frames/vt439-58666.5-224-3840x2160.raw.fo439.txt`): after it
+  94,856 keys not 0xFF = 7,424 + all 87,432 picture-data keys.** Its post came late again (37.1 ms).
+- **So the two noise frames measured with the target's own keys (FO2, FO3) are both decompresses that changed no key,
+  and FO3's other such decompress is the only other one in 19,000 flips.**
+- Predication is ruled out as the cause: the dumped frame has no SET_PREDICATION and no predicated packet, and only
+  three COND_EXECs local to its dcb.
+- Next (priv45, FR1, diagnosis only): `BC5_0439_FO_RETRY=1` submits the same IB once more when a decompress changed no
+  key, and reads the keys again. If the second run works, the cause is GPU state left from before the job; if it also
+  fails, the cause is in the surface or the IB. It hides the frame it measures and is not a fix.
+
+#### FR1: the same decompress run twice (priv45, normal `5e19be99`; 11:46-12:06, the old form, Performance, 1,200 s; GPU kernel lines 4 -> 4)
+
+- `BC5_0439_FO_RETRY=1` (diagnosis): a decompress that changed no key is submitted once more, the same IB, and the keys
+  read again.
+- 20,003 flips; the largest violet count 19 (no visible noise frame). 7 decompresses changed no key, all at the title's
+  start (flips 55-61, both buffers, about 128,350 keys not 0xFF each), none later.
+- **The second run changed no key either, 7 of 7** (it completed every time).
+- **Reading:** it is not GPU state left by the job before. The same IB on idle rings does nothing to these keys twice in
+  a row, while it works on the same buffer a few flips later with the same CB block. What differs in those flips is the
+  surface itself, or what the GPU sees of it.
+- Candidates, untested: the GPU's view of the target's data or metadata pages differing from the CPU's in those
+  flips (a mapping not yet current), or keys whose values the decompress treats as already decompressed.
+- priv46 (v5) adds the surface hash before the decompress. A no-effect flip then also says whether the data changed
+  while the keys did not.
+
+### fw439: the 2-s wait-pending form as a launcher candidate (11-25 day, the top session's step 2)
+
+- **Build priv46** (normal `1fc39786`, lean built with it): priv41's fl439 code (the candidate's
+  `BC5_0439_FLIP_WAIT_PENDING` and `BC5_0439_FLIP_WAIT_MS`) plus the fo439 catcher v5, which is compiled in and off.
+  Lean has no catcher code (no fo439 strings).
+- **The words** (arms YQ/YP/YR/YE/YD): the live launcher's (`t3-test-fl.sh`: the slot's base minus EAGER_GPU_WRITE,
+  NO_MERGE, VA_DEFER and GUARD_LEDGER, plus PASS_CONTEXT_CONTROL and FLIP_LABEL_PIECES) plus `BC5_0439_FLIP_WAIT_PENDING=1`
+  and `BC5_0439_FLIP_WAIT_MS=2000`.
+  - The catcher is armed in all of them (`BC5_0439_FO_CATCH=1`, `BC5_0439_FL_CATCH=1`, the trigger from 60 s at 10).
+  - `FO_RETRY` is off.
+- **The films** (title starts, no keys, 180 s, a shot every 1-2 s; `k439/fw439film.py`: mean row / column luma step in
+  the game window, shots t2-t20; the noise read 34-43 / 13-16 in vz439i):
+
+| Start | max row / column step, t2-t20 | Film | Decompresses that changed no key |
+|---|---|---|---|
+| Quality (YQ) | 1.40 / 1.22 | clean | 0 |
+| Performance (YP) | 1.50 / 1.29 | clean | 1 (flip 64, buffer 3) |
+| Ray Tracing (YR) | 1.53 / 1.32 | clean | 0 |
+| empty start (YE) | 1.53 / 1.29 | clean | 1 (flip 62, buffer 3) |
+
+- **v5 on those two flips:** the surface's data hash was unchanged by the decompress, like the keys. As the CPU sees
+  it, the draw wrote nothing at all.
+  - Both are in the two 3840x2160, 60-fps starts, at flips 62-64. FR1's seven were at flips 55-61 and FO3's first at 67.
+  - A single frame there is not visible in the 1-2-s shots.
+- GPU kernel lines 4 -> 4 over the four starts.
+- **YD1, the 20-min ride** (his live save copy `fn439-live-1124`, Ray Tracing; the route; guard at 1,200 MB or IO full
+  > 1.5 below 2 GB available): the guard ended it at 1,093 s (MemAvailable 1,976 MiB, IO full avg10 3.67).
+  - 16,724 flip-label waits, 2 passed with the flip pending, **0 ended by the bound** (fix on).
+  - Frames from 60 s (journal frame profile): median 66.5, p99 92.6, p99.9 148.1, longest 1,244 ms, 54 over 100 ms.
+    This is the Ray Tracing save, so it is not comparable with WB/WC's Performance rides.
+  - GPU kernel lines 4 -> 4.
+  - **One noise frame, count 330** (`frames/vt439-63046.5-330-3840x2160.raw.fo439.txt`). It is flip 10140, again a
+    decompress that changed neither keys nor data (126,469 keys not 0xFF = 7,424 + 119,045), with a late post (61.8 ms).
+    The two others in the run were at flips 51-52, the start.
+  - **So the wait-pending form does not remove the noise frames.** It cannot: they come from the decompress that does
+    nothing, not from a wait. Its gain is the frame tail and no bound endings.
+- **Lean A/B (R74)**, 12:44-13:22, same boot, GPU kernel lines 4 -> 4:
+  - Arms:
+    - ZA = priv46's lean `524d100b` with the candidate's words;
+    - ZB = priv35's lean `2d08049d` with the live launcher's words.
+  - Both are private builds made by the same method. His live save copy, no keys, 300 s each, MangoHud read from 150 s
+    (after the pacing switch, F932). The order was ZB0 (warm-up), ZA1, ZB1, ZB2, ZA2, ZA3, ZB3.
+
+| Arm | flips/s from 150 s | median / p99 / max frame | share of 66-ms frames |
+|---|---|---|---|
+| ZB0 (warm-up) | 17.21 | 66.65 / 67.00 / 100.1 ms | 74 % |
+| ZA1 | 17.25 | 66.65 / 67.02 / 100.3 ms | 74 % |
+| ZB1 | 17.26 | 66.64 / 67.01 / 713.2 ms | 73 % |
+| ZB2 | 17.53 | 66.64 / 67.00 / 100.1 ms | 71 % |
+| ZA2 | 17.09 | 66.65 / 66.98 / 100.2 ms | 75 % |
+| ZA3 | 16.89 | 66.65 / 67.11 / 100.3 ms | 77 % |
+| ZB3 | 17.47 | 66.64 / 67.00 / 67.3 ms | 72 % |
+
+  - **Measured:**
+    - The candidate is 16.89-17.25 flips/s, the live form 17.26-17.53: about 2 % lower, and the three pairs do not
+      overlap.
+    - The difference is the share of frames in the 66-ms state (74-77 % against 71-73 %). The frame times within each
+      state are the same.
+  - **Not separated:** whether this is the wait-pending rule holding a frame back while its buffer's flip is pending
+    (the console's own behaviour), or the drift between runs. ZB's own spread is 0.27 flips/s, the gap 0.34.
+- **The candidate launcher** `k439/t3-test-fw.sh` (md5 db4b9d5a, NOT live): t3-test-fl.sh's content on priv46 normal
+  `1fc39786` with `BC5_0439_FLIP_WAIT_PENDING=1 BC5_0439_FLIP_WAIT_MS=2000`. DRY on the box: every word carried by the
+  binary, host libraries ok, gate admitted.
+
+### fl439x: the third title's fakelib/ modules against the copies BC5's re-creations were written from (11-25 day, the maintainer's rule change)
+
+- **The rule** (the maintainer, 11-25): a game's `fakelib/` holds system libraries modified for that game, and a game
+  that brings its own must use them. Until now BC5 treated `fakelib/` as a pack: `find_game_copy` checks only the
+  root and `sce_module(s)/`, so BC5 loaded its own re-creations of libSceAgc, libSceAgcDriver and libScePsml.
+- **Which copies the re-creations were described from:** the files in the private `reimpl-agc-psml/bin/`, md5
+  ca1e6fbe / 84836a01 / 817f6df6. They are `~/bc5-data/sysmodules-pack` (dated 10-09), which is the first title's `fakelib/`.
+  The third title's `fakelib/` holds 0dced71f / b2a41370 / c534dc41.
+- **How they differ** (private tools in `bc5-private/fakelib-0439/`: SELF -> ELF with the reimpl session's
+  `selfelf.py`, then segment, byte and export comparisons):
+  - The same layout: five load segments at the same addresses and sizes in each module.
+  - Read-only data and the large data segment are byte-identical.
+  - The code segment differs in 6 bytes per module, one PLT stub each:
+    - the first title's copy replaces the stub's indirect jump through the GOT with a direct jump into the module's own code;
+    - the third title's copy has the plain stub;
+    - the imports concerned are libSceLibcInternal `memset` (libSceAgc), libkernel `close` (libSceAgcDriver) and
+      libSceLibcInternal `log2f` (libScePsml).
+  - The small relocated-data segment differs in 2-69 bytes, and the dynamic-link data in 23-89.
+  - Exports: libSceAgc 257 in the title's copy against 258, libSceAgcDriver 176 against 177, libScePsml 69 against 92.
+    No export is in the title's copy that the first title's lacks.
+  - The exports both share have the same code (calls and RIP-relative operands masked): libSceAgc 248, libSceAgcDriver
+    173, libScePsml 41 compared, none different.
+  - Six NID strings of exports missing from the title's copies are in the title's `eboot.bin`. Which library the
+    eboot imports them from is not resolved yet.
+- **SDK version:** all copies carry the same module parameter block (magic 0x3c13f4bf; the words 0x00000003
+  0x09040001 0x04000031), so all are one SDK build. The SELF extension's firmware field is 0 in all of them.
+- **A third set on the box, `fakelib orig/`** (1370d4ef / 83829af4 / f2281e5d, beside `eboot.bin orig` and
+  `sce_module orig`; what produced the "orig" copies is not recorded here):
+  - It differs from the current `fakelib/` in 3 bytes per module: one symbol-table entry.
+  - `fakelib orig/` exports one more function per module: tU5e3f9gSiU in libSceAgc and in libScePsml, yu17wG8L5FI in
+    libSceAgcDriver, each at an address 0x10 below the internal target of the first title's patched PLT stub.
+  - The current `fakelib/` has that export removed.
+  - So the three sets differ only in how one helper per module is exposed:
+    - `fakelib orig` exports it;
+    - the current `fakelib` hides it;
+    - the first title's set calls it directly from the `memset` / `close` / `log2f` PLT stub.
+  - The second title has no `fakelib/` on the box or the NAS (checked `~/bc5-data`, `~/bc5-work` and
+    `/var/mnt/nas-bc5`). Its launcher unsets the pack variable.
+- **Reading:** the third title's modules are the same build as the copies our re-creations describe, with one PLT
+  stub and the export tables different. Whether those differences are the game's own changes or another firmware's
+  packaging is not determined. A difference in the code our re-creations describe is ruled out for every shared
+  export.
+- So if the title behaves differently on its own copies, the cause is what the re-creations do differently from
+  the original modules, not this pair of copies. That is what the runs on the title's own modules test:
+  `BC5_REIMPL_AGC=0`, `BC5_REIMPL_AGCDRIVER=0`, `BC5_REIMPL_PSML=0`, with the pack variable already pointing at its
+  `fakelib/` (as in every launcher and slot run). No code change is needed for that.
+
+#### The title on its own modules (priv47, normal `173552cd`, fo439 v6; 15:00-15:07, GPU kernel lines 4 -> 4)
+
+- **Words:** FO's (the old form) with the catcher, plus `BC5_REIMPL_AGC=0`, `BC5_REIMPL_AGCDRIVER=0` and
+  `BC5_REIMPL_PSML=0`. The host logged all three as "opted out (=0): module pack or host HLE". The pack variable names
+  the title's `fakelib/`, so the title ran on its own libSceAgc, libSceAgcDriver and libScePsml.
+- **OP** (a title start from the Performance memory, 185 s) and **OE** (an empty start, 185 s): both ran, 0 GPU lines.
+- **The decompress that changes nothing happens on the title's own modules too:** OP flip 56 (buffer 3), 128,365 keys
+  not 0xFF = all 120,941 picture-data keys left, data unchanged. OE had none. So it does not come from BC5's
+  re-creations.
+- **v6 on that flip:** the GPU mapping list was the same object before and after the job, and the surface's data
+  start, data end and keys all lay in a mapping before and after (coverage 7 / 7). So a remap under the job is ruled
+  out for this flip. The list changes during the job in most flips (321 of OP's, 398 of OE's) with no effect, so a
+  changed list alone is harmless.
+- **The films on the title's own modules** (t2-t20 shots): OP 1.46 / 1.24, OE 1.40 / 1.18, both clean, as on the
+  re-creations with vlon439 (vz439i, fw439).
+- **OD1, the 20-min Performance ride on the title's own modules** (his save with the Performance memory, the route;
+  15:09-15:27; GPU kernel lines 4 -> 4):
+  - The guard ended it at 1,005 s: MemAvailable 1,855 MiB, IO full avg10 4.48.
+  - 16,230 flips. Frames from 60 s: median 65.5, p99 89.6, p99.9 145.6, longest 1,719 ms, 56 over 100 ms (WC2, the
+    same words on the re-creations: 63.6 / 94.5 / 158.2 / 2,562 / 102).
+  - 8 decompresses that changed nothing, all at the start:
+    - flip 5, a cleared surface;
+    - flips 60-66, both buffers in turn, as FR1's 55-61 on the re-creations.
+  - No noise frame (largest violet count 22). The re-creation rides had 0-1 each, so one ride cannot separate the two.
+  - Flip-label waits 16,252, 3 ended by the 100-ms bound (the old form).
+
+#### Step 3, the per-pass census in Performance gameplay (PV1, priv47; 15:27-15:30, GPU kernel lines 4 -> 4)
+
+- Words: the slot's base with `BC5_0439_PASS_DUMP`, `BC5_0439_PASS_AT=90` and a budget cap of 1,024 MiB. His save
+  with the Performance memory, the route, 150 s.
+- The census armed at 90 s:
+  - a survey frame of 3,032 incarnations in 20 submits, 3,413 surfaces;
+  - copy frames A (1,479 incarnations) and B (741), all placed, 888 MB each;
+  - both display pictures saved; 68 MB on disk (`passes/sr439c-20261125-152924-a1-{A,B}`, private).
+- **Both pictures are clean: no violet patches on the ground or the grass.** So this capture cannot name the first
+  pass with the patches. They are intermittent (the trigger counts 10-20 of 4,096 in most rides, and the earlier
+  sightings came in single frames).
+- What would name it: the census armed by the violet trigger itself (vt439 arming sr439c instead of sr439b), so that
+  the copied frame is one that shows the patches. That is a code change, not built.
+
+#### Own modules against BC5's, same build and words (priv47 `173552cd`; the top session's order of 11-25 ~15:30)
+
+- **OCD1** (BC5's three re-creations, 15:32-15:52) against **OD1** (the title's own three modules, 15:09-15:27): the same
+  build, words, save (his save with the Performance memory) and route; the catcher and both triggers armed.
+  `k439/om439sum.sh` reads the capture's journal.
+
+| | OD1, own modules | OCD1, BC5's |
+|---|---|---|
+| length | 1,005 s (guard: IO full 4.48 below 2 GB) | 1,204 s (the bound) |
+| flips | 16,230 (16.2/s) | 21,429 (17.9/s) |
+| frames from 60 s: median / p99 / p99.9 / longest | 65.5 / 89.6 / 145.6 / 1,719 ms | 56.2 / 78.9 / 118.3 / 1,772 ms |
+| frames over 100 ms | 56 | 36 |
+| counter waits "TIMED OUT", 60-600 s | 1,764 (196/min) | 880 (98/min) |
+| noise frames (trigger 100+) | 0 | 1 (count 235, flip 7596) |
+| decompresses that changed nothing | 8 (start: flip 5, flips 60-66) | 2 (flip 65 at the start; flip 7596) |
+| rainbow trigger (counts of 10+, written samples) | 4 samples, largest 13 | 8 samples, largest 23 (the noise frame aside) |
+| flip-label bound endings (the old form) | 3 | 3 |
+| lowest MemAvailable | 1,763 MiB | 1,869 MiB |
+| GPU kernel lines | 4 -> 4 | 4 -> 4 |
+
+- **The control's noise frame** (flip 7596, buffer 3) is again a decompress that changed nothing: 102,104 keys not
+  0xFF = 7,424 + 94,680. The mapping list was unchanged during the job, coverage 7 / 7.
+- **Measured, one ride each:** on its own modules the title ran slower and its counter waits timed out twice as often
+  per minute. Both rides used the same save and route, OD1 first. The lean A/B's drift between runs today was about
+  0.3 flips/s; this gap is 1.7. Not yet repeated in alternating order.
+- The soft-cp journal stops after 2,000 lines (`BC5_0439_SOFT_LINES`). Hence the 60-600 s window for the rate.
+- Running now: each module alone (OA = own libSceAgc, OR = own libSceAgcDriver, OS = own libScePsml), a title start
+  each, then a 20-min ride each.
+- **Each module alone, first series** (15:53-16:05; GPU kernel lines 4 -> 4):
+  - **Own libSceAgcDriver with BC5's libSceAgc (ORP, ORD1): does not start.** The emulator ends after 1 s with exit
+    65. BC5's re-created libSceAgc logs "unable to get Dmem", then an access violation (a read of address 0) in
+    KytyPlus's runtime linker. The re-created libSceAgc depends on its own re-created driver, so the driver cannot be
+    swapped alone. Log: `k439/raw/ord1-play-last.log` on the box.
+  - **Own libSceAgc with BC5's driver (OAP, OAD1)** and **own libScePsml (OSP, OSD1)** start and play, but the guard
+    ended all four runs within 97-185 s:
+    - OAD1 and OSP: IO full avg10 above 1.5 while MemAvailable was just under 2 GB, during loading;
+    - OSD1: MemAvailable 1,128 MB at 97 s, under the 1,200-MB floor. The memory sampler shows the same GTT path as
+      the control (10.8 GB at 85 s), so it is one low reading, not a module's footprint.
+  - A slot defect: the start arms (`??P`) were matched by a `?P*` pattern and ran as short rides from the save
+    instead of title starts. Fixed; their films are rerun.
+  - The decompresses that change nothing appeared in each start burst again (flips 55-66).
+- **Rerun** (16:05-): OAP2 and OSP2 films, then OAD2 and OSD2 20-min rides, with the guard's IO limit at 3.0 (the
+  1,200-MB floor unchanged).
+- **The rerun** (16:05-16:38, IO limit 3.0; GPU kernel lines 4 -> 4):
+  - **OAP2, own libSceAgc with BC5's driver and libScePsml, title start:** the film is clean (t2-t20: 1.27 / 1.09).
+    **Then the title stopped: the last flip at 21 s**, a black screen to 180 s, memory never filled (8.7 GB available),
+    no fault and no GPU line. A hang after the film with this mix, one run. The rides from the save with the same mix
+    (OAD1, OAD2) ran.
+  - **OSP2, own libScePsml, title start:** the film is clean (1.54 / 1.32); the title went on (shots at 170-180 s:
+    1.70 / 1.87).
+  - **OAD2, own libSceAgc, ride:** 1,204 s (the bound). 20,446 flips. Median 60.3, p99 84.0, p99.9 124.7, longest 1,849
+    ms, 37 over 100 ms. 5 decompresses that changed nothing, no noise frame, rainbow samples up to 17.
+  - **OSD2, own libScePsml, ride:** the guard ended it at 330 s (IO full 3.92, MemAvailable 1,795 MiB). 6,287 flips.
+    3 decompresses that changed nothing, all at the start. No noise frame.
+- **The same window for all rides (60-330 s of each journal):**
+
+| Ride | modules | counter waits TIMED OUT | frames: median / p99 |
+|---|---|---|---|
+| OCD1 | BC5's three | 570 (127/min) | 57.5 / 82.4 ms |
+| OD1 | the title's three | 1,171 (260/min) | 63.9 / 88.5 ms |
+| OAD2 | own libSceAgc, BC5's driver and libScePsml | 1,090 (242/min) | 60.6 / 88.3 ms |
+| OSD2 | own libScePsml, BC5's libSceAgc pair | 1,390 (309/min) | 64.6 / 102.2 ms |
+
+- **Reading, one ride each:**
+  - Every ride with any of the title's own modules has about twice the timed-out counter waits of the one control
+    ride, and a slower median.
+  - Own libScePsml (the PS5 Pro upscaler's library) raises them as much as own libSceAgc. Whether this title calls
+    libScePsml in the frame on this box is not measured. So the control ride may be the outlier rather than the
+    modules.
+  - A second control ride (OCD2) runs now to measure BC5's own spread.
+- **OCD2, the second control** (BC5's three, 16:39-16:46; the guard ended it at 442 s: IO full 4.41, MemAvailable
+  1,595 MiB; GPU kernel lines 4 -> 4): over 60-330 s, **1,247 counter waits TIMED OUT (277/min)**, frames median 60.3
+  and p99 100.1 ms. 8,075 flips. One decompress that changed nothing (flip 63, the start). No noise frame; rainbow
+  samples up to 15.
+- **So the first control was the outlier.** BC5's modules give 127-277 timed-out waits per minute and a 57.5-60.3 ms
+  median in this window. The rides on the title's own modules give 242-309/min and 60.6-64.6 ms, inside that spread.
+  **No difference between the title's own modules and BC5's re-creations is measured** in film, noise frames, rainbow
+  counts, counter waits, frame times, memory or GPU lines. The one difference seen: own libSceAgc with BC5's driver
+  hung once after the film at a title start (OAP2), and own libSceAgcDriver with BC5's libSceAgc does not start.
+
+### xq439: the GFX dcb running ahead of the acbs it waits for (11-25 evening, the top session's order; ctr439's follow-up)
+
+#### (a) Measured: what the dcb reads early, and how often
+
+- **How BC5 handles these waits today** (be/src/policy.cpp, `self_waits_only`):
+  - A WAIT_REG_MEM on a memory label that no packet of the same IB writes is dropped from the GPU stream. The GFX CP
+    never stops there.
+  - After the dcb's job has completed, the soft CP replays the buffer's CPU-side packets and polls the label, with
+    the 8-ms bound (`BC5_DIRECT_SOFT_WAIT_MS`).
+  - A "TIMED OUT" line therefore means the dcb's whole GPU job, every draw after the wait included, had finished
+    before the acb's RELEASE_MEM landed.
+- **What the draws after each wait bind** that the waited-for acb binds before its release (`k439/ctr439b.py` on
+  the dumped frame sr439b-20261125-034116-c0; ops' bound descriptors, "v", with reads and writes not told apart):
+
+| dcb wait (piece) | writer | acb ops before its release | surfaces both bind | nearest: first dcb use after the wait |
+|---|---|---|---|---|
+| 0x20000082e0 (52) | acb submit 12, ring 2 | 3 | 0 | - |
+| 0x20000081c0 (94) | acb submit 9, ring 3 | 51 | 30 | a 64x64 image 2 ops after; 2048x2048 / 512x512 f16 images (47 acb ops each) 106 ops after |
+| 0x20000080c0 (94) | acb submit 12, ring 2 | 88 | 6 | three 1408x1408 f16 images, 151 ops after |
+| 0x20000080e0 (100) | acb submit 12, ring 2 | 90 | 7 | the same 1408x1408 images, 67 ops after |
+| 0x2000008220 (132) | acb submit 9, ring 3 | 51 | 21 | 2816x2816 / 81x16 images 9 ops after; 256x144 r11g11b10f 82 ops after |
+| 0x20000082c0 (133) | acb submit 12, ring 2 | 110 | 10 | **2176x1224 images (render size: f32 0x5002870000, 0x5004850000, sRGB u8x4 0x5052bd0000) 1-7 ops after** |
+| 0x2000008200 (148) | acb submit 12, ring 2 | 93 | 10 | the 2176x1224 f32 image, the next op |
+
+- **How often** (OCD1, BC5's modules, 21,429 flips, journal under its line cap): waits that found the label still
+  one frame behind after the dcb's job:
+  - 0x20000082e0: 6.0 per 100 frames;
+  - 0x20000081c0: 1.2;
+  - 0x20000080c0: 1.0;
+  - 0x20000080e0: 0.2;
+  - the others under 0.1;
+  - about 8.5 per 100 frames in all.
+  - These are only the certain cases. A replay that found the label written within its 8 ms is not journaled, though
+    there too the dcb's job had finished first. The true rate of a dcb running past its wait is higher, up to every
+    frame.
+- **Reading:** the title's GFX work after these waits reads images that its compute queues produce, render-sized
+  ones among them, and on BC5 it can do so before they are complete. That is a candidate for the coloured patches
+  (F933), not yet linked to them.
+
+#### (b) The faithful form: what it needs, and where it can deadlock (design; not built yet)
+
+- **On the console:**
+  - The GFX CP stops at the WAIT_REG_MEM until the compute queue's RELEASE_MEM writes the label, with no bound.
+  - The compute queues run beside it, and one queue's acb stops only its own queue.
+  - The title's pattern is a ping-pong:
+    - the dcb releases 0x2000008100 (piece 11);
+    - acb submit 12 waits on 0x2000008100, then releases 0x20000080e0;
+    - the dcb waits on 0x20000080e0 (piece 100).
+  - So neither side may be held back until the other has finished.
+- **Why the existing forms cannot do it:**
+  - The title submits the dcb and then the acbs from one thread (submit 7, then 9-17), so a hold inside the dcb's
+    submit call (ph439) can only end at its bound: the writer is submitted after the call returns.
+  - Mode 3 (keep a wait whose writer is already submitted) kept none of them for the same reason.
+  - Mode 2 (keep every piece wait on the GPU) deadlocked the GPU twice (F917). An acb's head-of-line wait on a kernel
+    compute ring stopped the releasers queued behind it on the same ring.
+- **The form that can match the console:**
+  1. Keep the dcb's cross-queue waits in its GPU stream (no drop, no CPU replay bound): the GFX ring stops there.
+  2. Keep each acb's waits on the dcb's labels on the GPU too, instead of holding the acb on the host (arm c,
+     `BC5_0439_SERIAL=c`, holds it until the GFX job completes, which with step 1 would wait for the GFX job that
+     waits for this acb). Both sides are then submitted at once and meet on the GPU, as on the console.
+  3. One kernel compute ring per guest compute queue, never shared and never re-picked (`BC5_0439_RING_BIND`,
+     exp 0444). A wait then stops only its own queue, as on the console.
+- **Where it can still deadlock:**
+  - **Two guest queues on one kernel ring.** Head-of-line blocking that the console does not have (F917's pattern).
+    It needs as many fixed kernel rings as the title's busy compute queues: 4 in the dumped frame (rings 0-3). It
+    must be checked per run (the binding journaled, any sharing counted).
+  - **A writer that is never submitted.** This holds a ring until the kernel's 10-s job timeout and a GPU reset. On
+    the console the same frame would hang too, unless the writer is the CPU or a later frame. In the dumped frame one
+    dcb wait (0x2000008160, piece 146, ref 0) has no acb release in the frame; it is met by memory (ref 0) or written
+    by the CPU. Such waits must stay with today's handling.
+  - **A deadlock only BC5 can make.** The label's writer is held on the host by any other mechanism (ACB_SPLIT_LATE,
+    ho430's F16/F18 holds, the flip's drain on the game thread). Each one must be checked to let a job go that a
+    GPU-side wait needs.
+- **The safety a test build needs** (CLAUDE.md: GPU submission can hang the machine):
+  - The kept waits apply only to labels in the frame's cross-queue table (the six-plus labels above, recognised by a
+    writer RELEASE_MEM seen in an acb of the same frame or the last one).
+  - A watchdog on the host: if a kept wait's label is not written within 2 s, it is logged and the run stopped,
+    before the kernel's 10-s timeout. There is no GPU-side bound.
+  - The run stops on the first GPU kernel line.
+- **Not built yet.** It changes three mechanisms at once (the filter's wait drop, arm c's acb hold, the ring
+  binding), and its known failure mode is a GPU reset. I am asking the top session before building it.
+
+#### (b) Built: priv48 with three switches (`k439/mkxq439.py`, the top session's GO of 11-25 evening)
+
+- **The switches** (each off unless "1"):
+  - `BC5_0439_XQ_GFX`: a GFX buffer's memory WAIT_REG_MEM stays in its GPU stream, root and chained pieces.
+  - `BC5_0439_XQ_ACB`: the same for an acb on a compute ring, with no host hold of the acb.
+  - `BC5_0439_XQ_RING`: a guest compute queue keeps the ring of its jobs in flight, else takes a ring with no other
+    queue's jobs in flight. Two queues' jobs in flight on one ring is "sharing" and stops the run. It needs the job
+    record, `BC5_0439_RR_RECORD=1`, so it is normal build only.
+  - The rule has no label table: every memory wait whose label is GPU-mapped stays on the GPU. Host flip labels and
+    unmapped labels keep today's CPU handling. An unmapped address cannot be given to the GPU at all (a VM fault).
+- **The test watchdog** (normal build; a test safety and recorder, not part of the fix):
+  - Every 100 ms it looks at the job record. For a job in flight 2 s it logs the job, every memory wait of its root
+    and pieces with label, reference and value, each ring's head job and the queue -> ring binding.
+  - It then releases each unmet wait by a CPU write of a value that meets it, so the GPU job ends before the kernel's
+    10-s timeout, and stops the run (exit 89).
+- **The host holds (item 6), read in the code before the first run, and what each does with the switches on:**
+  - `submit_split`'s root path: ho430 `at_wait` (F10, the F2 cycle check, the F4 kernel dependency, the F16/F18
+    50-ms holds), the split-late poll (`BC5_DIRECT_ACB_SPLIT_LATE`, 8 ms), the split, the CPU serve.
+    - With XQ_GFX / XQ_ACB a kept wait leaves before all of them, so none of them holds a writer a kept wait needs.
+    - F4 would make the waiter's whole job depend on the writer job in the kernel, and with a GPU-side wait in that
+      writer it is a deadlock. Skipping it is required.
+  - The ring thread's acb gate (`acb_ready` / `acb_wait_unready`): it holds an acb's tail until its wait is met. With
+    XQ_ACB a kept label lets the acb go whole.
+  - Arms c and d (`BC5_0439_SERIAL`): arm c holds an acb until in-flight GFX work completes, which with XQ_GFX is the
+    work that waits for this acb. Skipped for compute-ring acbs with XQ_ACB.
+  - **Holds left as they are, which can still hold a writer:**
+    - **The flip's drain** (`dc439_flip`, on the game thread): it waits for every queued job. A GFX job waiting on
+      the GPU for an acb the title submits only after the flip would deadlock it. The watchdog would show it at 2 s.
+    - **The 24-fence cap before a submit** (experiment 0045): the game thread waits while 24 jobs are in flight. Jobs
+      blocked on the GPU could fill it before the writer is submitted.
+    - **The chain** (ADR 0010): a thread's held buffers are submitted at its flush points, so a writer in a held
+      chain reaches a ring later. Not a deadlock unless the flush depends on the waiter (the drain flushes).
+    - The ph439 dcb hold acts only with `BC5_0439_PIECE_WAITS=3`, the rb439 ring rule only with
+      `BC5_0439_RING_BIND`/`RING_FREE`. Neither is set.
+- **The slot:** `slot439cs.sh` CS_XQ=1 builds it, after fo439. The arms are QT/QS/QR (the switches, CS_XQW, by default
+  all three) and ZT/ZS/ZR (the control). T is a title start from the Performance memory, S a 5-min ride, R a 20-min
+  ride, all with the catcher, both triggers and the job record.
+- **Build priv48:** normal `c25feac0`; lean built too, with warnings 31 against 30 (one new warning, not yet read);
+  shared state unchanged.
+- **QT1, the first run** (a title start from the Performance memory, all three switches; 17:15; GPU kernel lines
+  4 -> 4): **stopped by the ring rule at 8 s**, before the film.
+  - The switches were read as on.
+  - The ring rule bound queues 0-15 one after another, 16 guest compute queues with jobs in flight within the first
+    seconds.
+  - Then queue 0 met ring 0 holding jobs of queue 16: "two guest queues with jobs in flight on one ring", the stop
+    (exit 89).
+  - The watchdog released nothing: no job was in flight for 2 s.
+  - No TIMED OUT line, no GPU line.
+- **What it shows:**
+  - BC5 has 4 kernel compute rings (`bc5::direct::kComputeRings = 4`, direct.hpp), and this title runs at least 16
+    compute queues at once at its start.
+  - So a ring per queue cannot be had. On the console each queue has a hardware queue of its own, so one queue's
+    wait never stops another's.
+  - On BC5, every rule that puts more than 4 busy queues on 4 rings carries the head-of-line risk of F917 once
+    waits stay on the GPU.
+  - The faithful form needs either more kernel rings (the hardware has more compute queues than BC5 opens; how many
+    the kernel gives one process is to be read from amdgpu's info), or a rule that never puts a job behind another
+    queue's job that can still wait. The second cannot be known at submit time, because the waits sit inside
+    chained pieces.
+
+#### (b) v2: the wait census and the wait-aware ring rule (priv49, normal `4c9e0c5a`; 11-25 ~17:20-17:30)
+
+- **The kernel's compute rings** (read-only, `amdgpu_query_hw_ip_info` from libdrm_amdgpu): compute
+  `available_rings` 0xf, so 4. `kComputeRings = 4` matches it (exp 0127). GFX has 1 ring, SDMA 2. More rings than 4
+  cannot be opened through libdrm on this kernel.
+- **KFD** (exp 0426's study): gfx 10.1.3 has 2 MECs x 4 pipes x 8 queues. KFD gets about 24 hardware queue slots and
+  allows up to 1,024 queues per process, time-sliced above the free slots. A hardware queue per guest queue (the
+  console's shape) is possible there. The wait-aware rule below is only a stand-in for it, and it differs from the
+  console wherever more queues are busy than rings.
+- **The census** (`BC5_0439_XQ_CENSUS=1`; ZS1, a 5-min ride on BC5's modules with no XQ switch; GPU kernel lines
+  4 -> 4):
+  - 56 guest compute queues, 676,174 compute jobs in 300 s (about 2,250 a second).
+  - **500,958 (74 %) carry a memory wait** (root or chained pieces, a GPU-mapped label not written earlier in their
+    own stream), **from 8 queues**: 0, 16, 24, 40, 48, 49, 50, 51. Queues 16, 24 and 40 carry one in 92 % of their
+    jobs, and the dumped frame's acbs 9 and 12 are among them.
+  - **At most 5 wait-carrying jobs in flight at once, on 4 rings.**
+  - **The scan at submit:** 27.8 us mean per compute job, one outlier of 157 ms. Nothing prevents scanning the
+    chained pieces at submit: they are in memory when the buffer is submitted. The cost is about 3.6 ms of CPU per
+    frame at this job rate.
+- **The rule** (`BC5_0439_XQ_RING=1`, v2):
+  - A wait-carrying job goes to a ring with no other queue's job in flight.
+  - Nothing of another queue is placed behind it.
+  - Jobs without waits share the rings that hold no wait-carrying job.
+  - A queue keeps its own ring while its jobs are in flight.
+  - Otherwise the submit holds on the host.
+- **QT2** (a title start, all three switches and the census; 17:29:51-17:30:01): **a GPU hang, ring resets, GPU
+  kernel lines 4 -> 24.**
+  - At about 5 s all four compute rings held a wait-carrying head job: queue 16 on ring 0, 24 on 1, 40 on 2, 50 on 3.
+    The GFX dcb was in flight too; all of them stayed 2 s.
+  - Jobs of queues 0 and 51 carry no wait. The rule would not put them behind those jobs, so they were held on the
+    host (13 holds, "every ring holds a wait-carrying job").
+  - **Reading:** the waiting jobs waited on what the held jobs write: the deadlock the hold list foresaw (a host
+    hold of a writer a GPU-side wait needs). It is not proven which label, because the watchdog's record covers one
+    job.
+  - **The watchdog did not prevent the resets:**
+    - In its 100-ms pass only job #181 (queue 16, 1,087 dwords) had reached 2 s. Of its 22 memory waits it found 11
+      unmet and released them by CPU writes.
+    - It then stopped the run 300 ms later, with the other four jobs still blocked. Their rings timed out 10 s after
+      their start: comp_1.1.1 and comp_1.1.0 at 17:30:07, gfx_0.0.0 and comp_1.2.0 at 17:30:18.
+    - Each ring reset succeeded (no full GPU reset); the box stayed up.
+  - Two defects of the safety:
+    - it releases only the jobs past 2 s in that pass;
+    - it does not let the host holds go or wait for the rings to drain before it exits.
+  - Both must be fixed before any further run: release every in-flight job's unmet waits, end the holds, wait until
+    the job record is empty, then stop.
+- **R55:** no further run on this boot. The record is the journal of `captures/play-20261125-1729` and the kernel log
+  of this boot (lines 5-24).
+- **What it shows about the faithful form on this box:**
+  - With 4 kernel rings and up to 5 waiting queues plus their writers in flight at once, every host rule that keeps
+    a queue's order and avoids head-of-line blocking must hold some writer. That writer can be the one a GPU-side
+    wait needs.
+  - The console has a hardware queue per guest queue. The two ways out are more hardware queues (KFD user queues,
+    exp 0426: about 24) or keeping the waits whose writer is not yet running off the GPU, which is today's form.
+
+#### The watchdog's proof (11-25 ~17:36-17:48; boots of 17:33 and 17:41)
+
+- **Watchdog v2** (`mkxq439.py`): on a job in flight past the threshold, or a stop asked by the ring rule, it:
+  - blocks new title submits at a gate in `submit_now`;
+  - ends the ring rule's holds;
+  - releases the unmet memory waits of every in-flight job (root and pieces, every ring) by CPU writes, again every
+    50 ms, until the job record has no job in flight (at most 6 s);
+  - then exits with 89.
+- **The proof switch** `BC5_0439_XQ_PROOF=<s>`: at the first flip after s seconds, one host-built job on compute ring 0
+  waits (WAIT_REG_MEM, equal) for 0x5a5a1439 on a code-area word nothing writes. The arm is QP: a ride from his save,
+  the proof at 40 s, the job record on, no other XQ switch.
+- **QP1** (priv50 `d797af2f`, boot of 17:33): the watchdog fired at 3 s, before the proof.
+  - The cause: it read the clock before taking the record's lock. A job recorded in between looked 18,446,744,073 s
+    old (an unsigned underflow).
+  - Its drain still worked: submits blocked, two jobs' unmet waits released, a clean stop (exit 89), GPU kernel
+    lines 4 -> 4.
+  - Fixed: a job recorded after the clock was read is not old.
+  - The box was then restarted from its desktop (KDE's logout prompt at 17:40:48, a reboot at 17:40:56): someone at
+    the box, not a run.
+- **QP2** (priv51 `a47298c4`, boot of 17:41; GPU kernel lines 4 -> **9**): **the proof failed.**
+  - The proof job went at t 41.45 s and the watchdog never fired.
+  - Kernel at 17:47:40: comp_1.1.1 timeout, ring reset succeeded. The emulator ended at 53 s. R55: no further run on
+    that boot.
+  - **Why:** the host's own completion bound (`lw439_wait_ns`, `BC5_DIRECT_WAIT_MS`, default 2,000 ms) equals the
+    watchdog's 2 s. The completion thread's fence wait gave up first and took the job out of the record as done
+    (wedged), so the watchdog never saw a job past 2 s, and nothing released the wait.
+  - In QT2 the watchdog had won the same race (2.000 s): luck.
+  - Fixed: the threshold is half the host's completion bound (1 s by default). The proof must pass on the next boot
+    before any XQ run.
+
+#### (c) The host-side form: the order kept on the host, nothing waiting on the GPU (11-25 evening; laptop only, the box on hold)
+
+The top session's proposal: at a cross-queue memory wait of a dcb (root or chained piece; with `BC5_DIRECT_IB_CHAIN_FLAT`
+a piece can be cut), submit the part before the wait, return from the submit call, and let a thread hold the tail until
+the label holds the value (no 8-ms bound), then submit the tail. No GPU-side wait, so no head-of-line blocking and no
+ring rule. The answers, from the code (the unit as priv47 builds it, `submit_split`, the backend's `direct.cpp`):
+
+- **1. GFX state across the two jobs of a split dcb.** The existing split (run 122, ADR 0008 step 3, `submit_split`)
+  already relies on it, as follows:
+  - The unit tracks the graphics queue's register state per thread (`t_fs_before`, a `bc5::full_state::Tracker`,
+    and a dry run of the buffer up to the wait, `dry`).
+  - It submits the head as it is, and puts the tail behind a **full-state prefix** (`prefix_of(*dry)`: CLEAR_STATE,
+    then every tracked context, SH and UCONFIG register), `submit_prefixed`.
+  - Other jobs can come between the two on the GFX ring: other processes' RADV work (the compositor, F204) and BC5's
+    own host jobs (dc439 at a flip, sr439c). The prefix is what makes that safe: the tail starts from the state the
+    head left, whatever ran in between.
+  - Limits:
+    - The tracker covers registers, not the CP's other state: an open COND_EXEC or predication spanning the cut, and
+      the CLEAR_STATE push/pop pairs of the state-stack emulation. A cut inside a push/pop pair must replay the push
+      side.
+    - The split needs `t_fs_valid` (a game-thread dcb, `dry_here`); a cut inside a chained piece needs the chain
+      flattened first in the unit, not only in the backend: `bc5::ib_chain::flatten` is a header function the unit
+      can call.
+- **2. The title's ping-pong.** The dcb's piece 11 releases 0x2000008100. Acb 12 waits on it, then releases
+  0x20000080e0, and the dcb's piece 100 waits on that:
+  - The cut at piece 100's wait sends pieces 0-99 (with 11's release) to the GPU.
+  - The acb's own wait on 0x2000008100: today's acb gate (`acb_ready` / `acb_wait_unready`) holds the acb's tail
+    until a submitted writer proves it or memory meets it. The dcb head is submitted, so it is proven, and the acb
+    goes on its compute ring.
+  - The acb releases 0x20000080e0; the held dcb tail sees it met in memory and is submitted.
+  - So the form passes it, provided the dcb's holder is not the thread that must submit the acb.
+- **That proviso decides the design.**
+  - The existing split polls on the thread that called the title's submit, the game thread.
+  - Exp 0428's journal (iteration 6) says the writer of such a wait usually arrives from another thread (BC5's ring
+    thread, the doorbell consumer, submits the acbs) within the 8-ms poll, which is why SPLIT_LATE=3 kept 17,881 of
+    18,625.
+  - The rest (the "TIMED OUT" and "split after 8 ms" cases) are writers that come later. If any of them is
+    submitted, or its doorbell rung, by the title's own thread after the dcb's submit returns, an unbounded poll on
+    the game thread deadlocks.
+  - So the tail must be held off the title's thread: the submit call returns and a BC5 thread submits the tail. This
+    is the top session's form, and it is new code. The existing split is synchronous.
+- **3. The flip's drain and the 24-fence cap with held tails.**
+  - **GFX order.** While a dcb tail is held, every later GFX submission (the title's next dcbs, the deferred flip's
+    post, dc439's decompress at the flip) must go behind it on the host, in submit order. A held tail is therefore
+    the head of a host-side GFX queue, not a single item; the compute rings are not affected.
+  - **The flip.** `dc439_flip` calls `drain()`, which waits until the completion queues are empty. Held tails are
+    not in them yet. So drain() must also wait for the held GFX queue to empty; else the decompress reads a
+    surface whose tail has not run. That makes the flip wait for the writer acbs too, which is the console's order:
+    the flip's EOP comes after the dcb's end.
+  - **A cross-frame wait.** If a held tail waits for a label that only the next frame's work writes, the flip's
+    drain and the held tail wait for each other. That is a host deadlock the GPU watchdog cannot see; it needs its
+    own recorder: a held tail older than 1 s is logged with its label, value and pending writers, and the run stops.
+  - **The 24-fence cap** counts jobs submitted to the kernel. Held tails are not submitted, so they do not count. The
+    cap can hold a game-thread submit only while 24 real jobs are in flight; none of them waits on the GPU in this
+    form, so they complete, and the cap cannot deadlock.
+- **4. The poll's latency against the console's.**
+  - The console's CP rechecks its WAIT_REG_MEM every poll interval: the packet's own field, 0x10 in the title's waits,
+    in clocks of the CP's poll timer, so microseconds.
+  - The host form adds the thread's poll period (20 us as today) and then a full kernel submit of the tail (the
+    journal's prepare + cs: about 0.3-2.5 ms per job here).
+  - Each held tail therefore costs about 0.3-2.5 ms of GFX time per wait it holds, against microseconds on the
+    console. With about 8.5 such waits per 100 frames found unmet after the job, and every frame's waits checked at
+    the cut, the cost is to be measured (the lean A/B).
+- **What the form changes in the code** (one switch, `BC5_0439_XQ_HOST`, off by default; normal and lean):
+  - In `submit_split` for a game-thread dcb:
+    - flatten the chain (`bc5::ib_chain::flatten`) so that piece waits are root waits;
+    - at an unmet cross-queue wait (a GPU-mapped label the buffer has not written before it), cut;
+    - submit the head; copy the tail with its full-state prefix into a held GFX item; return.
+  - A new thread, bc5-xq-tail, takes held items in order. It polls each item's first unmet wait (20 us). When met,
+    the item goes through `submit_split` again, which may cut it again at its next unmet wait.
+  - While any item is held, every later GFX submission is appended behind it, not submitted. That covers the
+    title's dcbs, the deferred flip's post and BC5's host GFX jobs (dc439, sr439c).
+  - `drain()` waits for the held queue too. The 1-s recorder for held items stops the run.
+  - The CPU-side flip-label serve stays as it is (those labels are host memory).
+- **Status:** not written yet. It touches the title's GFX submit path, the flip and drain() at once. I want the next
+  boot's proof of the watchdog first (QP3), and a review of this design by the top session before writing it.
+
+#### (c) Written: the host-side form (`k439/mkxh439.py`, tag xh439, `BC5_0439_XQ_HOST`; the top session's review of 15403ea1)
+
+- **Where it sits:** in `submit()`, the title's submit entry. A dcb on the title's own thread goes to `xh_dcb` instead of
+  `piece_check` + `submit_split`; every other submission is as before. No new thread: held parts are submitted on the
+  title's thread, so the register tracker (`piece_check`, `t_fs_before`) sees every part in order, and the full-state
+  prefix of a later part is the state the earlier parts left.
+- **The cut:**
+  - The dcb is flattened (`bc5::ib_chain::flatten`: chained pieces laid out after the root, the chain packets NOPs), so
+    a piece's wait is a root wait.
+  - The first memory WAIT_REG_MEM on a GPU-mapped label that no earlier packet of the buffer writes and memory does
+    not meet is the cut. Host flip labels are excluded; they keep the CPU serve.
+  - The head goes through `piece_check` and `submit_split`. The rest, from the wait on, is held and the call returns.
+- **The held queue:**
+  - While anything is held, a later dcb of the title's thread is queued whole behind it, in submit order.
+  - At each title submit (not blocking) and at its flip (blocking, in `dc439_flip` before anything else), held items
+    are taken in order. An item whose wait memory now meets is submitted up to its next unmet wait (a re-cut), and so
+    on.
+  - Submitted parts are copied into a pool of the last 1,024 parts, because the soft CP replays a buffer's CPU-side
+    packets after its job's fence.
+- **Review point 1 (the acb gate):** it counts a label as proven only by a write registered at a kernel submit
+  (`g_plw`). A release in a held part is never registered, so an acb waiting on it stays unproven until memory meets
+  it. No change is needed. This is to be checked in the first run's journal: acbs released by a held dcb part should
+  show as held by the gate.
+- **Review point 2 (cuts that cannot be exact):** a candidate wait inside a COND_EXEC span (the next EXEC_COUNT dwords),
+  with predication on (SET_PREDICATION with PRED_OP not 0), or inside a CLEAR_STATE push without its pop is not cut. It
+  keeps today's handling and is counted per reason.
+- **Review point 3 (the flip):**
+  - `dc439_flip` waits for the held parts, which blocks the title's thread at its flip. A wait longer than one frame
+    (33 ms) is journaled with its label and pending writes.
+  - `BC5_DIRECT_FLIP_DEFER`'s post does not give the console's order by itself: it is queued behind the jobs already
+    submitted (the completion queue), not behind parts still held on the host.
+  - The faithful step, if the cross-frame case shows: the flip becomes a held item behind the held parts. The
+    deferred flip's post is queued as an item and the title's thread is not blocked.
+- **Review point 4 (the 1-s recorder):** a held part whose wait is unmet for 1 s (at a submit or at the flip) is
+  journaled (label, function, reference, value, pending writes, the item), met by a CPU write, and the run stops
+  (exit 89). Normal build only, never in a play build.
+- **Review point 5 (the counters):** a journal line every 10 s, normal build only:
+  - dcbs, flattened and refused;
+  - dcbs cut and cuts, the most in one dcb;
+  - dcbs queued behind a held item;
+  - cuts refused per reason;
+  - parts submitted with their first wait unmet (must be 0);
+  - held parts by time held (<0.1, <1, <4, <16, <64, <256, >=256 ms);
+  - flips that waited on a held part, and those that waited longer than a frame.
+  - The switch itself is in lean too, for the A/B.
+- **Checked on the laptop:**
+  - mkxq439.py then mkxh439.py apply to priv47's sources;
+  - the xh439 block, cut out with stubs for what it calls (`piece_check`, `submit_split`, `covered_sorted`,
+    `wait_satisfied`, the journal) and the real `ib_chain.hpp`, passes `clang++ -std=c++20 -fsyntax-only -Wall -Wextra`
+    in the normal and the lean form (the lean form's one unused timer is now marked).
+  - The whole unit builds only on the box.
+- **The slot:** `CS_XH=1` builds it (after xq439). The arms are HT (a title start), HS (a 5-min ride) and HR (a 20-min
+  ride), with ZT/ZS/ZR as the controls.
+- **Not run.** The box is on hold. The watchdog's proof (QP3) and this form's first run come after the top session
+  announces a new boot.
+- **QP3** (priv52 `8b950171`: xq439 with the watchdog at half the host bound, plus xh439; **new boot 18:18:42, kernel
+  7.3.5-ogc2.1.fc45**, image 45.20261123.1, which came with the maintainer's own restart at 17:40; GPU kernel lines
+  4 -> **9**): **the same failure as QP2.**
+  - The proof job went at t 41.39 s and the journal stops dead after it: no frame line, no watchdog line, no BC5
+    timeout line.
+  - The ring timed out, and the emulator ended at 53 s with exit 65.
+  - The emulator's stderr ends with **"Access violation: Read [000000fe00708000]"**, the proof's label. That is the
+    code area's GPU address, which the CPU does not map at the same address.
+  - **The cause, corrected:** BC5's job record (`rr439_submit`) reads each open wait's label on the CPU, at its own
+    address, when it records the job. For the proof job that read faulted on the title's thread. The process hung in
+    its crash handler, so neither the watchdog nor anything else ran, and the GPU job stayed until the kernel's 10-s
+    timeout.
+  - **The "2-s race" reading of QP2 above is withdrawn.** QP2 failed the same way: the proof's own label, not the
+    watchdog's threshold. The threshold change stays; it costs nothing.
+  - So the watchdog has still not been tested on a stuck job. QT2 showed its release working on a real one (11 of 22
+    waits), and QP1 its drain and clean stop.
+- **The proof, fixed** (`mkxq439.py`):
+  - The label is now a page of guest flexible memory (`KernelMapNamedFlexibleMemory`, "bc5-xq-proof", allocated at
+    the first flip), which the CPU and the GPU see at one address.
+  - The job is submitted only if the label is GPU-mapped by then; otherwise "no proof job" is journaled, since an
+    unmapped label would be a VM fault.
+  - Applied to priv47's sources on the laptop; it builds only on the box.
+- **R55:** no further run on the boot of 18:18. The other steps of the order (the live launcher's start on this
+  kernel, a new control, the xh439 runs) wait for a new boot.
+
+#### Boot of 18:28:40 (kernel 7.3.5-ogc2.1.fc45; the top session's order: no QP4, the GPU-side switches off from here)
+
+- **The live launcher's build on the new kernel** (arm LS: priv35 normal `138e6779` and the live `the third title's test launcher` words
+  on the slot's copy; his save copy, no keys, 120 s):
+  - **LS1** (18:29:57, 1 min after boot) ended at 0 s: "The video driver did not add any displays" (window.cpp:1006).
+    The Wayland session was not up yet; `wayland-1` and kwin were there a minute later. Not the build. A start of his
+    shortcut right after a boot can hit the same.
+  - **LS2** (18:31-18:34): ran 120 s, exit 0, GPU kernel lines 4 -> 4. The film is clean (t2-t20 max row / column
+    step 1.77 / 2.44) and play was on screen at 110-118 s. **His test shortcut's build works on this kernel.**
+- **The job record's label read** (tag rr439g, in `mkxq439.py`):
+  - `rr439_submit` and `rr439_open_wait` now read a wait's label only when it lies in GPU-mapped guest memory,
+    identity-mapped on the CPU. Any other label counts as open, unread.
+  - **Play paths do the same unguarded read:** `wait_satisfied` dereferences the label at its own address with no
+    check. It is called by `submit_split`'s root wait handling, the acb gate (`acb_ready`), ring order
+    (`ring_will_satisfy`'s callers) and the soft CP, in the play builds too.
+  - Today's titles wait only on guest memory, so it has not faulted in a play. A title waiting on an address the CPU
+    does not map (an unmapped guest range, or a GPU-only one) would fault on the title's thread there too.
+  - Not changed here: the top session's order covers the recorder. The play-path guard is a candidate for the next
+    bake: `wait_satisfied` checking the mapping, with an unreadable label treated as unmet and then dropped as today.
+- **Build priv53** (normal `95e627cc`; xq439 compiled in with every XQ switch off, xh439, the job record's label guard;
+  lean warnings 30): built on this kernel.
+- **The new control on this kernel:**
+  - ZT1, a title start, 184 s, GPU kernel lines 4 -> 4;
+  - ZS1, a 5-min ride, 304 s, 4 -> 4, lowest MemAvailable 2,498 MiB.
+- **xh439, first results:**
+  - **HT1** (a title start) and **HS1** (the 5-min ride): both stopped by the 1-s recorder at about 4 s, with GPU kernel
+    lines 4 -> 4 and a clean stop (exit 89).
+  - The same in both: a held part of a 6,553-dword dcb (cut 4 times, held at dword 2830) waits on **0x2000008240**
+    (fn 3, ref value + 1). No write of that label is pending anywhere (`describe_pending`: no pending write). The
+    flip waited on it longer than a frame, then the recorder fired.
+  - In the dumped frame (ctr439) 0x2000008240 is released by acb submit 10 on ring 1, which first waits on
+    0x2000008180, released by the dcb's piece 145. The acb gate also held an acb (1,027 dwords, the one of F917) at its
+    wait on 0x2010449750.
+  - **Reading, not yet proven:** the writer of 0x2000008240 is held, either by the acb gate on a label the held part
+    releases (a cycle across the cut), or behind the flip itself (the title would submit it after its flip, which the
+    form blocks).
+  - The recorder now also logs the gate's held label, its pending writes, whether the held part releases it, and the
+    labels the held part releases (priv54). Its rerun, HT2, waits for the box: another session's lock (exp 0443, an
+    amdgpu build, until 19:03).
+  - The 10-s counter line printed only at t 0-1 s, before any cut (the recorder hit its rate limit). The recorder now
+    forces a last line.
+- **HT2** (priv54 `cb2d4390`, with the extended recorder; 18:59-19:00, GPU kernel lines 4 -> 4): ran **36 s, past the
+  film**, then the recorder stopped it.
+  - Counters at the stop: 2,198 dcbs, 908 flattened (184 refused by the flattener), **908 cut with 924 cuts** (at most
+    4 in one dcb).
+  - **Cuts refused: 0** (COND_EXEC 0, predication 0, inside a push 0).
+  - **Parts submitted with their first wait unmet: 0.**
+  - Held parts by time held: 4 under 0.1 ms, 9 under 1 ms, none longer. 14 flips waited on a held part, 1 longer
+    than a frame.
+  - The stop: a held part waits on 0x2000008240, no write pending. The acb gate holds a buffer at its wait on
+    0x2000008300, and **0x2000008300 is released in a part of this same item that xh439 had already passed to
+    `submit_split`**, yet no write of it was pending at the kernel.
+  - **The cause:** `submit_split` on the title's thread can leave a part in the thread's held chain (ADR 0010) instead
+    of the kernel. Flushed later, it is neither pending nor done, so the gate cannot see its writer. And at the flip
+    the thread was blocked in xh439's own wait, so the chain was never flushed. That is the cycle: the part's release
+    of 0x2000008300 -> the gated acb -> its release of 0x2000008240 -> the held part.
+  - **Fix** (priv55): `xh_submit_part` flushes the thread's chain after each part (`chain_flush`), so every part
+    reaches the kernel before anything is held behind it. Its build was stopped by the top session's lock for exp
+    0443's driver boot trial (until 19:40); it runs after.
+- **The flip as an item** (review point 3; laptop, while the box was the top session's for exp 0443):
+  - With parts held, the title's `SubmitEopFlip` no longer waits.
+  - It marks the buffer's flip pending at once (`g_flip_pending`: the title's flip-label waits on that buffer hold,
+    as they do for any deferred flip).
+  - It queues the flip as an item behind the held parts and returns.
+  - When the item's turn comes (the title's next submit or flip, on its thread), `SubmitEopFlip` runs for it as it
+    would have: dc439's decompress, the per-flip catchers, and `BC5_DIRECT_FLIP_DEFER`'s post that hands the buffer
+    to the presenter, whose copy clears the label. The early pending mark is taken back first.
+  - So the title sees the flip complete only after the real post and copy, and its thread is not blocked by the flip,
+    as on the console.
+- **What FLIP_DEFER already did:** it queues the post behind the jobs already submitted, in the completion queue, and
+  clears the label only after the presenter's copy. It could not order the post behind parts still held on the host.
+  The flip item is that missing step.
+- New counters: flips queued, flips replayed, and the time to their turn (<4, <16, <64, >=64 ms).
+- Checked on the laptop: the patches apply to priv47's sources; the xh439 block (flip item included) passes the
+  stub syntax check in the normal and the lean form. The `SubmitEopFlip` hook and the non-direct stub compile only on
+  the box.
+- **HT3** (priv55 `1040f4ff`: xh439 with the chain flushed per part and the flip queued behind held parts; stock
+  driver, boot 19:27:41, kernel 7.3.5-ogc2.1; 19:33:02): **a GPU hang, the ring reset failed, a reboot.**
+  - At 54.8 s the host's 2-s completion bound gave up on dcb #27415 (8,772 dwords), and BC5's fault record was written
+    (`captures/faults/20261125-193400`).
+  - At 19:34:09 the kernel: gfx_0.0.0 timeout (kyty_emulator, thread bc5-ring), the ring reset failed, a full reset
+    began. bc5-gpu-watch crashed the kernel for a reboot (the box came back at 19:34:41). R55.
+  - **xh439 up to the hang** (the 51-s line):
+    - 3,628 dcbs, 1,626 flattened (148 refused by the flattener);
+    - 1,626 cut with 1,688 cuts (at most 2 in one dcb);
+    - cuts refused 0, parts submitted with their first wait unmet 0;
+    - **62 flips queued as items, 61 replayed** (48 within 4 ms, 13 within 16 ms);
+    - 2 items held at the hang. No held part waited a measurable time (all under 0.1 ms).
+  - **The hung job:** the timeout probe of #27415 found every cross-queue wait met (0x20000080c0, 0x20000080e0,
+    0x2000008220, 0x2000008200, 0x2000008240, 0x20000082c0 and the per-frame labels: "met", dropped). Its last release
+    (op 49 at 8764) had run.
+  - **So the GFX job did not hang at a wait.** It hung in its draws or dispatches, with no page fault: kernel fault
+    address 0, status 0.
+  - The journal has one more fault-shaped line before it: at 49.5 s an acb's user-data V# (0x50cdcbb000 +256 MiB,
+    SET_SH_REG 0x240) was "STILL NOT MAPPED" after its import (ud434).
+  - Not separated: whether xh439 caused it, through a part's flattened layout or a part's state (the full-state
+    prefix covers registers, not other CP state). The control on this kernel (ZT1, ZS1) and HT2 (36 s, priv54) did
+    not hang. The flip-as-item change is new in this build.
+- **No further run on the boot of 19:34.** The next form must separate them first: the same build with the flip item
+  off, or the flip item with the flattener's layout unchanged.
+- **Where the GFX CP stood in #27415** (from the stall sampler's registers, `captures/gpu-stall/event-20261125-193400-
+  gfx_0.0.0`, and the dumped buffer):
+  - Five samples over 1.7 s, all the same: GFX ME0 pipe0 in a compute dispatch on the GFX ring, **program
+    0x901e18200, 221,184 x 1 x 1 groups of 64 threads**.
+  - CP_IB1_CMD_BUFSZ 0x2520 with BUFSZ 0x1940 left, so the fetch stood near dword 3,040 of the 9,504-dword scratch IB.
+    The PFP's header history is ACQUIRE_MEM, flattener NOPs (0xffff1000), WAIT_REG_MEM.
+  - In the dumped root that is the title's own `DISPATCH_DIRECT 0x36000 x 1 x 1` at dword 2804. Its program is set at
+    2782, its user data at 2772 (a buffer at 0x3ca10000, 0x36000). The same program ran at 2741 with 1,536 groups.
+  - It lies after all of the buffer's cross-queue waits, which were met.
+  - The buffer begins with a full-state prefix (CLEAR_STATE at dword 3; the prefix sets COMPUTE_PGM to 0, which the
+    title's own SET_SH_REG later replaces) and holds 160 flattener NOPs. So it is a flattened part with a prefix:
+    xh439's cut tail, or a whole flattened dcb with `BC5_DIRECT_PREFIX_ALL`'s prefix. The record does not say which.
+  - **On each of the top session's candidates:**
+    - **An open predication or COND_EXEC at the cut:** none was counted (0 refused for either). The dumped buffer
+      holds no SET_PREDICATION.
+    - **A missing or doubled CLEAR_STATE:** one at the start (the prefix's push); none after.
+    - **A cut inside a draw's state sequence:** not countable from this record; priv56 counts it.
+    - **A dispatch whose state the prefix resets:** the hung dispatch's program and user data are set in the part
+      itself, after the prefix. A register the prefix resets and the part relies on is not excluded.
+  - **Reading, not shown:** a long dispatch that spins on memory another queue's work should write would hang
+    exactly like this, with no wait in the CP stream and no page fault.
+- **The "STILL NOT MAPPED" V#** (49.5 s): an acb of 2,477 dwords, SET_SH_REG 0x240 at its dword 203, V# 0x50cdcbb000
+  +256 MiB. Its chunks were imported (+120 MiB) and it was still not mapped (the only such import of the run).
+  **Neither #27415 nor the last 12 recorded jobs reference it.**
+- **priv56:**
+  - `BC5_0439_XH_FLIP=0` keeps the drain form (the flip item off).
+  - A new counter: cuts whose tail begins after register writes with no draw or dispatch since (inside a draw's state
+    sequence).
+- **Arm 1** (priv56 `2eb69361`, the order of 19:36: xh439 on, **the flip item off**, `BC5_0439_XH_FLIP=0`; a title start
+  to 120 s; boot 19:34:41, stock driver, kernel 7.3.5-ogc2.1; 19:43-19:45): **no hang**: 124 s, the bound, GPU kernel
+  lines 4 -> 4.
+  - xh439 at 111 s: 6,456 dcbs, 2,502 flattened (708 refused by the flattener), **2,502 cut with 4,578 cuts** (at most
+    4 in one dcb); cuts refused 0; **parts submitted with their first wait unmet 0**.
+  - Held parts by time held: 1,018 under 0.1 ms, 89 under 1, 11 under 4, 79 under 16, 61 under 64, none longer.
+  - Flips that waited on a held part: 1,258, none longer than a frame.
+  - The "inside a draw's state sequence" count (5,592) is wrong: it exceeds the cuts. The patch inserted that
+    increment twice at one site (a string match inside a longer one). To fix before it is read.
+- **So, by the order's rule (stop at the first arm that does not hang):** with the flip item off the run passes the
+  55-s point. The candidate for HT3's hang is the flip item (priv55's new part), on one run each.
+  - Not shown by what mechanism. A replayed flip runs dc439's decompress and the post on the title's thread at a
+    later submit. A dispatch or a decompress could then run between parts in an order the title's stream did not
+    have.
+  - Arms 2 and 3 were not run.
+
+#### xh439 with the flip item off: HS2 and the 20-min rides (priv57; the top session's order after 5f8b2a5c)
+
+**Read these rides as "xh439 partial, waits in calls not covered".** They are not a test of whether the order fix
+helps the patches: the waits that time out sit inside called IBs, which this form never cuts (below).
+
+**Display mode (found by the maintainer, 11-25 ~21:30):** on kernel 7.3.5-ogc2.1 the monitor's EDID was not read at
+boot. This boot's desktop was 640x480 until a hotplug at 20:44:41, and 1920x1080@60 after it.
+- 640x480: HT3, arm 1, HS2, HR1, ZR1 and HR2 up to 20:44 (most of it); on the 18:28 boot also LS2, ZT1 and ZS1.
+- 1920x1080: ZR2, and the the first title runs and lean H1 below.
+- **Frame-time and flips/s comparisons across 20:44 are void** (HR2 against ZR1 and ZR2 among them).
+- Correctness results stand: hangs, cuts, parts early, TIMED OUT counts.
+- The shots of HR1 and ZR1 were taken on the 640x480 desktop.
+
+- **priv57** (normal build, from priv56 with the count fixed): the "inside a draw's state sequence" increment was in
+  `mkxh439.py` twice at one site; the duplicate line was removed. It is counted once at each cut site now. Counter
+  only, no change in behaviour.
+- **HS2** (xh439 on, `BC5_0439_XH_FLIP=0`; a 5-min ride from his save with the Performance memory; boot 19:34:41,
+  kernel 7.3.5-ogc2.1; 19:50-19:56; `k439/xh439sum.sh`): **clean**. Bound-ended at 300 s (ran 304 s), GPU kernel
+  lines 4 -> 4.
+  - 6,288 flips, 21.0/s. Frame times from 60 s (the journal's frame profile): median 50.3, p99 74.4, p99.9 100.6,
+    max 163 ms, 6 over 100 ms.
+  - **TIMED OUT: 1,515** soft-CP replay waits (0x20000082e0 599, 0x20000080c0 287, 0x20000081c0 141, 0x2000008200
+    113). xh439 holds the title's dcbs on the host. The 8-ms timeouts of the replay after a job still happen.
+  - Rainbow trigger samples 12 and 19; noise frames (100 or more) 0.
+  - xh439 at 291 s:
+    - 12,669 dcbs; 1,669 flattened, 4,632 refused by the flattener.
+    - 1,669 cut with 2,411 cuts (at most 4 in one dcb). **All 2,411 are inside a draw's state sequence.**
+    - Cuts refused: 0 COND_EXEC, 0 predication, 0 inside a push.
+    - **Parts submitted with their first wait unmet: 0.** Items queued behind a held item: 0.
+    - Held items by time held: 309 under 0.1 ms, 41 under 1, 7 under 4, 88 under 16, 36 under 64, none longer.
+    - Flips that waited on a held item: 481, none longer than a frame.
+- **20-min rides:** HR1, ZR1, HR2, ZR2 in that order (`k439/xh439chain.sh`, which stops at a GPU kernel line or a
+  refused slot), started 19:57. H = xh439 on (`BC5_0439_XH_FLIP=0`), Z = the control (the same build, switch off); his
+  save with the Performance memory, the rainbow and noise triggers armed. GPU kernel lines 4 -> 4 in every ride.
+  - **The journal keeps at most 2,000 "TIMED OUT" lines** (ZR1's last at 949 s). The count is the frame profile's
+    "<n> timed out", summed over every flip; to 450 s for the comparison with HR1.
+
+| Ride | End | flips/s | frame (ms, from 60 s): median / p99 / p99.9 / max, over 100 | TIMED OUT (to 450 s) | trigger samples | noise frames |
+|---|---|---|---|---|---|---|
+| HR1 | TEST GUARD at 456 s (IO full avg10 1.80 > 1.5; 1.98 GB available, 519 MB swap) | 17.9 | 58.6 / 88.0 / 152.9 / 452, 37 | 1,936 (1,930) | 10 (counts 10-39) | 0 |
+| ZR1 | bound 1,200 s | 17.9 | 57.5 / 82.8 / 132.1 / 1,785, 45 | 2,279 (1,443) | 8 (10-31) | 0 |
+| HR2 | bound 1,200 s | 20.1 | 49.8 / 69.2 / 103.1 / 1,227, 25 | 2,057 (1,763) | 5 (10-243) | 1 |
+
+  - **xh439 in HR1 / HR2:**
+    - parts early 0 / 0; cuts refused 0; nothing queued behind a held item;
+    - flips that waited on a held item 442 / 707, none longer than a frame;
+    - held: none over 64 ms;
+    - dcbs 16,372 / 48,185; flattened 1,349 / 1,676; refused by the flattener 6,818 / 22,367;
+    - cuts 2,095 / 2,812, all inside a draw's state sequence.
+  - **The shots, looked at:**
+    - The cyan staircase blocks in the sky (motion) are in both forms (HR1 80 s and 231 s, ZR1 several).
+    - The multicoloured speckle over the water is clear in the control ZR1 at 237 s.
+    - It was not seen in HR1's 183 thumbnails, but HR1's trigger fired 10 times in 456 s against ZR1's 8 in 1,200 s.
+    - **The coloured patches do not go away with xh439.**
+  - **Why xh439 does not reach the waits that time out:**
+    - In 1,200 s HR2 flattened 1,676 dcbs; HS2 had already flattened 1,669 in its first 300 s. After the start the
+      cuts nearly stop.
+    - `xh_find_cut` walks only the buffer it gets: the top level, or the chain-flattened copy.
+    - `ib_chain::flatten` follows chains (bit 20) only and leaves calls where they are.
+    - The labels whose waits time out (0x20000082e0, 80c0, 81c0, 80e0) are all waited on inside the 103-dword dcb's IB
+      targets (ctr439 above).
+    - So xh439 never holds them, and the soft-CP replay still finds them a frame behind. Its cuts are on other waits.
+  - **The map-compute-queue ioctl (0xc030810d, `[bc5-gc] map compute queue`):** the third title never issues it. HS2's
+    135 MB play log has 0 such lines; the other `[bc5-gc]` lines are there.
+  - **ZR2** (the control): stopped by the TEST GUARD at 607 s (IO full avg10 1.75; 1.85 GB available, 619 MB swap).
+    17.9 flips/s; frame 61.3 / 87.9 / 183.6 / 1,024 ms, 46 over 100 ms. TIMED OUT 2,062 (1,742 to 450 s). 1 trigger
+    sample (172), 1 noise frame.
+
+#### priv58: the writer-per-label table and calls laid out in xh439's copy (11-25 ~20:58)
+
+- **priv58** (normal `b15430ff`, lean `d0e445ce`; `CS_WL=1`, slot copy `slot439cs24.sh`): priv57 plus two parts, both
+  off by default. Warnings as priv57 (25 normal, 30 lean).
+  - **wl439** (`k439/mkwl439.py`, `BC5_0439_WL_TABLE=1`, normal build only; it rides on the census, `BC5_0439_XQ_CENSUS=1`).
+    - Each compute submit (guest queue N) and each dcb (queue -1) is walked with its IB chain.
+    - Per GPU-mapped label it notes who writes it (WRITE_DATA to memory, RELEASE_MEM, EVENT_WRITE_EOP, ATOMIC_MEM) and
+      who waits on it in memory.
+    - Every 30 s the journal gets the 40 most-waited labels. At most 8,192 labels are kept.
+  - **xc439** (`k439/mkxc439.py`, `BC5_0439_XH_CALLS=1`; not yet run).
+    - xh439's copy of a title dcb lays each call (INDIRECT_BUFFER, bit 20 clear) out in place, the target's chains
+      followed, so `xh_find_cut` sees the waits inside.
+    - Kept as the call packet (counted): after a COND_EXEC or SET_PREDICATION; an unmapped or empty target; a target
+      flatten refuses; past `kMaxFlatDwords`.
+- **Runners for the first title and the second title** (`k439/mkt4439.py` -> `k439/t4/ab439.sh`, `start439g.sh` on the box):
+  - derived from exp 0442's `ab442r.sh` and exp 0413's `start0413g.sh`;
+  - the kernel log read with `journalctl -k` in dmesg's form, in place of `sudo -n dmesg`;
+  - `AB_KIND`, `AB_SECS`, `AB_LEAN`.
+
+#### Item 4: the first title with xh439 (priv58 normal, census + wl439 on, 180 s, no input; 21:03-21:10)
+
+| Arm | flips/s from 30 s | frame median / p99 / max (ms), over 50 | soft-CP timed out |
+|---|---|---|---|
+| H (xh439 on, `XH_FLIP=0`) | 58.95 | 16.6 / 22.3 / 878, 36 | 3 |
+| Z (off) | 57.82 | 16.7 / 30.4 / 461, 45 | 0 |
+
+- Both PASS, 0 kernel lines.
+- **xh439 in H:**
+  - 61,843 dcbs; none flattened (no chains).
+  - 10,210 cut with 10,211 cuts (at most 2 in one dcb), all inside a draw's state sequence; 20 queued behind a held
+    item.
+  - Held items 4 (2 under 4 ms, 1 under 16, 1 under 64).
+  - 4 flips waited on a held item, none longer than a frame. **Parts early 0.**
+  - xc439 (off): 0 calls laid out.
+- **Census:** 56 guest compute queues seen. Memory waits only on queues 32 and 40. At most 4 (H) / 5 (Z) wait-carrying
+  jobs in flight; scan 11.5 / 19.2 µs mean.
+  - **Compute jobs in 180 s: H 157,791 (115,493 carrying a wait) against Z 324,995 (282,387), at equal flips.** Not
+    explained.
+- **wl439 (the first title, t 180 s):**
+  - The dcb writes 0x0400203900, 0x0400202140 and 0x0400202d00 (each about 3,336 times). Queue 32 waits on them (about
+    165,000 times each).
+  - The dcb also writes 0x0400203b80, 0x0400202380 and 0x0400202f80 (queue 32 waits, about 31,000 each) and
+    0x0400203980, 0x0400201a40 and 0x0400202d80 (queue 40 waits, about 6,900 each).
+  - The dcb waits once a frame on 0x0400202dc0, 0x0400201840 and 0x04002039c0 (written by queue 40) and on
+    0x0400202d40, 0x0400203940 and 0x0400201d40 (written by queue 32).
+  - The other top labels are dcb-to-dcb.
+  - The table reached its 8,192 labels (420,592 notes dropped, mostly per-draw dcb labels); the top of the list is stable.
+- **The second title:** not run. It is not installed: `menu/installed.txt` names `games/TITLE2` from the NAS
+  package, and the folder is gone. Its census and title-screen check are open (the top session's word).
+
+#### Item 5: the lean A/B on the first title (priv58 lean, H vs Z, 4 rotating rounds, 180 s, MangoHud; from 21:13)
+
+- H1: 58.81 flips/s, frame median 16.67, p99 16.89, max 468 ms, 19 over 50 ms.
+- The chain's unit was stopped from outside at 21:17:56, during Z1 (systemd "Stopping", no error; not by this
+  session). Only this session's own lock line was removed afterwards. **The A/B is incomplete:** Z1-H4 not run.
+
+#### The the first title pair, read again: xh439 breaks the flip-label order (11-25 ~21:35; the top session: the maintainer saw the first title's picture not refresh in lean H1)
+
+- **No shots exist** for the normal pair or lean H1 (`start0413g.sh` takes none). This reading is from their journals.
+- **Compute jobs:** the census counts every acb submit in `xq_ring_for`, independent of xh439, so the difference is
+  not a counting artifact.
+  - H grows about 850 per s for all 180 s.
+  - Z grows about 1,100 per s to 120 s, then about 3,300 per s.
+  - H never reaches the state Z enters at about 120 s.
+- **Flip labels:**
+  - The game thread's waits on flip labels (the title waiting for its buffer): Z 37.7 s in total, H 0.46 s.
+  - H has 420 "flip label ... still set at the wait: cleared" lines; Z has 0.
+  - After the first one (100 ms waited with a flip pending), these are the immediate branch: the label is set with no
+    flip pending. It was written again after its flip had completed and cleared it.
+  - H's 3 soft-CP timeouts are all on the flip labels (0x7efcfa69c000 at 12.6 and 153.9 s, 0x7efcfa69c008 at 133.7 s;
+    WAIT_REG_MEM64 == 0, value 1).
+- **Reading:** with xh439, a frame's flip-label write, or the next frame's free-buffer wait, runs out of order with the
+  flip. Flips keep counting (59 per s) while the picture is not the frame's.
+- `dc439_flip` flushes the held parts (blocking) before the flip's post, so the flip itself is in order.
+- **Open candidates:**
+  - a cut that holds the tail with the next frame's free-buffer wait;
+  - parts sent by `xh_flush(false)` after the presenter's copy;
+  - the 20 items queued behind a held one.
+- **Next:** a pair with `FL_CATCH` / `FO_CATCH` armed and a shot every 5 s, on the top session's word. No third-title
+  run of the call fix until the first title is right.
+- **Rules fixed (11-25 ~21:30):**
+  - No sudo in any runner:
+    - exp 0438's `display438.inc` (sourced by `ab439.sh`) counted "No EDID read" with `sudo -n dmesg`; now a private
+      `t4/display439.inc` reads the journal.
+    - `k439/gate439.sh` (called by `mw439.sh` before every slot run) read the kernel log with `sudo -n dmesg` by
+      default; now `journalctl -k -b`, with the command-line exclusion in the journal's form. It admits this boot.
+  - The Plasma shell is stopped for a lean arm only with `AB_SHELL_STOP=1` (default off). Exp 0438's `ab438o.sh`
+    stopped it for every lean arm.
+  - Lean H1's Z1 partner was stopped by the top session at 21:17:56 (the maintainer at the box); Z1 is void.
+
+#### xh439's flip-label defect: the code reading (11-25 night, laptop only; the maintainer at the box)
+
+- **The order of events per frame cannot be rebuilt from today's journals.**
+  - Nothing records when each part was submitted, by which thread, or for which flip.
+  - fl439's ring is written only at a rainbow trigger. HR2's only record (`vt439-4206.6-243...fl439.txt`) is from
+    minute 19, when xh439 no longer cut.
+- **What the code guarantees.** The only flip entry in the patch is `SubmitEopFlip`. Its order:
+  1. `dc439_flip` runs `xh_flush(true)`: every held item goes, each waited for on the CPU;
+  2. (FLIP_DEFER) `g_flip_pending[index]++` and `Direct::post`;
+  3. on the completion thread, `VideoOutSubmitFlip`;
+  4. `bc5-flipdone` waits for the presenter's copy, then sets the label to 0 and `pending--`.
+  - Within one thread, every held part of an earlier dcb is submitted before the flip's post. `xh_flush(false)`
+    cannot leave an older part behind a newer flip on the same thread.
+  - The flip labels are VideoOut's buffer labels, written by the frame's RELEASE_MEM on the GPU. "Set with no flip
+    pending" therefore needs a part carrying that write to reach the GPU after its flip's post has completed.
+- **What breaks it in the code: threads.**
+  - `on_game_thread()` is `t_cq == 0`: any title thread that is not the doorbell consumer.
+  - `g_xh_held` is one global deque ("the title's thread only") with no lock.
+  - With two title threads (one submitting dcbs, one flipping, or two submitting):
+    - (a) A flip on thread B flushes thread A's held parts on B, with B's per-thread state (the tracker `t_fs`, the
+      ADR 0010 chain, the soft CP's per-thread work).
+    - (b) `xh_dcb` on A submits a cut's head, and only then pushes the tail into `g_xh_held`. A `dc439_flip` on B in
+      that window finds the deque empty and posts the flip. A's tail then goes after the flip's post. That is the
+      top session's (b): the label write lands after the flip's clear.
+  - Both are also data races on the deque.
+  - Not shown: how many threads the first title and the third title submit dcbs and flip from. Today's builds do not record
+    it.
+- **The invariant**, counted by xi439 (`k439/mkxi439.py`; normal build only; applied by `CS_WL=1` in
+  `slot439cs25.sh`; not built yet):
+  - **I1:** when a flip is queued (`dc439_flip`, before the post), no held or queued part of a dcb submitted before
+    that flip call remains unsubmitted.
+  - **I2:** the GPU order of parts equals the title's submit order.
+  - **I3** (their consequence): no flip-label write lands after its flip's clear.
+  - Counters:
+    - held at a flip's queueing (must be 0);
+    - parts submitted after a later flip was queued (must be 0; each item carries the flip count at its dcb's submit);
+    - labels set with no flip pending at the wait (must be 0; counted with xh439 on or off);
+    - parts submitted on another thread than their dcb's;
+    - entries while another thread was inside xh439;
+    - the threads that submit dcbs and that flip.
+  - A ring of the last 64 xh439 events is journalled at the first 8 violations of each kind: parts as head, whole,
+    flush(false) or flush(true), each with the flip label it writes; flip queued, posted and copied; a label set with
+    no flip pending.
+- **The third title has the same defect.**
+  - "Flip label still set at the wait: cleared" in each xh439 ride: HS2 1,547, HR1 1,235, HR2 1,563. Controls ZR1 and
+    ZR2: 0.
+  - In HR2 they fall where xh439 cuts: 1,465 in minute 1, 98 in minute 2, none after. All 1,676 cut dcbs come before
+    91 s.
+  - So the xh439 rides' picture results are void for their first two minutes. After that, in play, xh439 neither cut
+    nor caused clears: the form was inert, and the patches seen then say nothing about it either way.
+- **The check run, prepared (on the top session's word):**
+  - priv59 = priv58 + xi439, built through `slot439cs25.sh` with `CS_PRIV=59 CS_WL=1` and no arm.
+  - Then the first title, normal build, H (xh439 on, `XH_FLIP=0`) against Z (off), 180 s each.
+  - Armed: `FL_CATCH=1`, `FO_CATCH=1`, the census and wl439.
+  - A shot every 5 s (`AB_SHOT_S=5` in `t4/ab439.sh`, private `~/bc5-data/priv/t1-shots/<arm>`). No shell stop,
+    no sudo.
+  - **Pass:**
+    - the picture moves as in Z;
+    - the counters of parts after a later flip, held at queueing and labels set with no flip pending are all 0;
+    - the compute-job curve makes Z's jump at about 120 s.
+
+#### priv59 and the fix's design: one ordered queue for every title thread (11-25 ~21:35)
+
+- **priv59** (`slot439cs25.sh`, `CS_PRIV=59 CS_WL=1`, no arm; 21:30-21:34): priv58 plus xi439. Normal `be03a285`,
+  lean `93297360`, archive `38510ef1`. Warnings as before (25 / 30); the shared builds unchanged; GPU kernel lines 4 -> 4.
+- **The per-thread pieces on a dcb part's path** (priv58 source):
+  - `t_fs_valid` / `t_fs_before`:
+    - a snapshot of the register tracker, taken by `piece_check` just before `submit_split` of the same part on the
+      same thread;
+    - the tracker itself is one shared static under its own mutex: a single GFX stream, in the order parts are
+      checked;
+    - call-scoped. A flush from another thread is correct **if parts are checked in the title's order**, and only
+      then.
+  - The ADR 0010 chain (`g_chain_tl`, mode 2 by default: held across ioctls on a title thread):
+    - a part goes into the flushing thread's chain;
+    - `xh_submit_part`'s `chain_flush(1)` sends it to the kernel at once;
+    - its soft-CP replays and marks are posted when the flusher's `ChainInSubmit` scope ends. In `dc439_flip` that
+      scope ends before the flip's post.
+    - The owner's own chain must hold nothing older than the part. xh439 parts are flushed one by one, so it holds
+      none of them; anything else the owner holds is flushed when its dcb is queued.
+  - Soft-CP work (`t_gpu_done`, `t_soft_pending`, the chain's `soft` list): posted to the completion thread in post
+    order. `soft_posts_end` runs only at the end of `gc_ioctl`, but with chain mode 2 the replays of xh439's parts go
+    through the chain's list. On one thread they are posted before the flip.
+  - Call-scoped scratch, set by `piece_check` / `submit_split` themselves for each part: `t_unready` (the acb gate's
+    held label), `t_wait_given_up`, `t_keep_waits`, `t_cur_buf/n/kind`, `t_ui_buffer`, `t_ib439_*`, `t_wait_bound_ns`.
+  - The compute-ring thread's state, unused by title-thread dcb parts and at their defaults on any title thread:
+    `t_queue_idx`, `t_r438_*`, `t_compute_ring`, `t_ring`, `t_acb_from`, `t_ae439_slot`.
+  - Diagnostics only: `t_sh` (the shader dump), `t_fs415_*`.
+  - **So no owner state needs carrying to the flushing thread.** What must hold:
+    - the parts are checked and submitted in the title's order (one queue);
+    - the owner's chain is empty when its dcb is queued;
+    - the flusher is a title thread (`t_cq == 0`, `t_queue_idx == -1`; asserted).
+- **The design (xq-ordered, tag xo439; not built):**
+  - **One queue, one lock.**
+    - `g_xh_held` becomes one ordered queue under one recursive mutex M, holding every title thread's dcb items in
+      submit order;
+    - each item carries its owner, its sequence number and the flip count at its submit (xi439's `fseq`).
+  - **`xh_dcb` holds M for its whole body:**
+    - the owner's `chain_flush(1)`;
+    - the flush of what is met;
+    - then either the whole dcb queued behind a held item, or the cut: head submitted **and** tail pushed. It is one
+      critical section, so no flip can fall between the head and the tail.
+  - **The flip takes its place in that order (the barrier).**
+    - `SubmitEopFlip` takes M before `dc439_flip` and keeps it until FLIP_DEFER's `post` (or `VideoOutSubmitFlip`)
+      has been called.
+    - Inside, `xh_flush(true)` submits everything queued before the flip, by any thread. Its `ChainInSubmit` scope
+      ends (the replays posted) before the post.
+    - Everything submitted before the flip call, by any thread, is on its way to the GPU before the post, a tail
+      whose head was being submitted included.
+  - **No new waits on the compute side.**
+    - Acbs (the doorbell consumer, `t_cq != 0`) never take M, so a held part's writer is never blocked by it.
+    - A held wait is bounded as now: the 1-s recorder in the normal build.
+  - **Cost:**
+    - title threads' dcb submits are serialised through M (the console's GFX queue is one stream);
+    - while the flipping thread waits for a held part, other title threads' dcb submits wait for M, where the console
+      would let them queue behind it;
+    - a later step can make the flip an item (the form set aside after HT3) once this order is proven.
+  - **Pass:** xi439's three counters at 0 (held at a flip's queueing, parts after a later flip, labels set with no
+    flip pending), "parts submitted on another thread than their dcb's" reported, and the the first title check run's rule.
+
+#### xo439 written (11-25 night, laptop; not built: the the first title check on priv59 goes first, on the top session's word)
+
+- `k439/mkxo439.py`, switch `BC5_0439_XH_ORDER` (on unless "0", only with xh439 on); applied with `CS_XO=1` by
+  `slot439cs26.sh` (after mkxh, mkwl, mkxc, mkxi).
+- The design above, as code:
+  - `XoGuard` takes one recursive mutex M on a title thread: in `xh_dcb` for its whole body (after it, the owner's
+    `chain_flush(1)`), and in `SubmitEopFlip` from before `dc439_flip` to the function's end (the post or
+    `VideoOutSubmitFlip`).
+  - Acbs never take it. The non-direct build has an empty stub.
+- **The BC5-only stall, counted** (normal build; the top session's point): while the flip waits for a held part
+  under M, the other title threads' dcb submits wait for M, where the console's GFX queue would let them queue behind.
+  Counted:
+  - every wait for M: a histogram (< 0.1, < 1, < 4, < 16, < 64, >= 64 ms) and the longest;
+  - how many waits found M held by a flip;
+  - per thread (up to 8): waits, total and longest.
+  - **This stall is the reason the flip-as-item step comes back** once this order is proven: the flip queued as an
+    item in the same order, the title's thread not blocked.
+- Asserted (counted, must be 0): a part flushed on a thread that is not a title thread.
+- Dry run: it applies to priv59's source with every use after its declaration. Compile check comes with its build.
+
+#### The the first title check on priv59 (21:38-21:45; 1920x1080; the top session's GO): not a thread race
+
+- **Run:** the first title, normal `be03a285`, H (xh439 on, `XH_FLIP=0`) then Z (off), 180 s each, no input. Armed:
+  FL/FO catchers, census, wl439, a shot every 5 s. Both PASS, 0 kernel lines.
+- **The picture:**
+  - Z: black, then the the developer logo (about 100 s), then the first title's "press any button" title screen (from about
+    130 s).
+  - H: one black shot at 10 s. Every later screenshot timed out (10 s each) until the emulator ended. KWin takes a shot
+    at the window's next repaint, so the window presented no new frame. **The picture is frozen with xh439 on.**
+  - The shots' labels in this run are nominal (the loop added 5 s whatever spectacle took); the runner now labels
+    them by wall clock and lists timed-out shots.
+- **Compute jobs (census) at 30/60/90/120/150 s:**
+  - Z: 25.9k, 57.6k, 94.0k, 170.6k, 259.5k (the jump at the title screen);
+  - H: 19.6k, 44.5k, 69.7k, 95.1k, 123.0k. No jump: **FAIL**.
+- **xi439 in H:**
+  - 9,777 flips queued;
+  - **held at a flip's queueing 0, parts after a later flip 0** (I1 and I2 hold);
+  - parts on another thread 0, entries while another thread was inside 0;
+  - 3 threads submit dcbs (never at once), 1 flips;
+  - **labels set with no flip pending 444** (I3 broken). Force-clears in the journal: H 448, Z 13.
+- **The ring, the same every frame, on one thread:**
+  1. flip of buffer B queued;
+  2. the next dcb's 115-dword head (cut at a compute wait);
+  3. B's post and the presenter's copy (B's label cleared);
+  4. about 10 ms later, that dcb's tail (about 9,000 dwords) sent by `xh_flush(false)`. **It writes flip label B.**
+  5. Five whole dcbs follow, then the flip of the other buffer, and so on, until a later wait finds B set with no flip
+     pending.
+- **Reading:**
+  - The write to buffer B's label is in the dcb the title submits right after its flip of B, in the title's own order.
+  - BC5's flip completion clears the label once the presenter has copied the buffer (exp 0070).
+  - Without xh439 that dcb goes at once, and its GPU write usually lands before the copy and clear (13 losses in
+    180 s). With xh439 its tail waits on a compute label, and the write lands after the clear every frame.
+  - The thread race of the code reading is refuted. xo439's lock would not change this. What has to change is when
+    BC5's flip completion clears the label relative to the title's write after the flip (the top session's question
+    on the console's semantics).
+
+#### (c) What completes an EOP flip: the sources (11-25 night; the top session's question)
+
+- **The packet** (the third title's frame dump `sr439b-20261125-034116-c0`, private):
+  - It is the only write to a VideoOut buffer label in the frame's 201 pieces: submit 7 (the frame's main GFX dcb,
+    7,666 of its ops), piece 180 (an IB target of 395 dwords), dword 333.
+  - `RELEASE_MEM` `c0064900 06200504 42010000 f3f6a018 00007f98 00000001 00000000`.
+  - The address 0x7f98f3f6a018 is in the label array VideoOut hands out (index 3), not title memory. No tagged NOP or
+    other marker beside it.
+  - Fields, from Mesa `src/amd/common/sid.h` (0866ae7) lines 157-168 and `src/amd/registers/gfx10.json:845`:
+    - event type 4 = CACHE_FLUSH_TS, event index 5 = EOP;
+    - DST_SEL 1 = TC_L2;
+    - DATA_SEL 2 = a 64-bit value, the value 1.
+  - INT_SEL is 2. Mesa names only 0 and 3; TODO(verify): the meaning of 2 on gfx10. RPCSX treats exactly
+    INT_SEL 2 with DATA_SEL 2 as the flip trigger (below).
+- **RPCSX** (`~/src/rpcsx` e8ae1481a; a PS4 reference, read only):
+  - `rpcsx/iodev/dce.cpp:298-311` and `:550-569`: a flip request with `eop_nz == 1` only registers the request and
+    hands back an `eop_val`.
+  - `rpcsx/gpu/Pipe.cpp:1395-1422`: the flip is performed when the CP executes an EOP with INT_SEL 2 and DATA_SEL 2
+    whose data equals that value.
+  - The flip happens at the marker in the GFX stream, not at the call.
+- **AnyPS5** (`~/src/AnyPS5` f145139, read only):
+  - `libSceAgc/DcbState/src/Display.cpp:13-20`: `sceAgcDcbSetFlip` writes a flip packet (`0xc004105c`) into the
+    command buffer.
+  - `libSceAgcDriver/Execution/src/Driver/Queues/Submission.cpp:135-152`: the driver reserves the flip when that
+    buffer is submitted.
+  - `.../Packets/PacketExecution.cpp:188-214`: it is done (`GpuReady`) when execution reaches the packet.
+  - Also stream order: the flip is where its packet is, behind everything before it in the stream.
+- **shadPS4:** not checked out locally; not read.
+- **Where the marker sits against the flip call:**
+  - **the first title** (xi439's ring, priv59, every frame): the flip call of buffer B comes first. The dcb submitted next
+    (a 115-dword head, then a tail of about 9,000 dwords) writes B's label. So the marker, and the frame work before it
+    in that dcb, follow the call.
+  - **The third title:** not settled from the dump. sr439b records a frame from one flip call to the next, so the
+    marker in submit 7 is either the previous call's (after its call) or the next call's (before it). FO1's finding
+    (the frame's work had finished when the flip's decompress ran, and no GFX job drew into the buffer while its flip
+    was pending) fits "before the call". The counter in (a) settles it.
+- **BC5's own records:**
+  - Exp 0045 (`FLIP_DEFER`): the flip queued behind the jobs submitted before the call; measured on the first title's frame
+    rate.
+  - Exp 0069: the label model "VideoOut clears the label when the flip has happened". Who sets the label was not
+    examined.
+  - Exp 0070: the clear after the presenter's copy, measured on the first title's frame rate and label waits.
+  - None of them looked for a marker after the call.
+- **Reading the sources support:** the flip is completed by its marker in the GFX stream. VideoOut clears the label
+  after that flip.
+  - For the first title, BC5 posts the flip, decompresses (dc439) and copies one dcb early in every frame: before the frame's
+    last dcb, which holds real work and the marker.
+  - Without xh439 that dcb usually finishes before the presenter's copy, which hides it; Z's 13 clears are the times it
+    did not. With xh439 the dcb's tail waits about 10 ms on a compute label, and the copy always wins.
+  - For the third title it is the candidate for Q49 only if its marker also follows the call. (a) counts it.
+
+#### ef439: the marker-completed EOP flip (priv60) and the first title E1 (11-25 ~22:00; a GPU kernel line, R55)
+
+- **ef439** (`k439/mkef439.py`, `BC5_0439_EOP_FLIP=1`, default off; applied with `CS_EF=1` by `slot439cs27.sh` on
+  priv59's recipe, without xo439). priv60: normal `c72b2966`, lean `eb40ab5a`, archive `2a4400d0`. Warnings as before;
+  the shared builds unchanged.
+  - The title's `SubmitEopFlip` registers the request and marks the flip pending (as today), then returns.
+  - Every dcb, and every xh439 part, is scanned (IB targets included) for a RELEASE_MEM with INT_SEL 2 into
+    VideoOut's label array. It matches the oldest open request for that buffer; requests complete in call order.
+  - At the end of the title thread's submit that carried the marker, the flip's work runs as before: dc439, the post,
+    and the copy and clear.
+  - A marker before its request is kept for it.
+  - No marker in 1 s: the request completes as before. Recorded; must be 0.
+  - With xh439: no held flush at a marker-completed flip.
+- **the first title E1** (`BC5_0439_EOP_FLIP=1` alone, xh439 off; normal build, census, wl439, FL/FO catchers; 1920x1080;
+  22:00-22:03). The chain stopped after it (X1 not run).
+  - **ef439's matching:** 9,561 EOP flip requests by t 171 s, **all completed by a marker after the call**.
+    - Before the call 0, no marker 0, markers with no request 0, second markers 0; every value 1; matched behind an
+      older request 0.
+    - Call to completion: 9,418 under 4 ms, 134 under 16, 5 under 64, 2 under 256, 2 at or over 256.
+    - The markers sit in dcbs of about 9,800 dwords, about 0.1 ms after the call.
+    - "Still set at the wait: cleared": **0** (Z: 13). **the first title's order is settled: the marker follows the call,
+      in every frame.**
+  - **The picture and progress did not pass:**
+    - every screenshot after 10 s timed out, as in H;
+    - the compute curve has no jump (17.9k, 42.0k, 65.5k, 89.4k, 113.7k at 30-150 s);
+    - flips about 59 per s.
+    - With xh439 off and only the marker-completed flip, the first title also fails to reach what Z reaches. Not explained.
+  - **A GPU kernel line (R55)** at about 22:03:29: ring timeouts on comp_1.1.0, gfx_0.0.0 and comp_1.2.0
+    (DrawThread), each reset with "device wedged, but no recovery needed", and a devcoredump made.
+    - The emulator's last frame was 126.8 ms (cap 118.9 ms) at t 177.7 s. A fault record followed
+      (`captures/faults/20261125-220325`; 23 fences pending).
+    - Memory at the end: 321 MiB available, 1,982 MiB swap, GTT 12,983 of 13,312 MiB.
+    - **Correction (the maintainer, at the box, 11-25 ~22:10):** memory was at its limit and the box swapped heavily;
+      MangoHud showed 14.7 GB in use; the crash was out of memory.
+      - My first reading ("H and Z ran at the same levels", so no leak particular to E) compared only available memory
+        at 10, 70 and 130 s and GTT. It did not compare swap or the run's end, and it was wrong to state it.
+      - The fence timeouts and ring resets are read as the result of that memory exhaustion until shown otherwise.
+      - The comparison of swap and resident memory across H, Z and E (what grew in E) is open; the box did not answer
+        over ssh at 22:10.
+    - No further run on this boot (the top session told).
+
+#### H1, Z1 and E1 read again after the reboot (11-25 ~22:15; journals and the fault record only, no run)
+
+- **Memory:** all three normal runs sat at the limit, the control Z included.
+  - Swap grew from about 1.1 GB at 10 s to 1.9-2.3 GB; 250-560 MiB available; PSI full 2-10 %.
+  - E did not grow more than the others. It crossed the edge at its end (the fault record: MemAvailable 292 MiB,
+    1.97 GB swap, 12,406 MiB pinned direct).
+  - These diagnosis builds (census, wl439, the job record, the FL/FO catchers) on the first title leave no headroom.
+- **E1's hang was in play, not at the runner's stop:**
+  - The last frame line is at t 177.65 s: a 126.8 ms frame, 118.9 ms of it in the memory cap.
+  - The 23 jobs in flight had been submitted 2.27-2.42 s before the record at 182.99 s.
+  - It is a cross-queue cycle on the GPU:
+    - the dcbs (#101749, #101759, #101765) wait on 0x400202d40, 0x400203940 and 0x400201d40, which queues 32 and 40
+      write;
+    - acbs of queue 32 (#101756, #101762) and queue 40 (#101748, #101764) wait on 0x400203900, 0x400202140,
+      0x400202d80 and 0x400201a40, which the dcb writes;
+    - GFX 8 jobs, compute ring 1 7 jobs, ring 2 8 jobs.
+  - It is the way-2 dcb-acb class (the first title's wl439 pairs). EOP_FLIP had 0 open requests at t 171. Not a stop-path
+    defect. Whether the switch or the memory pressure set it off is not shown.
+- **What reached the screen:** the counters cannot see it. fo439 counts the same flips in all three (about 55 per s),
+  and the play logs have no VideoOut or present lines.
+  - The frame-profile rhythm: Z and H 16.7 ms steady; E in pairs of 28.5 and 4.8 ms. That line is written where the
+    flip's work runs, at the marker's submit end with the switch on.
+- **The title's waits in the host:**
+  - Z: label waits 0.4-1.1 s per 30 s for 90 s, then 11-16 s per 30 s from the title screen.
+  - H and E: about 0 all through. Event waits 0 in all three.
+  - Compute jobs per flip, 0-30 s: Z 17.8, H 16.5, E 14.2. 30-60 s: 18.1, 14.0, 13.5.
+  - The title's pacing and gating lie outside the host's counters (KytyPlus VideoOut).
+- **Proposed** (the top session's OK pending):
+  - vo439 counters in VideoOut, per second: flip calls, FlipQueue accepted / refused / replaced, the presenter's
+    copies, presents, flip and vblank events delivered, GetFlipStatus with the count and flipArg returned;
+  - then an E run beside a Z run on a lighter normal build (census, wl439 and the job record off) with shots.
+
+#### Tonight's the first title runs were not the first title's configuration: the private defaults pin 12.4 GB (11-25 ~22:25; reads only)
+
+- **The word:** the private trees (prep439d's kit; priv57-60) carry exp 0439's "every title" rows of 11-23 in
+  `src/bc5/switch_defaults.hpp:147-158`:
+  - IB_CHAIN, IB_CHAIN_FLAT, AGC_EOP_IDENT, FLAT_APERTURE;
+  - DMA_SYNC, DMA_SYNC_MEC, DMA_SYNC_LABEL;
+  - PREFIX_CHAINS, CHAIN_WRITERS, AT9_DMC;
+  - **`BC5_DIRECT_EAGER_GPU_WRITE=1`** and **`BC5_DIRECT_DCC_PRESENT=2`**.
+  - The shared tree has none of them for the first title: FLAT_APERTURE for TITLE2 only. The shared normal binary does not
+    contain the EAGER_GPU_WRITE word.
+  - The the first title runner (the first title's launcher with three lines changed) took the first title's own `bc5-run.env` words, the private
+    binary's defaults and the run's additions. The third-title slot drops EAGER_GPU_WRITE, NO_MERGE and VA_DEFER in
+    every arm; the the first title runner did not.
+- **The figures** (the journal's "direct:" lines):
+  - Shared normal `5727b07f`, the first title 180 s (exp 0442's q442bhf1723F1, 11-24 17:23): 2,376 to 6,646 MiB pinned. GTT 4.8
+    to 7.1 GB, available 6.6 to 4.2 GB, swap 152 to 225 MiB, PSI full at most 0.22 %.
+  - Every the first title run tonight (21:03, 21:06, 21:38, 21:41, 22:00): 7,606 to 12,406 MiB pinned from the first import.
+    GTT about 12.9 GB, available 110-560 MiB, swap 1.1 to 2.3 GB, PSI full 2-10 %.
+  - About 5.8 GB more pinned: the maintainer's 14.7 GB and the swapping.
+- **Thrashing does not separate the runs that progressed from those that did not:** Z, which reached the title
+  screen, ran at equal or higher pressure (PSI full 5.7-10 %) than H (2.5-3.7 %) and E (2.2-7.3 %).
+- **Consequences:**
+  - Z is a control only for that configuration. H's and E's picture results stay unattributed to xh439 or EOP_FLIP
+    until a run in the first title's real configuration.
+  - E1's ring timeouts are read as the end of an out-of-memory run.
+  - For bake 2: with the rows of 11-23 as they are, the first title would pin 12.4 GB and sit at the memory wall; they need a
+    decision first.
+- **Next the first title pair:** the shared launcher's words with the private exp-0439 rows set back to their shared values, plus
+  the one switch, vo439 and FL/FO on, census, wl439 and the job record off, the sampler guard armed, shots by wall
+  clock.
+
+#### Finding (11-25 night): the private binary's "every title" rows changed the first title's configuration in every run of tonight
+
+- **What:** every the first title run of 11-25 evening ran with exp 0439's "every title" defaults of 11-23 (the private
+  `switch_defaults.hpp:147-158`), not in the configuration the first title is played in. The affected runs: the pair at
+  21:03/21:06, lean H1 at 21:13, the check pair at 21:38/21:41 and E1 at 22:00.
+  - The words that matter: `BC5_DIRECT_EAGER_GPU_WRITE=1` and `BC5_DIRECT_DCC_PRESENT=2`.
+  - Pinned direct memory: 7,606 MiB at the first import, 12,406 MiB later. The shared build 5727b07f: 2,376 MiB to
+    6,646 MiB.
+  - GTT about 12.9 GB against 7.1 GB; available 110-560 MiB against about 4.2 GB; swap 1.1-2.3 GB against 225 MiB;
+    PSI full 2-10 % against at most 0.22 %. (Figures in the section above.)
+- **So the first title's Z, H and E results of tonight are marked "third-title defaults, at the memory wall", and are void
+  as the first title results.** That covers the frozen picture, the compute curves, xi439's counts and E1's ring timeouts.
+  - ef439's matching counts stay valid as code facts: the marker after the call, every frame.
+  - The thread-race refutation stays valid, because it does not depend on the configuration.
+- **The bake point:** `EAGER_GPU_WRITE=1` and `DCC_PRESENT=2` cannot go to a shared build as every-title defaults while
+  they cost the first title 5.8 GB of pinned memory. A per-title default is not the answer either (the standing rule). What
+  each would need to be universal:
+  - **EAGER_GPU_WRITE (mw439).** What the third title needs from it (section 8 above):
+    - a direct view mapped with GPU write imported whole, so that GPU writes to never-CPU-touched chunks land in
+      backed memory. Lazy backing for GFX writes would need recoverable GPU page faults, which gfx10 GFX jobs lack;
+      TODO(verify) against an amdgpu source.
+    - Its cost for the third title was about 4.1 GB; for the first title it is about 5.8 GB.
+    - The c-E arm of 11-24 showed no memory gain from it in that scene.
+    - The question to settle: can "imported at its first GPU reference" (a draw or dispatch binding it, a packet
+      writing it) be told from the mapping and the command stream alone? Importing at the map call is then not needed.
+      If yes, the universal rule is "import a GPU-write view before the first job that references it", with no map-time
+      whole import.
+  - **DCC_PRESENT=2 (dc439).** It decompresses a DCC display surface in place at its flip, starting with a drain of the
+    GPU on the title's thread.
+    - In a title whose display surfaces have no DCC it should cost nothing. Its universal form: act only on a display
+      buffer registered as compressed (VideoOut's attribute category), and take no drain otherwise.
+    - Not measured tonight: whether the first title's display buffers are registered compressed, and how much of tonight's
+      cost is DCC_PRESENT's drain rather than EAGER's memory. S against Z with only DCC_PRESENT changed would separate
+      them.
+- **Q45 (EAGER's cost):** the first title's figure is +5.8 GB pinned (12,406 against 6,646 MiB, 180 s, no input). Q45 is not
+  in this branch's docs, so the figure is given here.
+
+#### the first title in its real configuration: S against Z, then E (11-25 22:21-22:31; 1920x1080; guard 1,200 MiB)
+
+- **S** (the shared normal `5727b07f`, the first title's own launcher words):
+  - PASS 180 s, 0 kernel lines;
+  - min available 2,590 MiB, max swap 646 MiB; pinned 8,132 MiB (46 BOs) at the end.
+- **Z** (priv61 `f21bfa76`; the 12 private "every title" rows set to 0; FL/FO catchers):
+  - PASS 180 s, 0 kernel lines;
+  - min available 2,222 MiB, max swap 352 MiB; pinned 8,152 MiB (45 BOs).
+- **S against Z:**
+  - Both play the intro cinematic (the ship, the alien, the desert) with a moving picture; 28 shots each.
+  - They differ only in the window mode (S windowed, Z full screen).
+  - **priv61 with the rows off is the first title as played.**
+  - The 8.1 GB pinned against 11-24's 6.6 GB is the intro going further in the same 180 s.
+  - Shots at matching wall-clock times (private): `x439sS1/t125s` and `x439sZ1/t123s`; `t143s` and `t142s`; `t161s`
+    and `t160s`.
+- **Colours (the maintainer, at the box, photos during S, 22:23-22:24):** the colours were wrong:
+  the alien should be green, and the sand's colour is wrong (a paraphrase of his remark).
+  - The shots show the same in S and in Z (the alien grey-blue, not green).
+  - **A colour defect of the first title on the shared build, older than tonight's work:** a colour pass (grading, a LUT or a
+    format) comes out wrong. Open, to be assigned.
+- **E** (Z plus `BC5_0439_EOP_FLIP=1`, started 22:28:59): the box rebooted during the run (ssh reset about 22:31, then
+  "System is booting up"). The cause, a hang or someone's restart, and E's results are unknown until the box is back
+  and the previous boot is read.
+- **E, read after the reboot** (the GPU watch rebooted the box, not a person; the previous boot's kernel log at
+  22:30:12, about 61 s in: a gfxhub page fault at 0x0000b7a900000000 from the GFX ring, client 0x1b; the gfx ring timed
+  out, its reset failed, a GPU reset began):
+  - **Up to 52.6 s E was healthy and presenting:**
+    - vo439: 2,836 flip calls, 2,836 prepared, 2,836 completed, 2,833 presented, 0 refused; flip_status.count follows
+      the presents.
+    - ef439: 2,946 requests, all completed by their marker after the call.
+    - 60 flips per s; 5,204 MiB pinned, more than 5.5 GB available, 349 MiB swap.
+  - **The end:**
+    - The journal stops at 52.6 s; the crash lost the rest.
+    - From 52.19 s: seven soft-CP timeouts on the dcb-acb labels, where the compute writes had not landed. Z had none
+      in 180 s.
+    - In the same second: two labels set with no flip pending, force-cleared (buffer 0 at 52.28 s, buffer 1 at
+      52.39 s). Z: 0.
+    - The title's waits on a queued flip: Z 3,073, E 1.
+  - **The fault** (devcoredump `20261125-223012-devcd1.txt`): a GFX job ("bc5-ring" is BC5's submit thread for every
+    job).
+    - One reading of the address: an IB pointer with high part 0xb7a9 and low part 0. That fits command memory that
+      had already been overwritten when the CP fetched it. Not shown.
+  - **What EOP_FLIP changes:** nothing directly on the ring thread. For the title's thread:
+    - the flip's post, the label clear and the flip status come one dcb later;
+    - a `chain_flush(1)` at each completion;
+    - the frame-profile point moves to the completion.
+    - Which of these set off the stall is not shown.
+  - Two runs with the switch ended in a GPU hang (E1 at the memory wall, E2 in the real configuration); no S, Z or H
+    run did.
+- **Proposed next** (no run until the top session says so):
+  - the journal fdatasync'ed once a second while the switch is on;
+  - fl439's ring, ef's matches and the last 64 jobs dumped at the first forced clear and the first cross-queue timeout
+    after 10 s;
+  - then E beside Z again.
+- **The colour evidence** (S, the shared build; private): `t1-shots/x439sS1/t105s.png` (the bots' bridge), `t125s`
+  (the alien, grey-blue instead of green), `t143s` (the UFO), `t161s` (the desert sand). The colour defect is assigned
+  elsewhere by the top session.
+- **The served flip-label wait, checked in the code (priv61):**
+  - EOP_FLIP marks the buffer's flip pending at the call (`ef_request`, as the old path does); flipdone takes it back
+    after the copy.
+  - The served wait (exp 0069's block) looks at "pending" only while the label reads busy. A wait that finds the label
+    still 0, because the buffer's marker has not run on the GPU yet, passes at once even with that buffer's flip
+    pending.
+  - On the console the wait sits in stream order after the marker and would hold. The hole exists with or without the
+    switch.
+  - Measured (the frame profile's label waits, to 52 s): **Z waited in 583 frames (3.7 s at 40-50 s), E in 5.** In E
+    the label mostly read 0 at the wait, and the title went on with its buffer's flip still pending. Why it reads 0 in
+    E and 1 in Z is not shown.
+  - The earlier "Z 3,073 against E 1" compared a line printed once per 1,024 waits; E's count is anywhere in 1-1,024.
+    Withdrawn as a count.
+- **Loading by wall clock** (the shots, first 60 s): E is not slower than Z.
+  - "Presents" t33 and t33; the ship t39 and t38; the developer t45 and t44; the first title's studio t51 and t50.
+  - S, the shared build, is about 6 s later (the ship t42, the publisher's logo t54, the studio's logo t60).
+  - The maintainer's "long loading" is not in E's first 52 s.
+
+#### priv62 (ew439, the served wait held while the flip is pending): Z and E in the first title's real configuration (22:50-22:57)
+
+- **priv62:** normal `1215ca81`, lean `925aa8af`; warnings 25 normal and 32 lean (lean +2, to check: the new forward
+  declarations lean does not use). Runs with RR_RECORD and FL/FO on; 1920x1080; guard 1,200 MiB.
+- **Z** (switch off): PASS 180 s, 0 kernel lines.
+  - Min available 4,029 MiB, max swap 418 MiB, 6,648 MiB pinned.
+  - 10,349 frames; vo439 10,344 presented. Forced clears 0, soft-CP timeouts 0.
+  - The served waits on a flip label:
+    - label free with a flip pending: 2, passed. **Today's builds pass this wait wrongly about twice in three minutes
+      of the first title.**
+    - busy with a flip pending: 7,151;
+    - busy with nothing pending: 0;
+    - free with nothing pending: 2,768.
+- **E** (EOP_FLIP and the new rule): PASS 180 s, 0 kernel lines, forced clears 0, timeouts 0. Min available
+  3,714 MiB, max swap 412 MiB.
+  - **Only 1,655 frames (about 9 per s); 1,634 presented.**
+  - All 1,576 served waits were held by the rule, and 1,575 ended at the 100-ms bound with the flip still pending.
+  - ef439: all 1,566 completed by a marker after the call, 1,565 of them 64-256 ms after the call.
+- **Why:** the title's wait in the dcb after its flip of B is on the same buffer B, before B's new marker in that dcb.
+  - It asks whether B's previous flip has finished.
+  - The rule counted the request recorded at the call (the flip whose marker sits behind the wait), so the wait waited
+    for itself until the bound.
+  - Without the switch the old wait looks at pending only while the label reads 1, in effect the previous flip.
+- **Corrected rule (proposed):** hold while B has a flip whose marker has been submitted (matched) and not yet cleared
+  by its completion. A request whose marker is still ahead does not count.
+- **RR_RECORD's memory cost:** none visible (min available 3.7-4.0 GB, against 2.2-2.6 GB in S and Z without it).
+
+#### The box's disk freed (11-25 23:20-23:51; the maintainer's order "Pousuwaj dane z dysku", relayed by the top session)
+
+- `k439/arch439.sh`, run as a user unit (IOWeight 10, CPUWeight 10, nice 19). It moves exp 0439's closed material to
+  `/var/mnt/nas-bc5/archive-20261125/exp0439/`, one item at a time:
+  - rsync, then a checksum compare (`rsync -rc --dry-run` lists nothing) and equal file counts;
+  - only then the item is removed and a symlink left in its place, so old scripts' paths keep working, reading from the
+    NAS.
+- **Pass 1:** runs before 11-25; `d2/priv33`-`priv61`; the pinned binaries no launcher names. 441 items, 33,295 MiB.
+- **Pass 2** (`ARCH_TODAY_BEFORE=18`): 11-25's runs before 18:00 (the day's closed sections). 70 items, 23,598 MiB.
+- **0 failures.** Free on `/var/home` went from 14,979 to 54,231 MiB; the top session's own archive unit ran alongside.
+- **Kept on the box:**
+  - today's runs from 18:00 (tonight's analysis);
+  - `d2/priv62` and `priv63` and the kit (`d2/new`, `be`, `tmp`);
+  - the 13 pinned binaries that launchers name, and tonight's binaries;
+  - k439's scripts and raw logs.
+  - Nothing of the maintainer's (saves, games, his shortcuts' binaries) was touched.
+- **From now on,** big captures (frame dumps, fault records, raw logs over about 200 MB) go to the NAS path.
+
+#### The retention rule by use (11-26 00:00-00:20; the maintainer's rule relayed by the top session)
+
+- `k439/keep439.sh` (a low-priority user unit), on the box and in the NAS archive:
+  - **Deleted, rebuildable or never read again:**
+    - build trees priv33-priv60 and `d2/priv`: 20 items, 11.0 GB (priv61-63 kept);
+    - pinned binaries: 88, 9.5 GB. Kept: `5e2b27bb`, `1215ca81`, `f21bfa76`, and `138e6779`, which the maintainer's
+      `the third title's test launcher` shortcut runs.
+    - cargo targets: 0.85 GB;
+    - per-run save copies: 278, 0.58 GB (the read-only snapshots stay);
+    - .map files: 36 MB; prev and tmp kit copies: 6 MB.
+  - **Compressed in place** (zstd -10): 271 `.log` and `.txt` files over 1 MiB, 41.0 GB to about 1.5 GB.
+- **Shots:** `~/bc5-data/priv/t1-shots` 505 to 69 MB. The cited ones and one per minute per series are kept (57);
+  the derived sheets are gone.
+- **The void the first title runs' journals** (captures 21:03, 21:06, 21:38, 21:41, 22:00): the first and last 2,000 lines kept as
+  `direct.log.ends.zst`, the middle dropped.
+- **Result:** exp 0439 on the box 64 GB to 1.7 GB; its NAS archive 57 GB to 1.6 GB. The box's free space 15 GB at the
+  start of the night, 78 GB after this pass.
+- **Not yet:** the per-section NAS packs (rule 4).
+- The summary scripts read `.zst` with `zstdcat`.
+
+#### priv64 (ew3439): the EOP flip passes on the first title in its real configuration (11-26 00:41-00:47)
+
+- **ew3439** (`k439/mkew3439.py`, slot `slot439cs31.sh`): the marker counts as "in the stream" once the submit that
+  carries it has finished (at `ef_run_due`), not when `ef_scan` reads its buffer.
+  - In priv63 the title's wait for B sat in the same dcb before B's marker, and saw its own frame's flip as already
+    marked.
+  - priv64 normal `f1debff3` (lean cut by another session's run; not needed).
+- **Run:** the first title's real configuration (the private rows off), RR_RECORD and FL/FO, guard 1,200 MiB, 1920x1080;
+  exp 0446's runs and the top session's archive unit ran between the pairs.
+
+| | Z (switch off) | E (EOP_FLIP) |
+|---|---|---|
+| Result | PASS 180 s, 0 kernel lines | PASS 180 s, 0 kernel lines |
+| Min available / max swap | 3,916 / 545 MiB | 3,968 / 796 MiB |
+| Frames / presented (vo439) | 10,328 / 10,279 | 10,740 / 10,631 |
+| Forced clears / soft-CP timeouts | 0 / 0 | 0 / 0 |
+| Served waits held | 0 (2 passed with a flip pending) | 391 for a marked flip; 9,760 found only their own frame's request (not held) |
+| 100-ms bound endings with a flip pending | 0 | 0 |
+| ef439 | - | all after the call; to completion under 4 ms 7,922, under 16 2,745, under 64 60 |
+| Shots: the title screen | t40 | t39 |
+
+- **E passes:** frames and presents as Z; 0 bound endings, 0 forced clears, 0 timeouts; the same intro steps at the
+  same wall-clock marks.
+- **Z's two wrong passes** in 3 minutes are the small finding of their own (the shared builds' served wait): see priv62.
+- **E with xh439 (X; priv64, census on; 00:51:41), parked:**
+  - About 5 s into the run (00:51:47) the kernel logged "Illegal register access in command stream" (gfx_v10_0
+    priv_reg_irq) and a gfx ring timeout. The ring reset failed, and bc5-gpu-watch crashed the kernel for a reboot (up
+    again 00:52:17).
+  - Devcoredump `20261126-005147-devcd1.txt`: IB1 base 0x100f00000000 (size 0x16b0), IB2 base 0x800100015000 (size
+    0xa8).
+  - X's journal (154 lines, to t 2.3 s): one marker matched 117.8 ms after its call (start-up). The first forced
+    flip-label clear at 2.29 s, with its dumps written (`ew439-0-fl439.txt`, rr439's record).
+  - E alone had just passed (00:48:20-00:51:35: PASS 180 s, 0 kernel lines).
+  - **Parked by the top session's order** (no fourth round tonight). The combination of xh439's held parts and the
+    marker-completed flip is the suspect; not shown.
+
+#### Offline copy and performance work that needs no box (11-26 ~01:10)
+
+- **Copy:** a private folder on the laptop (private, never in git), 799 MB, 128 files.
+  `MANIFEST.sha256` and `MANIFEST.sizes`; all files verified on the laptop. It holds:
+  - priv64's sources and the kit; both switch-default tables (private and shared);
+  - tonight's journals (11-25 18:00 to now, zstd);
+  - the frame dump `sr439b-20261125-034116-c0` (tar.zst);
+  - tonight's devcoredumps and fault records;
+  - the MangoHud logs of exp 0413's raw directory; the cited shots.
+- **Work that needs no box, ranked by expected gain:**
+  1. **What the 66-ms state's GPU time is made of** (F932), from the frame dump: the passes by draw count and target
+     size (ops.tsv and index.tsv). The largest targets: 3840x2160 colour, 2176x1224 f32, 2816x2816. Find the passes
+     that scale with the render size.
+  2. **The game thread's host time** (8-12 ms per frame inside the host), from the frame-profile lines: sync, hints,
+     prepare (filter, tracker, cu, nested, copy), list, cs, label waits. Rank the calls.
+  3. **The soft-CP replay's cost:** the "soft-CP passes" ms per frame (the journals carry it), and how much of it is the
+     8-ms timeouts on the cross-queue labels.
+  4. **xh439's cut and prefix cost per frame:** piece_check plus submit_split per part, the copy into the keep pool.
+     From HR2 / HS2: about 2,400 cuts, mostly in the first 90 s.
+  5. **Candidates:**
+     - fewer soft-CP replays (the timeouts are the waits in calls; XH_CALLS would end them);
+     - the tracker prefix for chained pieces;
+     - EAGER_GPU_WRITE's memory (Q45) against its per-frame import cost.
+
+#### The third title with EOP_FLIP alone (priv64; 11-26 boot 01:02:48; 1920x1080)
+
+- The boot of 00:52:17 had a GPU kernel line at 01:00:52 (comp_1.1.0 timeout, during exp 0446's NAS check). gate439
+  refused my runs there (R55); the top session rebooted.
+- **ZT5** (a title start from the Performance memory, the film; 120 s) and **ZE5** (a title start from an empty save
+  folder; 120 s): both bound-ended, GPU kernel lines 4 -> 4.
+  - **ef439:** 1,470 of 1,471 (ZT5) and 1,504 of 1,505 (ZE5) completed by a marker after the call; before the call 0,
+    no marker 0. **The third title's marker follows the call too, as the first title's does.**
+    - Call to completion: about half under 4 ms, about a third 64-256 ms (ZT5: 757 / 147 / 60 / 505 / 1).
+  - **The film** (shots, private): clean at thumbnail size. Logos, then the village (Performance memory) or the
+    mountain title (empty start).
+  - **fo439:**
+    - "keys left not 0xFF after a decompress": 1,468 of 1,470 (ZT5), 1,579 of 1,581 (ZE5);
+    - GFX jobs drawing into a pending buffer: 2,938 and 3,160 (about 2 per flip);
+    - flips with other submits beside the decompress: 1,456 and 1,549.
+    - Soft-CP timeouts 185 and 140. The first cross-queue timeout after 10 s at about 29 s, with its dumps written.
+  - These fo439 counts need the control on the same build (ZT6) before they are read: it is running.
+- **The pinned-queue build, prepared** (`k439/mkp443.py`, `box439b3.sh`, `slot439cs33.sh` with `CS_P443=1`; not built
+  yet):
+  - exp 0443's p443 rebased: the kit's `direct.hpp` with kComputeRings 8 and kStockComputeRings 4; slots 32 + 8x24;
+  - `p443_pinned()`; the ring count 7 pinned, else at most 4;
+  - every GPU-side cross-queue wait (XQ_GFX, XQ_ACB) gated on `p443_pinned()`, so the stock driver behaves as today.
+  - Dry run: it applies to priv64's kit.
+- **ZT6, ZS5, ZS6** (11-26 01:09-01:22; ZT6 and ZS6 the control on the same build, ZS5 EOP_FLIP; boot 01:02:48):
+  - **fo439's counts are not the switch's:** "keys left not 0xFF after a decompress" is about every flip in the control
+    too (ZT6 2,509 of 2,511, ZS6 6,315 of 6,317).
+  - Jobs drawing into a pending buffer: about 2 per flip with EOP_FLIP (the frame's last dcb, after the call, as
+    designed); 3 in all in the control.
+  - **The flip rate drops with the switch:** ZT5 about 12 per s against ZT6 about 22 (125 s each). ZS5 about 9 per s
+    (2,469 flips; ended by the IO guard at 273 s, IO full 2.91) against ZS6 about 22 (6,495, bound 300 s).
+  - Likely cause, not measured apart: the third title runs DCC_PRESENT=2. dc439's flip work starts with a drain on the
+    title's thread; with the switch it runs at the end of the marker dcb's submit, so every frame waits for the GPU
+    frame in flight.
+  - Proposed: dc439's decompress queued as a GPU job behind the marker's job, and no CPU drain.
+- **The pinned-queue build** (priv65 `be7bbdc3`, then priv66 `b287966a` with the watchdog gated; normal only, lean cut
+  by another session's lock each time):
+  - The kit's `direct.hpp` (kComputeRings 8) is now also copied into the host's include (`box439b3.sh`). The host first
+    failed to compile against the shared header (kStockComputeRings missing). Both now see 8.
+  - Stock title start, priv65 (`BC5_0443_PIN=1 BC5_0439_XQ_GFX=1 BC5_0439_XQ_ACB=1`):
+    - "compute_pin absent: stock module, pinning OFF", 4 acb rings;
+    - but xq439's watchdog started and stopped the run at 5 s (exit 89, 63 waits "released"). Gated in priv66: it
+      starts only on pinned rings or for the proof.
+  - Stock title start, priv66 (the same words): **a compute ring timeout at 01:47:00** (comp_1.1.0, reset succeeded),
+    a GPU fault 6.6 s after the start, fault record `faults/20261126-014644`, exit 86. R55; the top session told.
+  - "Behaves as today on the stock driver" is not shown. The 8-ring backend layout or the XQ words are separated next
+    (PIN alone, then no p443 word).
+
+#### EOP_FLIP: status (11-26 night)
+
+- **Status:**
+  - The top session first parked the form (a message written before priv64's the first title result). It then corrected that:
+    **not parked**. priv64's E passed in the first title's real configuration.
+  - Since then, in the third title it costs about half the flip rate (dc439's drain at the completion; a design item:
+    the decompress as a GPU job behind the marker).
+  - Its combination with xh439 (X) is off tonight and waits for a design.
+- **The runs so far:**
+  - In the first title's real configuration:
+    - E (priv61): a page fault and a hang at about 61 s;
+    - E (priv62): 9 frames per s, the rule waiting on its own marker;
+    - E (priv63): the same, marking at the scan;
+    - X (priv64, with xh439): an illegal register access and a failed ring reset about 5 s in;
+    - E (priv64): **PASS**.
+  - In the third title it costs about half the flip rate (dc439's drain at completion).
+- **Findings in their own right, independent of the form:**
+  - **BC5 completes an EOP flip one dcb before its marker.** The title's marker (a RELEASE_MEM, INT_SEL 2, value 1 to
+    VideoOut's label of the buffer) follows the flip call in both the first title and the third title, in every frame (ef439:
+    0 markers before the call in any run). BC5's FLIP_DEFER posts the flip, decompresses (dc439) and copies at the call,
+    behind only the jobs submitted before it.
+  - **The served flip-label wait (exp 0069's block) passes with a flip pending when the label is not yet written:**
+    2-3 times per 3 minutes of the first title on today's builds (ew439's count in Z: 2, 3, 2).
+
+#### EAGER_GPU_WRITE: what it would need to be universal (for bake 2; 11-26 night)
+
+- **Why the third title needs it (F920 class, "K1"):**
+  - a GPU job writes into a chunk of a direct view (the "anon" heap at 0x5000000000 in the records) that the CPU never
+    wrote, so BC5's import-by-data never backed it;
+  - the GPU cannot fault a page in (gfx10 GFX jobs: no recoverable page faults; TODO(verify) against an amdgpu source).
+  - mw439 (11-21) imports every view the title maps with GPU write (KytyPlus `PROT_GPU_WRITE` 0x20; TODO(verify) the
+    bit) whole at the map call.
+  - Tonight the shared lean build without it died on the third title in this class at 3.55 s (exp 0446's record
+    `faults/20261126-010044`).
+- **Its cost:**
+  - The third title: about 4.1 GB (section 8; the census's GPU-write views 0xf3: 4,030 MiB).
+  - the first title: +5.8 GB pinned with all 12 private rows on (12,406 against 6,646 MiB).
+  - Exp 0446's run of 11-26 01:45 on priv61 with EAGER_GPU_WRITE alone: available RAM fell to 339 MiB in 4 s.
+  - **So a whole-view import at the map call cannot be universal.**
+- **What is known and not known about the K1 writes:**
+  - Not measured: whether each write into a never-CPU-written chunk is a destination the job names at submit or a
+    shader-formed address. Named destinations are a colour or depth target, a resolve, copy or DMA destination, a
+    buffer or texture bound for write in its descriptors, or a RELEASE_MEM / WRITE_DATA address. Shader-formed means a
+    flat or global store.
+  - The data to settle it exist:
+    - each K1 fault record's address and the job list in it (rr439, when the record ran);
+    - the frame dump's per-op target and descriptor tables (sr439b: ops.tsv, index.tsv, BLOCK records);
+    - the census of GPU-write views by protection (gv439, `BC5_0439_GV_CENSUS=1`).
+  - Not measured: bytes per protection value on the first title or the second title. the first title shows no K1 class without the
+    word on the shared builds (it plays without it).
+- **The candidate universal rule** (exp 0446's (2), which this record supports but has not measured):
+  - import, at submit and before the job runs, the chunks of every write destination the job names;
+  - keep the import-by-data as today; EAGER off.
+  - What a job does not name (shader-formed stores) needs a count first. If small and confined to views the title maps
+    GPU-write and never CPU-writes, those views alone could be imported whole.
+- **DCC_PRESENT=2 on a title without DCC display surfaces:**
+  - dc439 acts at each flip and begins with a drain of the GPU on the title's thread. Whether it drains for a buffer that
+    is not registered compressed: not verified.
+  - No allocation or pin of its own is known.
+  - Tonight's the first title runs had both rows on, so their 5.8 GB are EAGER's (exp 0446's run shows it).
+- **The pinned-queue build on the stock driver, separated** (boot 01:48:07; the third title's title start, 120 s each):
+  - priv66's fault record (01:46:44) named no slot or ring index past the stock four. Its tail showed acbs whose
+    memory waits were "kept for the GPU" with no writer in flight.
+  1. priv66 with no p443 word: **clean** (GPU lines 4 -> 4). The 8-ring layout and the rebase alone do not fault.
+  2. priv66 with `BC5_0443_PIN=1` alone: **clean**.
+  3. Before running the XQ words again, four XQ paths were found that run without asking `p443_pinned()`:
+     - the backend's piece rule (`direct.cpp` reads `BC5_0439_XQ_GFX` / `XQ_ACB` itself and keeps a piece's memory
+       waits on the GPU: the fault's mechanism);
+     - the host's d-path switch-off;
+     - `xq_gate()`;
+     - the arm-c hold.
+     - Fix (priv67): on a stock module both words are taken out of the environment at start-up, before the backend or
+       the host reads them.
+     - priv67 (normal `f988a49a`, lean `b1a77d6b`; lean warnings 34 against 30, to check) with
+       `BC5_0443_PIN=1 BC5_0439_XQ_GFX=1 BC5_0439_XQ_ACB=1`: **clean**. The log: "stock module, pinning OFF" and "not
+       pinned: XQ_GFX/XQ_ACB taken out".
+  - **Ready for the pin boot** (the top session arms it).
+  - Builds beside another session's run: `CS_BUILD_BESIDE=1` / `B3_BESIDE=1` (slot cs33, `box439b3.sh`).
+
+#### The pin boot (boot 02:08:20, exp 0443's module, compute_pin=1; priv67 normal `f988a49a`; title starts)
+- Run 1, XQ words without XQ_RING: every queue on ring 0, a same-ring deadlock; the watchdog drained it.
+- Run 2 (ZT14), XQ_GFX + XQ_ACB + XQ_RING: 7 rings enough, no host holds; all 5 heads stood 1.07 s from the start;
+  the watchdog drained 73 waits (exit 89). 0 F4 lines.
+- (a) ZT15, XQ_ACB alone + XQ_RING: a host submission timeout at 26.2 s (fault record `20261126-021310`, exit 86,
+  no kernel line). 0 F4 lines. The probe's writers of the acbs' unmet labels (0x2000008260/8280/81e0/82a0, >= 0x26c)
+  are RELEASE_MEMs in dcb #3874's pieces 27/30/33/35, behind that dcb's own first kept wait (piece 19, 0x20000082e0);
+  0x2000008240 is written at the end of acb #3871 (dword 1060), 0x2000008000 at the dcb's end (dword 1627); no writer
+  of 0x82e0 or 0x8340 is in the record. One second after the watchdog's CPU writes every recorded wait read met and 7
+  jobs were still not done.
+- (b) ZT16, XQ_GFX alone + XQ_RING: the watchdog at 2 s (63 waits, exit 89). **3 F4 lines**: three acb waits
+  (0x2000008000, 0x2010271fe0, 0x20000081a0) got a kernel dependency on dcb job 8's FINISHED fence while that dcb
+  waited on the GPU for acb labels: a kernel-level cycle no label write can break (exp 0443 README 17.8: a cross-ring
+  dependency waits for the whole writer job).
+- **Where RELEASE_MEM runs** (priv67 source): in the GPU stream. `policy.cpp` keeps it (only CS_DONE -> BOTTOM_OF_PIPE
+  and the INT_SEL clear). The soft CP's replay after a job's fence calls `release_mem(p, len - 1, write = !done)` with
+  `done` from `executed_offsets_of()` (direct.cpp: every type-3 packet that survived the filter): a kept RELEASE_MEM is
+  written by the GPU only; the CPU writes only packets the filter NOPed, or a whole buffer after a failed submission.
+  The hypothesis "releases replayed after the job" is refuted.
+- **A defect in a safety:** the watchdog v2 released every unmet wait it parsed in root and pieces, also waits not yet
+  reached and words holding data: in (b) it wrote 1 over words holding 0xc0017904, 0xefdf2478, 0x5c3b0000, 0x870.
+
+#### The EAGER rule's step on the stock boot (boot 02:19:03; ZT21, priv67, the third title's start)
+- `BC5_DIRECT_EAGER_GPU_WRITE=0 BC5_GUARD_DESC_TARGETS=1 BC5_0439_GV_CENSUS=1`: past 3.5 s, to 6.3 s. dt412 imported
+  the 833-dword acb's named targets at 0.413 s (6 imports, 26 MiB) and a 272-dword acb's at 1.295 s (258 MiB).
+- At 6.3 s the same 833-dword acb (job #71, 19 dispatches, largest grid 8160 groups at dword 119) wrote (TCP) at
+  0x504c939000, "anon" 0x5000000000+0x4c939000, a chunk never imported: 10 gfxhub page faults (STATUS 0x00641041),
+  comp_1.2.0 timeout and a successful ring reset; GPU lines 4 -> 19 (fault record `20261126-023123`). R55: the control
+  ZT22 was refused. The acb's write window is wider than its user data names one table deep; exp 0446's probe of the
+  buffer decides what the scan must follow.
+
+#### priv68 for the next pin boot (`k439/mkxw439.py`, `CS_XW=1`; 11-26 ~02:40)
+1. **xw439, the watchdog v3** (the defect above fixed first): per pass only each ring's head job's standing wait (the
+   first unmet wait in stream order: root, INDIRECT_BUFFER targets in place, COND_EXEC with a zero word skipping, a
+   chain ending the buffer), only by a forward write (==, >=, > with the word below the reference; a word above it is
+   taken as passed; <, <=, != never written). v2's list stays as "listed, not released".
+2. **The record before any release** ("xw439 ..." lines): each head's standing wait with its buffer and dword and kernel
+   fence; every in-flight job's kernel fence and each ring's last submitted seq (two read-only backend queries,
+   `Device::fence_signaled`, `Device::last_submitted`); g_cq_fences/items against the cap 24; F4 dependencies added and
+   skipped; a flip's drain (dc439 before/after, thread, age); every chain slot (thread, F16 phase, held segments and
+   dwords, replays, ADR 0013 holds, F10 and hold writes on standing labels); every thread (comm, state, wchan,
+   `/proc` syscall, the marked host site: the fence cap, drain(), wait_jobs(), the su436 ring mutex, g_dev_mutex, the
+   ring rule's HOLD, xq_gate, dca439's buffer wait; a SIGRTMIN+7 backtrace as object+offset for addr2line).
+3. **dca439** (`BC5_0439_DC_ASYNC`, on only with `p443_pinned()`, `=0` off): the flip's decompress goes on the GFX ring
+   in ring order behind the title's dcb, with no drain on the title's thread; the surface's plain flag and the sr439
+   work run in a `post()` behind its fence, before SubmitEopFlip's post completes the flip. Eight buffers in turn; a
+   buffer still in flight after 2 s falls back to the old drain, counted and written as a FINDING.
+4. **F4 gated on pinned rings:** with `p443_pinned()` and a GPU-side XQ word on, no F4 kernel dependency on a writer job
+   that itself carries memory waits (root or pieces); each skip journalled ("xw439 F4"); the record counts both.
+- Pin-boot words: `BC5_0443_PIN=1 BC5_0439_XQ_GFX=1 BC5_0439_XQ_ACB=1 BC5_0439_XQ_RING=1 BC5_0439_XQ_CENSUS=1
+  BC5_0439_RR_RECORD=1 BC5_0439_EOP_FLIP=1 BC5_0439_WL_TABLE=1`: a title start, then the 5-min ride if clean.
+- priv68 built 02:46 (normal `e0563de3`, lean `4b3e80e3`, archive `c6587e41`; host-native, base pins as priv67) with
+  `CS_XW=1` and dt439 (`k439/mkdt439.py`, `CS_DT=1`: `BC5_0439_DT_DEPTH=3`, `BC5_0439_DT_LOG=1`, both off by default).
+- **ZT23** (boot 02:32:56, priv68, EAGER=0 + dt412 + DT_DEPTH=3 + DT_LOG=1): the same K1 at 6.6 s (0x504c903000, acb #77,
+  833 dwords; fault record `20261126-030539`; comp_1.2.0 reset; GPU lines 4 -> 19). **Not a test of depth 3:** dt439 wrote
+  no table line; its level-3 read asked for a GPU mapping of the chunk take() had just imported, which appears only at
+  the next mapping sync, so every read was refused (my defect).
+- priv69 (03:14; normal `c79db16d`, lean `953fafc0`, archive `a33831a8`): the level-3 table read through the guest view
+  when the chunk is not yet GPU-mapped; an unreadable table journalled (first 16). ZT24 on it was refused by gate439:
+  the boot of 03:07:34 already held a gfx ring timeout from another session's run (03:15:23).
+
+#### ZT24-ZT26, the T# finding, priv71-priv73 and the log-only runs (11-26 03:17-04:32)
+- **ZT24** (priv69): dt439 read 16 level-2 plain pointers, none under a view; 0x8000000000 was not read (a V# form with 0
+  records, not a plain pair). **ZT25** (priv70, entries with no span read too, level-2 tables logged): the 833-dword acb's
+  user-data tables hold 8-dword **T# image descriptors**, `504c7d00 c1600000 0086c0ef 91b8x924 00000000 00700080 0 0`
+  (base 0x504c7d0000, 960x540, format 22 = 32_FLOAT, 9 levels) and a second at 0x504c51fc00; every K1 on record lay
+  1.2-1.4 MiB above 0x504c7d0000. The table at 0x8000000000 holds small offsets (data). Field layout: Mesa
+  `src/amd/registers/gfx10-rsrc.json` (commit 0866ae70, 2026-09-30) WORD1 BASE_ADDRESS_HI 7:0, FORMAT 28:20, WIDTH_LO
+  31:30; WORD2 WIDTH_HI 11:0, HEIGHT 27:14; WORD3 BASE_LEVEL 15:12, LAST_LEVEL 19:16, TYPE 31:28; WORD4 DEPTH 12:0; image
+  types 8-15 from `gfx6.json` of the same commit; GFX10_FORMAT 22 = 32_FLOAT.
+- **ZT26** (priv71, `BC5_0439_DT_IMAGES=1`): the 0x504c window was imported (span 0x550000) and no K1 there; the next stop
+  a WRITE at 0x50cbd13000 with PERMISSION_FAULTS 0x4, MAPPING_ERROR 0 (status 0x00741041), classed K6 "imported and
+  GPU-mapped", in a chunk dt412 forced for a 479-dword acb; suspected the K1r read-only zero cover (default on since
+  11-13). priv72 carries the K6 catcher (mapping flags in the record) and `BC5_0439_K1R_FORCED` (default off), untested.
+- Each EAGER-off start cost a boot (ZT21, ZT23-ZT26); since 03:5x no EAGER-off start without the top session's word.
+- **ZL1** (priv72, EAGER on, dt412 log-only, 150 s, clean): in anon 0x5000000000 EAGER maps 1706 chunks, the scan names
+  1694 (12 not named: 0x5020200000, 0x5020400000, 0x507ec00000-0x507fe00000), but 1424 of the named chunks come only from
+  ranges >= 64 MiB (false hits); only 270 chunks (540 MiB) from narrower ranges.
+- **Pin boot 2** (04:13:04, QT40, priv72): the watchdog record shows the title thread in guest code (not blocked in the
+  host), no flip drain, fences 8 of 24, F4 0; all 8 jobs' kernel fences unsignalled; the compute heads' standing waits
+  found and released, but the gfx dcb's not found (the walk recursed per chain and stopped at depth 8 of a 70-piece
+  chain); gfx_0.0.0 timeout and reset (GPU lines 4 -> 9). Fixed in priv73: a chain continues in a loop at the same depth,
+  address hi & 0xff as ib_chain.hpp.
+- **ZL2** (priv73 normal `e33f2c22`, EAGER on, log-only, DT_STRICT, DT_GW, 150 s, clean): (1) every eager chunk is CPU
+  soft-dirty from 2 s (the host touches every chunk under EAGER), so the chunk-level GPU-write test answers nothing; a
+  page-hash form after the host's set-up is proposed; (2) "inside one view" passes nearly every false hit (the anon view
+  is 3.4 GB): 23,092 MiB named across views by 120 s. Blind table scanning cannot tell descriptors from data; the
+  faithful rule needs the shader's own resource layout (proposal to the top session, unbuilt).
+
+#### Step 2, the page-hash sampler, and the B note (11-26 04:42-05:12, stock boot 04:18:25)
+- **ZW1** (priv73, census + wl439, XQ off, 206 s, clean): the writer of 0x20000082e0 is queue 24's acb (996 dwords):
+  root dword 66 WAIT 0x2000008000 == N, dword 211 RELEASE_MEM 0x20000082e0 = N (found in every dumped q24 acb, rr-010863
+  and later). On stock the dcb's wait on 0x82e0 is served by the soft CP and TIMED OUT at its 8 ms bound 319 times in
+  200 s (0x80c0 149, 0x81c0 84, 0x80e0 35): the stock path breaks the wait, the pinned GPU waits for real. wl439's table
+  filled (8192 labels, 2.1 M notes dropped).
+- **priv74** (normal `08d10a1c`): the page-hash sampler (`BC5_0439_DT_GW`, `BC5_0439_DT_GW_AT`): soft-dirty cleared at
+  1.0 s, every page with file data hashed; at 2/5/10/30/60/120 s a page not CPU-dirty whose hash changed was written by
+  the GPU. Limits: writes before the baseline, same-bytes writes, pages the CPU also wrote.
+- **ZL3** (third title, EAGER on, log-only, 150 s, clean): baseline 1,097,148 pages in 0.90 s; GPU-written pages 474,685
+  (1.85 GB) by 120 s. Against the narrow set (ranges < 64 MiB): 274,148 pages never named, 1,143 MiB missed (largest run
+  0x5014350000-0x50315d2000, 466 MiB at the level load ~30 s). Against all ranges: 129 pages never named, 65,445 named
+  only after the GPU wrote them (256 MiB). The big-span ranges also name real GPU-written pools: a span cut-off is not a
+  validity test.
+- **zla1G1** (the first title, its own config + sampler, 150 s, PASS): the sampler's baseline did not finish in 150 s (aliased
+  views hashed one by one, or swapped pages); the named set recorded (`zla-set.txt`).
+- **B:** `shader-resource-layout-note.md` (local checkouts only).
+- **Sampler v3/v4** (priv76 `6b98a3f5`, priv77 `4f39fc81`): pages read with process_vm_readv (a page the CPU may not
+  read gives an error, not a fault; zla1/zla2's silent stall), resident pages only, each file page once, a 20-s budget.
+  **zla3G1** (the first title, own config, PASS): 843,091 pages with data in 179 views (3.3 GB); GPU-written 262,807 pages (1.0 GB)
+  by 60 s. v4 adds pages virgin at the baseline: **ZL4** (third title, EAGER on): virgin GPU-written 0 up to 10 s, 1,381
+  pages by 30 s (pass truncated at its 20-s budget); stopped by mw439's memory guard at 73 s. The gfx_0.0.0 timeout at
+  06:01:48 was NOT ZL4's: exp 0446's second-title run started right after and hung at 51.1 s (its fault record
+  06:01:40); my first reading ("a leftover job of the killed run") was wrong. The the first title arm was refused by R60.
+- **Queue 24's RELEASE_MEM** (dword 211, as written: `c0064900 00000528 40010000 000082e0 00000020 0000030d 0 0`) is
+  already EVENT 0x28 / INDEX 5 with DATA_SEL 2, INT_SEL 0: BC5 submits it unchanged (policy.cpp:694 rewrites only
+  EVENT_INDEX 6 with DATA_SEL 0 on the GFX ring, exp 0016 run 40; clear_int_sel has nothing to clear). The dcb root writes
+  0x2000008000 = N at dword 1627 before its only chain (1635): nothing circular in the title's order.
+- **Sampler v5/v6** (priv78 `8d1b6909`, priv79 `2d6dba96`): per 2 MiB chunk, no page reads (v5: chunks newly holding
+  data, gpu-first or cpu-first by soft-dirty; v6: chunks all zero at the baseline that get GPU writes). **the first title**
+  (zla5G1, EAGER off): gpu-first 0 chunks in 150 s, cpu-first 2035: the CPU gives every chunk data before the GPU writes
+  it, so by-data import always has it. **The third title** (ZL6, EAGER on): 1833 of 2155 chunks with data are all zero
+  at 1 s; 1103 of them (~2.2 GB) get GPU writes by 120 s (48 by 3 s, 560 by 30 s, 491 by 60 s), the 0x504c K1 window
+  among them. Against that class the narrow set misses 818 (669 never named, 149 named late); all ranges miss 0 only by
+  importing nearly everything.
+- **ZL7** (priv80 normal `d110fd78`, EAGER on, log-only, 150 s, clean): sampler v6 + the narrow set + **tg439**
+  (`k439/mktg439.py`, `BC5_0439_DT_TGT`: colour/depth targets and metadata set by SET_CONTEXT_REG, offsets from Mesa
+  gfx10.json 0866ae70, and every packet memory operand). The 1071 all-zero chunks the GPU wrote first, by what named them
+  in time: colour target 86 (172 MiB; all 39 of the start), depth/HTILE/CB metadata 0, packet operand 14 (28 MiB),
+  narrow T#/V# 267 (534 MiB), only a capped >= 64 MiB range 549 (1098 MiB), nothing 155 (310 MiB). Covered by parsed
+  packets and real descriptors: 367 chunks (734 MiB); the remainder (~704 chunks, ~1.4 GB, mostly at the first level load
+  ~30 s) is what the shader's declared resources would have to name.
+- **The two endings** as they stand: following GPU-first writes costs the first title nothing (0 chunks) and needs ~2.2 GB found
+  in time for the third title; committing at map backs ~3.7 GB at the third title's start and 12.4 GB for the first title.
+- **Label coherence on stock** (priv81 normal `63bf0e6c`, `k439/mkuc439.py`: `BC5_0439_LABEL_UC=1|2` maps label chunks /
+  every guest mapping AMDGPU_VM_MTYPE_UC; `BC5_0439_REL_DST_MEM=1` gives a data-writing RELEASE_MEM DST_SEL MEM (Mesa
+  sid.h EOP_DST_SEL_MEM 0 / _TC_L2 1)); the third title's start, XQ off, 200 s each, clean. Soft-CP TIMED OUT on
+  0x20000082e0: controls 290 / 366 / 335; LABEL_UC=1 289 (invalid: 29 of 30 label chunks were mapped before named);
+  REL_DST_MEM=1 269 (524,289 releases rewritten); LABEL_UC=2 (all UC) 297. No effect: the label is not yet written when
+  polled; cache coherence is not the cause of stock's 8-ms timeouts.
+- **Run-time promotion** (the maintainer's rule of 11-26; `promotion-design.md`): log-only ZP1 (priv82 `fc5948da`):
+  view 0x5000000000 would promote at 3.17 s, view 0x2000000000 at 35.07 s; 45 chunks (90 MiB) of the latter GPU-first
+  written and never named before its promotion (the level load, ~30 s). Per-view promotion is not enough; per-run
+  promotion (first detection in any view) is proposed. The second title (x446gwD, exp 0446's arm): 2,232 all-zero chunks
+  GPU-written by 138 s, the first by ~6 s.
+
+#### Sampler v7 / v7.1, lp439 and the pin kit (11-26 11:39-13:13, stock boot 10:15:45)
+- **priv86 (v7) void.** The compile first failed on six format strings that had real newlines (the patch script's raw
+  block); then the third title crashed at 29 s on a host read at 0x200000 (strlen inside a printf): the v7 loops iterated
+  `direct_views(S)->v`, a member of a temporary `shared_ptr` that C++20 destroys before the loop body runs. The records
+  of both runs were garbage (chunk 0, 0xffff... VAs, host pointers). Fixed in priv87 (`7371be9d`): every such loop holds
+  the snapshot, and the one pointer kept past its loop (`vw`) holds it too.
+- **priv87 (v7) reruns, clean (GPU lines 0 -> 0).** The third title (EAGER on): 3 views promoted by b0 at 1.3-1.7 s,
+  all holding data when named (3412/3412, 618/618, 210/620 MiB); uncovered R1 666, b' 421, b 205, b0 205; b0 commit
+  4.65 GB. The first title (its own config): 8 views promoted, some nearly empty when named (34 of 3,232 MiB, 44 of
+  4,608 MiB); uncovered R1 186, b' 73, b0 2; commit b0 12.0 GB, b' 48 GB at 120 s.
+- **What those counts were worth (the top session's three points):**
+  1. The class (a chunk with file data, all zero, GPU-written) is not a miss in an EAGER-off run: by-data import
+     imports every chunk holding data, so the first title's 186/2 were imported before the write. v7 also cleared
+     soft-dirty before the v5 check, voiding v5's classes. And 158 of the third title's 205 b0 misses lay in direct
+     memory mapped at two VAs at once (time-aware, from the run's own map lines): soft-dirty is per mapping, so a CPU
+     write through one VA read as a GPU write at the other.
+  2. The separating fact (data fraction at naming) came out the other way round: "promote while empty" would promote
+     the first title's views and not the third's. **Refuted.**
+  3. Of the third title's non-aliased misses, 11 chunks in the ~42 s mappings were named by nothing dt412 or tg439
+     reads in 150 s (as of v7).
+- **v7.1** (`mkdt439.py`): pages keyed by (memfd, offset); per pass an alias index of every page offset two live views
+  share; a page is CPU-written when soft-dirty is set at ANY VA of its backing page (also in v5's chunk check); the
+  clear moved after v5; an unreadable page (its VA unmapped) is skipped; a 15-s budget on the add phase.
+- **lp439** (`mklp439.py`, `BC5_0439_LABEL_POLL`, `_OUT`): a 100-us poll of listed labels with every value change and
+  its time, and every RELEASE_MEM / WAIT_REG_MEM on them at submit (root and chained pieces). Stock proof
+  (mw439b-1126-1257-csZT88, priv88 `5c47ece4`, 90 s, clean): 1,220 releases and 1,221 waits on 0x20000082e0, 1,223
+  value changes each of 0x82e0 and 0x8000; a frame: dcb root dword 1627 writes 0x8000 = N, its piece 19 dword 58 waits
+  0x82e0 == N; q24's acb waits at dword 66 on 0x8000 == N and releases 0x82e0 = N at dword 211; each lands 1-3 ms after
+  its submit. The pin kit: `k439/zpq439.sh` (QT88, LABEL_UC=2, EOP_FLIP, WL_TABLE, LABEL_POLL; refuses on a stock module).
+- **priv88 (v7.1) reruns, clean.** The third title: 652 GPU-first chunks (alias-aware); b0 covers 585 in time; 66 are
+  named but not by b0 in time; 1 by nothing (0x9022800000). Of the 66, 64 (0x9006400000-0x900e3fffff) lie under a wide
+  span named before their write, but in views other than the span's base view (b0 promotes the base view only); 2 are
+  in the heap view 0x200c00000 (named narrowly, after the write; that view is eager-named by the heap lists). The
+  sampler again made no pass after ~48 s (cause not yet read). The first title: v5 still shows 1,084 "gpu-first" chunks
+  in a run with EAGER off that cannot have had GPU writes into unimported chunks: "newly holding data" is not a write
+  (a read fault on shared memory allocates a zero page); unverified which path allocates them.
+- **v7.1 three classes (laptop analysis, `k439/an71439.py`).** The third title (v71a): 652 GPU-first chunks; b0 in
+  time 585 (584 in the big views mapped with prot 0xf3, gpu_mode ReadWrite); named only narrowly or late 66; named by
+  nothing 1 (0x9022800000). All 65 non-b0 chunks with a map line are 128 KiB direct-memory batch maps with prot 0xd3,
+  which BC5 decodes as gpu_mode Read (29,218 of the run's map calls are 0xd3, 2 are 0xf3, 1 is 0xc3). TODO(verify): the
+  PS5 meaning of prot bits 0x40/0x80; if they mean GPU write, the map call names these chunks. The first title (v71b):
+  677; b0 672, late 0, none 5 (its EAGER-off config imports all of them by data). The alias index found no shared
+  offsets among live views in either run; the v7.1 drop came from per-backing-page tracking. The third title's sampler
+  still stops after ~48 s (the pass at 25 s took 22.9 s; the one from 47.9 s never journalled).
+- **Pin boot 3 (13:13:33, priv88).** PQ1 (mw439b-1126-1314-csQT88) and PQ2 (the top's run of the 11-label form): the
+  title stops in frame 0x11 at ~1.5 s, the watchdog drains it (5 waits, exit 89), GPU lines 0. Frame 0x11's dcb
+  releases (root dword 1627 0x8000, piece 1 dword 15 0x2010272fe0, 30@0 0x8280, 40@11 0x20104fa8e0) never land; every
+  compute queue waits on one of them; frames 0x0b-0x10 landed in 1-4 ms. New in 0x11: q16's 54-dword acb standing on
+  pinned ring 0 on 0x20104fa8e0 == 1 (the dcb's new release in piece 40), submitted 0.4 ms before the dcb; on stock
+  (QP1) that acb is split at its wait and reaches the GPU only after the release has landed (~25 ms after the dcb's
+  submit). The wave dumps at the stall were lost (R81: `distrobox-host-exec` on the host). priv89 (`cd24a62e`):
+  XW_CONTINUE, DCB_KEEP, ACB_KEEP_Q, XQ_HOLD_Q, XQ_RING_SKIP, the helper-only dump; PQ3/PQ4 (`k439/zpq3439.sh`,
+  `zpq4439.sh`) for pin boot 4.
+- **The top session's checks after the v7.1 classes (laptop, code and logs).** (1) No BC5 writer bypasses a view's
+  PTEs: APR direct preads into the guest VA (= host VA), AMPR memcpys into its destination VA, no pwrite /
+  copy_file_range / splice / sendfile / io_uring into the memfds, O_DIRECT ignored; the host-side memfd mappings are
+  read-only (guard MLOCK, zero canary, K1r). Unverified: soft-dirty on a copy_to_user write fault (kernel); no APR/AMPR
+  destination log to join with the 65 chunks. (2) A budget form of b0 (promote in naming order while MemAvailable minus
+  the view's unbacked size >= R): for R = 2-4 GB the third title's two 0xf3 views get in at 1.45/1.51 s (4,030 MiB) and
+  the first title is offered and takes ~10.2 GB at 2.2 s, ~7.8 GB of it holes (~9.3 GB by 43 s). Any R that admits the
+  third title's 3,412 MiB view at 1.45 s (R <= ~10.5 GB) also admits the first title's 3,198-MiB-of-holes view at
+  1.86 s: no R keeps the first title as today (least waste ~3.2 GB at R ~6.3-9.1 GB). The first title's MemAvailable at
+  start is assumed (13.96 GB, the third title's start), not measured. Conclusion: no command rule and no budget
+  separates the titles; the driver serving the write fault (exp 0443's route 4) is the universal answer.
+
+#### Finding: no rule we can read separates the titles; route 4 is the universal answer (11-26 ~14:00)
+**No rule read from the command stream (R1, b', b, b0), no map-call fact (both titles map their big views 0xf3) and no
+memory budget separates the third title's needed views from the first title's empty ones.** A chunk's state is known
+only at the GPU's write. The universal answer is the driver serving the write fault (exp 0443's route 4). (Overturned 2026-11-27: exp 0443's section 28.2 records that route as dead on this chip, the wave halts for good; the road left is the import decided at run time from the submit's own write targets.) Until that is
+proven, the third title keeps its private words (EAGER on) and stays out of the shared build.
+
+The four rules on two titles (sampler v7.1, priv88; the third title's figures cover **0-48 s only**, the first title's
+0-120 s; "uncovered" = GPU-first chunks the rule had not named by their first write):
+
+| Rule | Third title (EAGER on, 652 GPU-first) | First title (own config, 677 GPU-first) |
+|---|---|---|
+| R1 (narrow names) | 519 uncovered; commit 1,726 MiB at 25 s | 244 uncovered; 2,934 MiB at 120 s |
+| b' (wide spans as ranges) | 217 uncovered; 13,994 MiB at 25 s | 148 uncovered; 47,482 MiB at 120 s |
+| b (narrow + views a wide span promotes) | 65 uncovered; 1,726 + 4,652 MiB | 5 uncovered; 2,934 + 12,008 MiB |
+| b0 (promoted views only) | 67 uncovered (66 named late or narrowly, 1 by nothing); 4,652 MiB | 5 uncovered; 12,008 MiB (~9.3 GB of it holes) |
+
+- **The 65 non-b0 chunks of the third title:** 128 KiB batch maps with prot 0xd3 (BC5: gpu_mode Read). They are an open note, not part of the conclusion:
+  - GPU-first per soft-dirty;
+  - the file-read hypothesis is not excluded empirically;
+  - the prot-bit reading (i)/(ii) is open;
+  - they do not fault under EAGER.
+- **The first title's 5:** in view 0x3018c0000, imported by data today.
+- **The budget form of b0** (table and reasoning above): any reserve that admits the third title's 3,412 MiB view at 1.45 s also admits the first title's 3,198-MiB-of-holes view at 1.86 s.
+- **v7's limits:**
+  - a CPU and a GPU write to one page within one epoch read as CPU;
+  - a GPU write of zeros is invisible;
+  - a page that first holds data already GPU-written is reported one pass late;
+  - the third title's passes slow past 20 s (22.9 s for 538k pages) and stop after 48 s.
+- **The second title:** what b0 would pin against its lists, added when exp 0446's priv88 arm is in.
+- **Route 4's BC5 side:** `route4-bc5-side.md` (design note, ~300 lines of change, not built until lazywr passes).
+- **The second title, v7.1 (exp 0446's arm x446v71D, priv88 `5c47ece4`, EAGER off with its heap lists on, 180 s, clean;
+  sampler coverage 0-33 s, the passes stop after 32.8 s).** What b0 would pin against its lists, as a record: b0 promotes
+  11 views, 7,519 MiB (two at ~2.1 s of 2,758 and 2,736 MiB: "RenderGpuWcLarge" and "CommitIABufferAllocator"; then
+  396 MiB at 51.8 s and smaller ones to 154 s); the lists import 5,635 views, 7,772 MiB (5,612 of them named "AMM");
+  6,289 MiB are in both. Of 1,336 GPU-first chunks (the zgpu class), 493 lie in list views, 349 in b0 views, 816 in
+  neither; with EAGER off they did not fault, so by-data import held them (the class is not a fault set in an EAGER-off
+  run, as for the first title). b0 alone would leave 1,032 uncovered, 189 of them in list views (155 "AMM").
+
+#### Finding: the pinned stall is the kernel's page-table sync, one mechanism in two orders (11-26 18:35-19:14, pin boot 18:34:57)
+
+Setup: exp 0443's 0001 module (compute_pin=1, seven pinned compute rings), the third title's start (QT arm), priv93
+(normal `e9b10803`) and priv94 (normal `f5987dd0`, + va439b). The kit was rebased onto stage 1 (`k439/prep439e.sh`).
+Tools:
+- the spawner and the quick dump at every watchdog stall (`k439/mkqk439.py`);
+- the long-session runners `k439/zsess439.sh` / `k439/zls439.sh`, arms A-H and N;
+- the top session's helpers (`bc5-gpu-hang-quick` v3, `bc5-gpu-hang-dump` v4 with the compute rings);
+- kernel tracing from 18:54 (gpu_scheduler and amdgpu events), traces in exp 0443's `pin8-20261126/trace-*.txt`.
+
+22 arm runs on one boot, GPU kernel lines 0 throughout.
+
+**Two stall shapes, from the quick dump at the record:**
+- **S1:** the GFX ME inside BC5's copy of the dcb (CP_IB1 at scratch slot + 0x2a60), at piece 20's WAIT_REG_MEM on
+  0x20000082e0. That label is written by q24's acb (RELEASE_MEM at its dword 226, after a wait at dword 81 on
+  0x2000008000, which the dcb's root releases at dword 1627).
+- **S3:** the GFX ring idle (fence signalled == emitted) while BC5's dcb's fence is unsignalled.
+- In both, no wave is alive. In the HQD dump only one compute queue is inside an IB (`CP_HQD_IB_CONTROL` bit 31) and
+  every other compute ring is empty (PQ_RPTR == PQ_WPTR mod 2048).
+
+**Ruled out:**
+- A held L2 cache request: the top session's title-free eopwait3 landed the release behind the title's own ACQUIRE_MEM
+  (COHER 0x86007fc0, GCR 0x0000c3e1) with 1-5 compute queues polling.
+- An unacknowledged TLB invalidation: every GCVM_INVALIDATE_ENG REQ bit has its ACK, in every stall and on stock.
+- BC5's own ring dependencies: RING_DEPS unset, F4 deps 0.
+- A cycle in the title's streams: every label a standing acb waits on is written by a later dcb piece.
+
+**The mechanism (exp 0443 README §31, kernel v7.3.5-ogc2 `e330c7ba`):**
+1. A GEM VA unmap makes the page-table clear job (SDMA) sync to every in-flight job of the VM.
+2. Every later CS of the VM syncs to that job (`vm->last_update`).
+3. On pinned rings an in-flight job can be an acb standing in a WAIT_REG_MEM, or a dcb standing on the GPU, that only a
+   later submission can release.
+
+The traces show both orders:
+
+- **S3** (arm G, trace-190118; arm F, trace-185649):
+  ```
+  game-main  1557.337012: amdgpu_bo_move: bo=…9aa5dfe5, from=-1, to=0, size=4194304
+  game-main  1557.337185: amdgpu_vm_bo_unmap: bo=…4adcf490, start=200400, last=2005ff, flags=2
+  game-main  1557.337204: drm_sched_job_add_dep: fence=1134:9668 depends on fence=1138:63      (SDMA PT job -> standing acb)
+  game-main  1557.337231: amdgpu_vm_bo_map: bo=…9aa5dfe5, start=200400, last=2007ff, flags=8e
+  game-main  1557.338175: drm_sched_job_add_dep: fence=1142:67 depends on fence=1134:9677       (the dcb -> the PT job)
+  ```
+  In F a merge does the same: seven UNMAPs at pages 0x1000000-0x10039ff, then one MAP of the merged 60,817,408-byte
+  BO. SDMA 980:7746 → 985:161, then `drm_sched_job_unschedulable: fence=989:128 depends on unsignalled fence=980:8000`.
+- **S1** (arm D, trace-190725):
+  ```
+  game-main  1941.214443: amdgpu_cs_ioctl: fence=1397:25 (the dcb; it will stand at piece 20)
+  bc5-ring   1941.215327: amdgpu_vm_bo_unmap: bo=…fd9e2db8, start=1011200, last=10113ff, flags=2
+  bc5-ring   1941.215345: drm_sched_job_add_dep: fence=1388:8966 depends on fence=1393:50   (q16's standing acb)
+  bc5-ring   1941.215345: drm_sched_job_add_dep: fence=1388:8966 depends on fence=1397:25   (the dcb on the GPU)
+  bc5-ring   1941.215367: amdgpu_vm_bo_map: bo=…78bfee95, start=1011200, last=10113ff, flags=8e
+  kworker    1941.215930: drm_sched_job_unschedulable: fence=1395:43 depends on unsignalled fence=1388:8971  (q24's acb)
+  ```
+
+In both orders the replacement (k1r's read-only zero cover giving way to a chunk's data BO, or a merge) is an import
+made in the submit path of the very job that would release the jobs the page-table update waits for. It is a true cycle.
+
+**What does not break it:**
+- Deferring unmaps (`BC5_0439_VA_DEFER=2`, va439b in `k439/mkvd439be.py`): a new mapping overlapping a kept unmap
+  issues it at once.
+- `BC5_0439_NO_MERGE=1`: the cover swap remains (arms G/H).
+- No host-side rule about later acbs: the held job is the releaser.
+- Within the uAPI no unmap or replace escapes the sync (§31.6).
+
+**The fix:** exp 0443 is designing the kernel side, an in-place replacement that writes the new PTEs with no clearing job
+and so no sync. BC5's VA op sequences were sent to it: cover → data is an UNMAP per cover piece (READABLE) then a MAP
+(R|W|X|MTYPE_UC); a merge is n UNMAPs then one MAP; every op is a separate VA ioctl without DELAY_UPDATE. BC5 can issue
+one REPLACE per range if the patch keys on it.
+
+**Baseline without GPU waits (arm N, XQ_RING=1, XQ_GFX=0, XQ_ACB=0):**
+- 0 stalls in 141.7 s, past the film and the ~25-s load. The end was exit 65, the TextureCache compressed-video-out
+  check (an older, separate failure).
+- Flips/s (normal build with every diagnostic of this kit on): 9.5 / 8.9 / 9.1 in 10-40 s, falling to 5.2 by 141 s.
+  The stock figure for the same binary and words is still to be run.
+- Its trace (trace-191347): 307 of BC5's jobs were held behind page-table jobs and ran after a median 0.87 ms (p90
+  9.07 ms, max 26.46 ms). The sync still happens on every replacement, and it resolves when nothing stands.
+
+**Arm N against the same binary and words on stock** (zN-stock: stock boot 19:21:47, 19:23-19:27, priv94; normal
+build, every diagnostic of this kit on):
+- Stock ran its full 180-s bound with 0 stalls and exit 0. Pinned N ended with exit 65 at 141.7 s.
+- Means per 20 s from the direct.log "frame profile" lines, in ms:
+
+| Window | Pinned: flip gap / host / outside / GPU busy | Stock: flip gap / host / outside / GPU busy |
+|---|---|---|
+| 0-20 s | 106 / 1.0 / 105 / 11 | 34 / 0.9 / 33 / 11 |
+| 40-60 s | 148 / 4.6 / 143 / 8 | 131 / 4.4 / 127 / 14 |
+| 80-100 s | 169 / 8.6 / 160 / 34 | 125 / 6.0 / 119 / 74 |
+| 120-140 s | 185 / 8.4 / 176 / 58 | 116 / 5.9 / 110 / 73 |
+
+- Flips/s in the level: stock steady at 7.3-9.1; pinned falling from 6.5 to 5.1.
+- The host's own time per frame is equal in both. The difference lies outside the host, and it is there from the film on.
+- BC5's page-table holds in pinned N are not the cause: at most 228 ms per 10 s, almost none after 100 s, while the rate keeps
+  falling. The trace kept only 511,016 of 1,046,424 events, so these counts are lower bounds.
+- Reading, not measured: with every wait served on the host on seven separate rings, the title's queues round-trip through
+  the CPU more often than on stock. The target configuration (GPU waits on, with the kernel's in-place REPLACE) would not
+  carry that cost.
+
+**va439r** (`BC5_0439_VA_DEFER=3`, `k439/mkvd439be.py`, exp 0443's form a, its README section 33.8):
+- A map over kept unmaps is issued as one AMDGPU_VA_OP_REPLACE with the MAP's own bo, offset, size, va and flags.
+- Kept unmaps wholly inside the new range are never issued.
+- The rest of a partly covered kept unmap is cleared at the next submit; unmaps no map overlaps go out as plain UNMAP
+  there too.
+- Without exp 0443's 0006 module it behaves like the old pair. It is not built yet (priv95, `k439/zb95.sh`; stock proof
+  `k439/zqp4439.sh`).
+
+Not done:
+- priv95 and its stock proof;
+- the first 0006 boot (trace check: REPLACE maps with flags 0x8e, no SDMA clear job depending on a standing acb);
+- the TextureCache exit 65 on the pinned path;
+- the count of host-served waits per frame in both N runs.
+
+#### va439s / va439p and the cost of mode 4 (11-26 evening)
+
+**The first 0006 boot's arm R (priv95, trace k6aR).** The cover-to-data REPLACEs took 0006's path (28,458 REPLACE ops in
+the run, none with a page-table dependency on a user job). The three watchdog stalls:
+- **Stalls 2 and 3** were BC5's own scratch-slot regrow, a raw UNMAP + MAP outside va_unmap/va_map at kScratchVa + slot × 4
+  GiB:
+  - trace 113.99 s, slot 0x63;
+  - 127.35 s, slots 0x57 and 0x12.
+- **Stall 1** had no page-table dependency. CP_ME_HEADER_DUMP was an ACQUIRE_MEM, GRBM showed no pipe busy, and the dcb's
+  root-1627 release did not land (lp439). This is not explained yet. Arm U (LABEL_UC=0) is the test if it recurs.
+
+**va439s (priv96):**
+- With BC5_0439_VA_DEFER=3 the scratch regrow is one REPLACE of the larger BO over the slot. A slot is only taken when its
+  last job has finished (slot_seq, -EBUSY otherwise).
+- A counter of plain UNMAPs/CLEARs issued while any job of the VM is in flight is printed at every watchdog record:
+  va_unmap_now, mode 3's CLEARs, scratch_free, the snap ring, and the arena counted apart.
+
+**va439p (priv97):** BC5_0439_VA_DEFER=4, exp 0443's phase 2. At fn439_va_op, the wrapper of every raw VA op of
+direct.cpp, every MAP is issued as REPLACE and every UNMAP/CLEAR as a REPLACE with PRT pages. Only the destructor's non-raw
+userptr UNMAP stays plain. -EINVAL returns are counted.
+
+**The cost of mode 4:**
+- A GPU access to a range BC5 has released no longer faults: PRT pages read as zeros and drop writes. A class of BC5's own
+  bugs (a job using memory after its release, a missed import) becomes silent. The standing rule is that a GPU fault is a
+  bug with a record.
+- Whether the PS5 faults there is TODO(verify). No public source read here says how the console's GPU treats an access to
+  a released mapping.
+- Proposed (not built), to keep the fault visible:
+  1. Mode 4 notes each range it fills with PRT pages.
+  2. At each submit, when no job of the VM is in flight on any ring (the va439 idle test), it issues a plain UNMAP of
+     those ranges. With nothing in flight the page-table clear syncs to nothing, so it cannot stall, and the range is
+     unmapped again, so a later stray access faults with a record.
+  3. A debug switch, as a narrower form, turns this sweep on per run.
+  4. A watchdog-record line counts the PRT-held ranges, so a long-held one is visible.
+
+#### Stall 1's cause: the blanket UC mapping (11-27, the 0007 boot of 11-26 22:49, parameter 2)
+Every arm below is one run of a normal (diagnostic) build; rates are flips and frame-label steps, not lean fps.
+- **The outcomes were fixed before the runs** (11-26 night, to the top session): (i) no backward step and no stall in T1
+  and T2: the UC mapping is the mechanism; (ii) the step in both: UC is not it, and the shared 64-byte line is next, with
+  a title-free test; (iii) the step in one only: timing, neither run decides.
+- **The runs:** T1 k8u (arm U: R with `BC5_0439_LABEL_UC=0`, q24, priv99, coalescer + residency + VA log) and T2 k8n (U
+  with the VA log only, k7n's timing). Both exit 0 at 180 s, 0 stalls, 0 watchdog records, GPU lines 0. lp439 on
+  0x2000008000: 4,193 and 4,065 polls, 0 backward steps. Against them, at `LABEL_UC=2`: k7r and k7n one backward step
+  each (stall 1 at ~20.8 s), k7p (priv98) none. **Outcome (i).**
+- **Which UC reading:** the GPU cache's, not the CPU's. A stale CPU line would make the CPU read the old value while DRAM
+  held the new one; k7r's CPU poll read 0x255 at 20.785744 and then 0x254, while q24's GPU wait (a UC read from memory)
+  never passed: DRAM itself went back. A CPU line puts a value back into DRAM only when dirty, and no logged host write
+  touches the line. The reading left: a line of GL2 still holding the earlier frame's 0x254, dirtied by piece 16's TC_L2
+  release at +0x20, written back whole after the UC release had gone to memory. TODO(verify): GL2's handling of an
+  MTYPE_UC write to a line it holds, on gfx1013 (no AMD document read here states it).
+- **The rate:** frame-label steps per 10 s in the play phase (lp439): k7p (R, UC=2, no stall) 110-113; k8u 213-223; k8n
+  207-219. The top session's flip counts per 10 s (k8u 215-222) match the label steps one to one, so the factor of two is
+  not frame pacing (one frame per two flips) and not the stall (k7p had none): it is the UC mapping's own cost, every
+  guest access bypassing the GPU's caches. The first 30 s (load) are alike in all five runs.
+- **Why `LABEL_UC=2` existed:** uc439 (11-26, `k439/mkuc439.py`) tested exp 0443's reading that a TC_L2 release leaves a
+  label's new value in L2 where a memory poller would miss it. On stock it changed nothing (soft-CP timeouts 297 against
+  controls 290 / 366 / 335, above), and it was never in a default or shared build; it went into the pin kit
+  (`k439/zpq439.sh`, then `zls439.sh`'s default) as a precaution for the GPU-side waits. With 0, the CPU still sees every
+  label value (k8u's poll, 4,193 changes), so the host-served waits do not need it either.
+- **What the title asks for:** in k8u's log every one of the title's 9 logged direct-memory allocations asked memory type 12,
+  and the host's range table counted 0 memory-type edits (a1c438's `memtype 0`). The universal rule (run-time, per
+  mapping, no title condition): a guest mapping takes the GPU cache policy of the memory type the title gave that range
+  (`KernelAllocateMainDirectMemory` / `KernelMapDirectMemory`'s type, kept per range by the host); default (cached) unless
+  the type is one documented as uncached. Which PS5 type values are uncached is TODO(verify) (no public source read
+  here), so until a source exists every guest mapping keeps the default type, which is what stock BC5 always did. No arm
+  tonight needs UC anywhere; BC5's own scratch keeps its MTYPE_UC (exp 0016), which is BC5's buffer, not the title's.
+- **priv100** (`k439/mkrd439be.py`, `prep439f.sh`, `zb100.sh`, `zp100.sh`): priv99 with the residency CS on by default in
+  the pinned layout (`BC5_0443_PIN=1` on a `compute_pin` 1 module; `BC5_0439_VA_RESIDE=0` off, `=1` on anywhere);
+  `zls439.sh`'s arms at `LABEL_UC=0` unless `LS_UC` says otherwise; the coalescer behind its switch; the map_shared busy
+  test unchanged. Residency in T1: 1,493 BOs, 0 failed, 150 µs each; exp 0443's trace: 0 maps without VALID in k8u,
+  32,243 in k8n (residency off), 0 in k7s, 537 in k7n.
+- **priv100 built and proven on stock** (11-27 07:28-07:36, stock boot 07:22:59): normal `f77fc8bc`, lean `0eb3bbc5`,
+  archive `65d4245d` (build rc 0 both, 0 errors). Arm U on stock (`LS_STOCK=1`, LABEL_UC 0, VA log, no `LS_RES`), 180 s:
+  exit 0, 0 stalls, GPU lines 0; `BC5_0443_PIN=1` with compute_pin absent: the residency line absent and mg439 "residency
+  0 BOs", the coalescer 0 ops (both off, as intended on stock). Label steps per 10 s 60-75 in play (stock's host-served
+  waits). The one "backward" change at 1.24 s is the title's start (0xffffffff then 1), the same in st98 and st99. The
+  default-on branch (pinned module) is first exercised on the next 0007/0008 boot.
+- **va439c2** (`k439/mkcc439be.py`, prep439g; not in priv100): a coalesced op stays inside one aligned 2-MiB block and
+  below 2 MiB. exp 0443 (k8u's trace): one coalesced 384-KiB mapping was cut by single-view REPLACEs (the only two cuts in
+  k8u, k7p, k8n, k7r); its source reading (amdgpu_vm_pt.c amdgpu_vm_pte_fragment, 725-770 and 840-847): a fragment of 9
+  needs a 512-page-aligned start and 512 pages left, so such an op can never become a 2-MiB PDE-as-PTE. In k8u every
+  fragment-9 write came from six single large maps at load (the 0x50... heap views, 0x2000000000, 0xfe00000000), none
+  from a coalesced op; cover pieces (k1r412) map the zero buffer at offset 0 each and can never be joined.
+
+#### Lean measurement of the pinned layout: the stock baseline (11-27 08:13-08:23, stock boot 08:05:07)
+- **Lean audit of priv100** (strings of normal `f77fc8bc` / lean `0eb3bbc5`, and the `#ifndef BC5_LEAN` blocks): lean keeps
+  the pin path and its 7 rings, XQ_GFX/XQ_ACB, dca439, EOP_FLIP, EAGER, VA_DEFER=3, residency's default, LABEL_UC; it
+  drops (correctly) the watchdog, lp439, the census, the VA records, SERIAL and the ring rule, and (wrongly, layout pieces)
+  XQ_RING's wait-aware placement and xw439's F4 gate, both on rr439's lean-gated job record. priv101 (`k439/mkpl439.py`):
+  in lean a job record without journal, the placement (holds bounded at 2 s) and the F4 gate, gated on the pinned test;
+  in both builds an exit drain (quick_exit, exit, SIGTERM, SIGINT) for k9e's end (two acbs in their label waits at the
+  quit, compute ring timeouts 10 s later).
+- **Kit** (`k439/zlb439.sh`, arm LU in `slot439cs.sh`, `mhstat439.py --to`): QT's title start from the Performance save,
+  no keys, the pinned lean copy, MangoHud per frame, no shots; the same words on stock and pinned (listed in the top
+  session's note of 08:2x). The first unit (x439lb-sb) measured nothing: zlb held BOX-LOCK and mw439 refuses any lock.
+- **The scene** (40-170 s): the camera stands behind the player on a wooden boardwalk in a village at night, lantern
+  light, wind and rain, no input. One static scene, not play.
+- **sb2, priv100 lean on stock**, 40-170 s by MangoHud's clock: LUsb1 2,090 frames, 16.08 fps, 1 % low 7.50; LUsb2 2,110,
+  16.24, 12.00; LUsb3 2,033, 15.64, 7.50. Median frame time 66.6 ms in all (four 60-Hz vblanks): the scene presents at a
+  15-fps cadence with some faster frames. GPU lines 0.
+- **priv101** (`mkpl439.py`; normal `05d3af72`, lean `7e20bfce`): stock proof with `BC5_0439_PL_FORCE=1` (normal: armed,
+  "exit drain: 0 waits released" at a 100-s quit; lean LUpg1: the same lines in its play-lean.log; without the word: none);
+  stock lean baseline sb 16.32 / 16.16 / 15.33 fps (mean 15.94 against priv100 lean's 15.99: the pinned-gated code leaves
+  stock lean unchanged). The top session's pinned runs (0008 at 3, boot 09:00:46): LUp1 22.15 fps (1 % low 15.01; exit
+  drain released 3 waits, no kernel line at the end), LUp2 22.23 fps (1 % low 19.71), then comp_1.1.0 timed out at its
+  end: the drain had found 0 jobs while one compute job was past the gate and in the kernel but not yet recorded.
+  The preview pa on priv100 lean (no placement, no F4 gate) had died 7 s into the start (gfx and comp_1.1 timeouts).
+- **priv102** (`mkpl439b.py`; normal `505541ae`, lean `387f7dad`): submit_now counted in flight from the gate (counted
+  before the flag is read) to its return; the drain waits for that count before it drains. Stock proof: normal "1
+  submit(s) in progress at the flag, 0 after 0.075 s; 2 waits released"; lean "1 ... 0 after 0.002 s; 0 waits released";
+  GPU lines 0.
+- **Frame-time spread** (40-170 s): pinned ~30 % of frames at 33 ms, ~68 % at 50 ms; stock ~70 % at 67 ms. MangoHud
+  gpu_load 92 % pinned against 58 % stock with GPU power 38 against 40.6 W: a busy flag that counts CP waits, so the
+  pinned frame is probably bound by the cross-queue dependency chain, not shading (an inference; per-thread CPU and a
+  CP-wait sample to decide it).
+- **LUq1** (priv102 lean, pinned 0008 at 3): 22.04 fps, then a stall at ~161 s (gfx + comp_1.1/1.2/1.3), the fault
+  record (fr412) with no job state. **k10** (priv102 normal): the exit drain released 74 waits in 5 s and three jobs stood;
+  the watchdog's record: every wait of the three met or above its reference from the CPU's view; q24 waits == 1 then == 2
+  on six labels reading 2: the drain's head-walk wrote 1, read it "met" 20 ms later and wrote 2 before the CP saw the 1
+  (my reading). A second lean stall (top's profile run on the ten-ring module, ~94 s) left no job state either.
+- **priv103** (`mkpl439c.py`, `mkpl439d.py`; normal `c24ea127`, lean `0999834d`): lean heads.txt in the fault record (jobs
+  in flight, each ring's head and standing wait, the writers of its label, the reserved queues); exit drain v2 in both
+  builds: a ladder over all jobs in flight, each label written with the next value still needed by an unmet ==, >=, >
+  wait, ascending and cycling, at most once per 100 ms (== waits >= 0x1000 above skipped). Stock proof with PL_FORCE:
+  normal 0 writes / 0 left; lean 83 writes, 0 left in 0.046 s, heads.txt written; GPU lines 0.
+- **game-main** (the top session's /proc and ftrace samples beside a lean pinned run): 85 % user, 9.7 % system; per frame
+  ~75 futex (completion-queue wakes, the device mutex against bc5-ring), ~55 fstat (the direct sync's memfd st_blocks
+  check, two kinds per submit), ~27 ioctl (the submits): ~1 ms a frame. The remaining ~38 ms a frame is the title's own
+  code (or a spin in it on GPU progress): stack samples pending.
+- **LUr1** (priv103 lean, ten-ring module 45644fd5 at 3): 22.66 fps over the window, then at the bound the exit failed:
+  q24's acb was placed (acb_ring, before submit_now's gate) and blocked at the gate after the flag; the ladder skipped the
+  dcb's standing == 1 on a word reading 0xdeadbeef (the title's fill, not BC5's) by the "far above" rule; the host's 2-s
+  fence timeout took the fault path (_exit(86)) before the drain finished. heads.txt named it.
+- **priv104** (`mkpl439e.py`; normal `a9119021`, lean `f99b626b`): a submit whose queue holds a placement passes the
+  gate after the flag (no placement after the flag reserves); the ladder without the far-above skip; no fault path while
+  the exit flag is set. Stock proof (PL_FORCE): normal 104 ladder writes, 0 left in 0.081 s; lean 27, 0 left in 0.021 s;
+  GPU lines 0.
+
+#### The third title's stall is a CPU-blindness deadlock; priv106/107 (11-27 morning)
+- **LUu11** (priv106 lean, REL_MEM on, ten rings): 22.29 flips/s, a stall at ~171 s. Hardware (bc5-gpu-hang-quick v5,
+  the top session's watcher 1 s in) against k10's kept streams of the same scene:
+  - the dcb stands at piece 91 dword 18 (PFP's newest header WAIT_REG_MEM; ME history, newest first, the end of piece 90),
+    waiting for q24's release of 0x20000080e0 (q24's dword 3627);
+  - q24 stands at dword 3542 (CP_HQD_IB_RPTR.CONSUMED_OFFSET; umr database gc_10_1_0.reg:6650-6658: IB_CONTROL.IB_SIZE is
+    what is left to fetch), a WAIT_REG_MEM == on 0x2000008100 for frame A+1, which only the NEXT dcb's piece 11 writes;
+  - the next dcb was never submitted (gfx fences: the dcb and dc439 only); its submitter, game-main, spends half its core
+    in timed rdtsc spin loops (the top session's gshape of the live process) on a word in GPU-written direct memory;
+  - q16 (root+141, hardware) waits for the dcb's piece 94 dword 442 (by the constant offset between the two frames' done
+    words), downstream; the GPU's last completed EOP is the dcb's last done-release before piece 91 (p90+120).
+  - Reading: the GPU queues wait for the next frame, which the title's main thread does not submit while it spins on a
+    GPU-written word the CPU cannot see on a default mapping (exp 0443 linewb2: a TC_L2 release is visible to GPU pollers
+    at once, never to the CPU until a write-back). Which word game-main spins on: the watch (gwatch439.py) to come.
+  - heads.txt's positions are CPU-view lower bounds (right for the dcb and q16 here, ~3,300 dwords short for q24); its
+    "in flight" means "not yet processed by the completion thread".
+- **rm439 (REL_MEM, DST_SEL MEM) does not remove the stall** (LUu11) and is a no-op for GPU pollers.
+- **rp107 REL_POL (CACHE_POLICY 3) is refuted**: LUpol1 stalled 4.67 s in. The dcb stood on its own done word (WRITE_DATA 0,
+  later RELEASE_MEM 1) while CP_EOP_DONE named that word with DATA 1: the bypassing release landed in memory under a GL2
+  line still holding the 0, and every GPU poller read the cached 0. Word to be removed.
+- **MTYPE=1 (CC on every guest mapping)**: pinned LUcc1 16.28 flips/s, every frame at four vblanks (median 66.65 ms), no
+  stall; stock lean 11.73 fps (median 83.35). CC (and UC) cost ~1.8x per CP pair (exp 0443's mtcost): too costly blanket.
+- **priv105's c105** (one chain walk per submit): 1,048,576 cache hits checked in the normal build, 0 mismatches.
+- **k14** (priv107 normal, pinned, 3-4 s): the soft CP timed out on frame labels at ~1.9-2.0 s ("WAIT_REG_MEM on
+  0x20000082e0 timed out (fn 3 ref 0xb), continuing", 0x20000081c0 ref 0xa, and a host flip label) as the title created its
+  video decoder, and went on executing the packets after the waits; the queues then stood on those labels. A CPU replay of a
+  title's packets racing the GPU. Lean prints no such line (the lean stalls LUq1/LUr1/LUt3/LUu11 cannot be told from it).
+- **The watch** (gwatch439, the top session, k15): game-main's three hot loops are the title's own precise delay (they read
+  the TSC rate word 3194 and a flag); the main one reads a counter in the title's own data that advances about once a frame
+  (the flip count). game-main does not spin on GPU-written memory: the loop is paced by the flip.
+- **priv108** (`mktl108.py`, `tl439.py`; c105b): the frame timeline, normal only (BC5_0439_TL). Stock proof incl. the default
+  arm: normal (a) no words and (b) REL_MEM=1 clean, 0 c105 mismatches; lean (c) 16.04 fps, (d) 15.72 fps. Timeline on
+  stock: the title sets flip_rate 1 (every 2nd vblank due); BC5's vblank every 16.67 ms; EOP Ready -> present start median
+  8-9 ms (the next BC5 vblank tick), present start -> flip event 0.9 ms, "not due" 0 (no flip held for an even vblank).
+  The flip event comes at BC5's first vblank tick after the EOP (+0.9 ms): no lost vblank in the event path on stock.
+- **The graphics mode of these runs** (the maintainer's question, verified from the run): every lean LU and normal arm-U run
+  of 11-27 starts from `fn439-mode-p`, the **Performance mode ("up to 60 fps")** (p / q / r = Performance / Quality / Ray
+  Tracing, set in the title's menu on 11-24, vz439h-j). priv109's event 15 (every flip-rate change) in a stock run: rate 1 at
+  1.2 s, 0 at 1.3 s, 1 at 1.6 s, **0 at 20.7 s** (gameplay at 60 Hz); render surfaces 3840x2160. The save memory copies
+  differ only at a few bytes (13-14, 105259-60, ~401684-401700): the field is not a readable enum. The mode options
+  `ZLB_MODE` / `LS_MODE` start a run from the mode's read-only copy.
+- **priv109** (`mkp109.py`, `mka109.py`; normal `85653c8a`, lean `366dccb6`): the host-replay census, the soft-CP timeout
+  counter and acbs.txt in the fault record, BC5_0439_SOFT_HOLD (off), the timeline's acb / doorbell / flip-rate events.
+  Stock proof incl. the default arm clean (lean 15.60 / 15.75 fps). Census on stock: dcb 138 replays per 10 s, 69 with no
+  GPU marks (the whole buffer on the CPU: ~9,100 waits, ~15,000 WRITE_DATA, ~9,800 RELEASE_MEM data writes per 10 s,
+  frame-label addresses among them). Stock acbs: doorbell -> kernel submit q16 median 101 ms, q24 40 ms (bc5-ring's
+  acb_ready hold), others 0.4-3 ms.
+
+#### The mid-run stall, closed: a late no-marks replay rolls the frame labels back (11-27 afternoon; LUt3, LUu11, 143305)
+- **The record** (priv111 lean, pinned, ten rings, REL_MEM=0, TS_KEEP=1; the stall 175.5 s in; fault record
+  `faults/20261127-143305`, private): "soft-CP waits that timed out and went on: 1, the last 3.848 s before this record",
+  and the jobs in flight are 3.815-3.835 s old. cpuwrites.txt (the soft CP's last 1,024 CPU writes, oldest first) shows:
+  - 3.855 s: a replay writes the newer frame's values: 0x2000008000 <- 0x137d, 0x2000008100 <- 0x137e,
+    0x20000081a0 / 0x20000080a0 <- 0x137b, 0x2000008020 <- 0xe0a;
+  - 3.852 s: the last fences that landed (q16 #39016, q24 #39017, frame D's acbs; acbs.txt);
+  - 3.848 s: the CPU wait that gave up; the replay goes on: counter ladders (0x2010613cc0 and 0x2010613ce0 each written
+    1, 2, ... 0xe within 6 us), write 0 then release 1 pairs (0x201063d918, ...d9f8, ...db68);
+  - 3.8404-3.8399 s: the same replay's frame labels, ONE FRAME OLDER than 15 ms before: 0x2000008000 <- 0x137c
+    (was 0x137d), 0x2000008100 <- 0x137d (was 0x137e), 0x2000008260 / 8280 / 81e0 / 82a0 / 8300 / 8060 <- 0x137c,
+    0x2000008020 / 8180 <- 0xe0b. A label running backwards: impossible with the GPU as its only writer. The last CPU
+    write of the run is at 3.8399 s;
+  - 3.838-3.820 s: frame D+1 submitted on the rolled-back words (q16 #39025, q24 #39026, dcb #49111, dc439, q50 #39028;
+    no fence). heads: q50 waits 0x2000008260 == 0x137d, value 0x137c (its last writer the late replay); q51 behind q50;
+    q16 / q24 wait == 1 on words the stalled dcb writes; the dcb waits 0x20106120e0 >= 3 at 2 (piece+429).
+- **Diagnosis**: a dcb replay with no GPU marks (posted on bc5-cq behind the job's fence; one per frame) runs every packet of
+  a buffer the GPU already ran. One of its CPU waits finds a value the GPU has moved past or not yet written, waits out
+  the soft-wait limit, and the replay then executes frame D's remaining data writes over frame D+1's. D+1's GPU work
+  waits for values that were reached and undone. Same sentence as k14 (priv107 normal, 3-4 s). The kernel's timeouts and
+  resets follow.
+- **Refuted readings** (so nobody retraces them):
+  - the cache-line cycle (rp107, a bypassing release under a GL2 line holding the old value): REL_POL did not remove the
+    stall, and the stall needs no cache line: the CPU itself wrote the old values (cw107);
+  - the CPU-blindness deadlock (LUu11's reading above: game-main spinning on a GPU-written word it cannot see): the watch
+    (k15) showed game-main's loops are the title's own flip-paced delay, not a spin on GPU memory;
+  - the missing-acb reading (frame D's serving acb never submitted): acbs.txt shows q16 / q24 submitted and fenced every
+    frame up to D; what was missing was D+1's progress on rolled-back labels;
+  - REL_MEM (rm439, DST_SEL MEM): no effect on the stall (LUu11);
+  - blanket MTYPE CC/UC: costs ~1.8x per CP pair, no cure.
+- **The fix at the source**: a replay of a buffer the GPU executed writes and waits on nothing the GPU owns; it fires the
+  title's EOP events (nothing else does) and keeps BC5's own host-address words. priv112's BC5_0439_REPLAY_HOST_ONLY.
+  No guard against backwards label writes: it would hide the defect.
+
+#### The title's GPU timestamps; priv110-112 (11-27 afternoon)
+- **ts110** (priv110 normal, stock, Performance / Quality): across each frame's no-marks dcb replay the GPU's own six
+  DATA_SEL 3 timestamps span median 26.6-27.1 ms (Performance) / 28.7-29.0 ms (Quality); the replay then overwrote them
+  with the host clock spanning median 5-7 ms (min 0.6, max 12). No timestamp word was ever 0 at the replay. The title was
+  handed a GPU frame of about 6 ms where the GPU took 27.
+- **REPLAY_OBSERVE=1** (priv110: every data write and wait of a no-marks replay skipped): normal and lean exit 65 within
+  ~35 s, KytyPlus `textureCache.cpp:1239-1249` ("compressed video-out read requires clean native GPU contents": a
+  compressed VideoOut binding needs the image render-target-used or GPU-modified and not CPU-dirty). Too broad.
+- **TS_KEEP=1** (priv111: only the no-marks replay's DATA_SEL 3 writes skipped): stock lean 20.11 against 15.91 flips/s
+  (median 49.98 against 66.63 ms); pinned lean (the top session, LUk1a1) 28.07 against 22.3 the same day (median 33.34).
+  One run each. The title sets its load from the GPU's timestamps (TODO(verify) by the render size: sc111's register scan
+  read 1x1 because the title binds its context through LOAD_CONTEXT_REG(_INDEX) tables; sc112 reads them).
+- **sc110**: the viewport scissor is 16384x16384 in every dcb: no information.
+- **EOP timing** (eo110, stock): 1,745 events fired from the posted replay, all with the release's data already in memory
+  (none early); TS_KEEP=1: 1,783 of 1,786, 3 early by median 196.5 ms (open). How late an event fires after its data
+  landed needs a GPU-side time beside each EOP write: not measured yet.
+- **The Ray Tracing page fault** (pinned lean LUmr1, 54.8 s, `faults/20261127-133838`): a TCP read at 0x537dd58000 with
+  no guest range, view or GPU mapping there (K3, a hole); no view between 0x50d5400000 and 0x8000000000 (sr439). The
+  kernel's `ring:24` = 0x18 = prot_valid | prot_read (torvalds/linux 9437ee8b `amdkfd/kfd_int_process_v10.c:579-581`,
+  NotPresent `:586`; printed from `amdgpu/gmc_v10_0.c:148-150`), equal to PERMISSION_FAULTS 0x3 (the field's bits are not
+  defined in the kernel source: TODO(verify)): a read of a non-present page. Reading: a damaged pointer (its twin
+  0x507dd58000 lies inside the eager anon view, two bits apart), not a reservation BC5 left unmapped. Next: a normal Ray
+  Tracing run with dumps, searched with sr439.py.
+- **Side finding (zp112, stock, Performance)**: the normal build with BC5_0439_REPLAY_HOST_ONLY=1 ran about 19 frames/s
+  (384 / 360 dcb replays per 10 s, two runs) against about 7 without (138); the lean build was unchanged (21.4 / 21.1
+  against 21.6 flips/s). The CPU waits of each frame's no-marks replay (about 2,600 per 10 s) were the normal build's own
+  bottleneck: normal-build frame rates and timings recorded before 11-27 understate the normal build. Nothing to do.
+- **The pinned series with the fix** (the top session, ninth boot, priv112 lean, Performance, HOST_ONLY=1, REL_MEM=0,
+  twelve runs of 180 s): ten clean at 28.05-29.38 flips/s (median 33.34 ms, 1 % low 19.7-19.95); no mid-run stall in
+  twelve (the base rate before was about 1 in 6). The maintainer watched the box's screen during the series and saw no
+  picture faults (his visual verdict on priv112 lean, Performance, the start scene).
+  - h7 ended by itself at 122 s, exit 65 at the compressed video-out read: on the pinned layout dca439 sets the surface's
+    `plain` in a callback behind the decompress job's fence while the flip completes at its EOP marker (ef439); a present
+    in between reads plain == 0. priv113's dp113: the present waits for that callback (bounded 2 s).
+  - h12's exit (SIGTERM at the bound): the exit drain ran its full 5 s, 391 CPU ladder writes, 4 jobs left in flight, a
+    2-s fence timeout during it (no fault record by design, pl439e); the process exited with GPU jobs standing; the
+    kernel reset comp_1.2.0 and comp_1.1.0, gfx_0.0.0's reset failed, the box rebooted. Reading: the CPU ladder writes
+    were not seen by the GPU's pollers (a GL2 line held, as in rp107). priv113's ex113: each ladder pass also writes its
+    labels with a host WRITE_DATA job on a free compute ring, and a drain that leaves jobs writes heads.txt.
+- **priv113** (normal `b750fc6e`, lean `1fcd9d27`, archive `c8df7bc6`; mkts113 + mkdp113 + mkex113): stock proof clean,
+  GPU lines 0. **sc113, the title's internal resolution** (colour target sizes per dcb, Performance): with TS_KEEP=0 (the
+  host clock in its timestamps) the main target is a fixed 1920x1080; with TS_KEEP on it moves between 2560x1440 and
+  2432x1368 (dynamic resolution at work). The title runs a higher resolution with its real GPU time and still more frames:
+  the fixed 1080p was its answer to timestamps that made no sense. **mw113**: replays with marks wait on the CPU 150-350
+  times per 10 s on six labels (the frame labels 0x2000008000 / 0x20000080a0 and two pairs at +0xfc0 / +0xfe0), all on
+  bc5-cq1 from the kind-less path (c109's "?" row, with ~4,000-11,700 CPU WRITE_DATA per 10 s): the CPU-served chained-piece
+  flip-label waits (PIECE_WAITS); the same hazard class, open. **eo113**: one EOP event fired 194 ms before its data (BC5's
+  host EOP word) landed. **Exits** (zx113, stock, lean, window close through KWin's closeWindow and SIGTERM, 60 s): 6 of 6
+  clean with the drain forced on (the GPU ladder ran 0-1 jobs per exit), 2 of 2 in the shortcut's stock config.
+- **The result of 11-27 in one line**: with its own GPU times the title runs its dynamic resolution (1368-1440 lines) and
+  more frames; with the host clock in its timestamps it sat at a fixed 1080p (sc113, priv113, stock, Performance).
+
+#### Today's table: pinned lean, Performance, the same scene (fn439-mode-p, ten rings, 11-27)
+| Build | Fix in it | flips/s | Frames | Failures |
+|---|---|---|---|---|
+| priv104-109 | (before) | 21.5-22.7 | median 50 ms | a mid-run stall about 1 run in 6 |
+| priv111 | TS_KEEP | 28.07 (1 run) | median 33.34 ms | then a stall (143305) |
+| priv112 | TS_KEEP + HOST_ONLY | 28.05-29.47 (12 runs) | median 33.34 ms | 1 exit 65 (h7), 1 exit hang (h12) |
+| priv113 | + dp113, ex113 | 27.49-30.33 (6 runs) + 12 exits | median 33.33-33.35 ms | none; two single long frames (649.9 ms, 1266.8 ms, ~85 s in) to explain |
+- **The Ray Tracing page fault is the roll-back class** (stock, priv113 normal, fn439-mode-r, the title's flip rate 1
+  from 1.3 s, main colour target 3072x1728): the default arm faulted 108.2 s in (a scalar-cache read at 0x5876b26000, a hole;
+  the low 32 bits inside the eager anon view, the high byte wrong, as the pinned fault's 0x537dd58000) after 387 soft-CP
+  waits had timed out and gone on, all 387 in no-marks dcb replays (on 0x20000080c0 178, 0x20000080e0 92, 0x20000081c0 39,
+  0x20000082e0 25, ...). With BC5_0439_REPLAY_HOST_ONLY=1: two normal runs of 240 s and one lean of 180 s, 0 timeouts,
+  no fault; lean 16.10 flips/s (median 66.66 ms). The pinned repeat with HOST_ONLY is open.
+- **Stock lean, priv113, HOST_ONLY=1, by mode**: Performance 21.47 flips/s (the title's flip rate 0 from ~21 s, render
+  2432x1368-2560x1440); Ray Tracing 16.10 flips/s (flip rate 1 from 1.3 s, both normal runs' timelines; render 3072x1728).
+
+#### The other two titles on the private build (11-27 evening, stock)
+- **The first title** (za114, the installed image, a save copy per run, the the first title's route script route, 200 s, lean MangoHud
+  40-170 s): shared lean 58.16 / 58.83 flips/s, private priv114 lean + HOST_ONLY=1 57.42 / 58.39 (median 16.67 ms all; the
+  title's 60-fps cap; render 2432x1368, output 3840x2160). The private build is within the run-to-run spread. The single long
+  frames (1.1-3.4 s) fall at the save load (67-70 s), in both builds. Normal runs (2 + 2) exit 0, no stall.
+- **The second title** (zs114, from its NAS package, no install; the shared bc5-mount; a reflink copy of the mount's disk
+  cache; a save copy of the 11-17 snapshot per run; slot 4, 72 %, level 31; cross at 70 s, the list by 120 s, down x3,
+  cross, cross; play from about 180 s; RT on; the title's flip rate 0 from the start, the 60-fps mode). NAS-streamed runs.
+  **Disk-confounded, not a build verdict**: the disk had 48-58 GB free (the maintainer: it needs 80-100 GB), and the mount's
+  disk cache was capped at 16,508 MiB by the free space, below the route's working set, so each run evicted and re-streamed
+  0-5.5 GB from the NAS (its mount log's "dropped" lines). Lean, 260-460 s:
+  | series | run | flips/s | evicted |
+  |---|---|---|---|
+  | first | SL1 / PL2 / SL3 / PL4 | 37.37 / 34.90 / 29.02 / 27.83 | 3.4 / 3.9 / 5.5 / 2.4 GB |
+  | ABBA | PL1 / SL2 / SL3 / PL4 | 28.99 / 29.25 / 28.87 / 27.75 | 2.9 / 0.5 / 0.0 / 0.0 GB |
+  The normal census: soft-CP timeouts 0; no-marks dcb replays 23-76 per 10 s of 14,000-17,000; GPU timestamps (TS_KEEP=0)
+  in 3 replays per 10 s, the GPU-written words 0: this title does not time its frames the third title's way. To repeat on a
+  warm local cache (PL, SL, SL, PL; nfs439 beside the fps) now that the disk has room.

@@ -50,7 +50,7 @@ From a BC-250 with nothing on it to the lean emulator, the build meant for playi
    - *File › Open game…* plays a `.ffpfsc` image or a `.pkg`, mounted read-only;
    - *File › Install game…* unpacks one into `~/bc5-data/games/` once, which makes later loads faster. Installed games are listed under *File › Installed games*. The install from this menu is new and has been tried less than *Open game*.
 
-   On the dev box's shared builds no title needs a module pack for `libSceAgc`, `libSceAgcDriver` or `libScePsml` any more (F916); a build from this script still does, until the script applies the second patch (see "You need" above).
+   On the dev box's shared builds no title needs a module pack for `libSceAgc`, `libSceAgcDriver` or `libScePsml` any more (F916); a build from this script needs none either: it applies every patch of the series.
 
 While a game runs, the lean shortcut stops the Plasma panel and desktop to free memory, and starts them again when the game ends. *F1* or the pad's PS button opens the menu, and *F2* opens the settings (controls, resolution). Before you play, read [Run](#run): a bad command buffer can hang the GPU or restart the machine. `BC5_INSTALL_NORMAL=1` also builds the normal emulator, with its measurements and logs, and adds its shortcut. The header of [`bc5-install.sh`](tools/scripts/bc5-install.sh) lists every option.
 

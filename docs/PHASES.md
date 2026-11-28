@@ -2,7 +2,7 @@
 
 Each phase ends with a gate: an experiment whose recorded result decides whether the next phase starts. A gate is "passed" only when an `experiments/NNNN-*/README.md` says so with evidence. No dates.
 
-## Where the roadmap stands (table of 2026-10-24; checked 2026-11-24, no gate has changed)
+## Where the roadmap stands (table of 2026-10-24; checked 2026-11-28, no gate has changed)
 
 | Phase | Gate | State |
 | --- | --- | --- |
@@ -104,7 +104,7 @@ Done since 2026-10-24 (selection): the cut of oversized frames under the kernel'
 
 Open as of 2026-11-24, in the order of work (the list of record is the state paragraph at the top of `docs/HANDOFF.md`):
 1. **Memory only the GPU writes is not imported** (F920): it keeps three settings in the second title's launcher and keeps the third title off the shared builds; the rule for every title costs too much on the first title (F924, Q45).
-2. **The third title**, on a private build: blocks at object borders and wrong wet-surface reflections (F923, Q47), silent machine freezes at the memory wall (F921, Q46), and the console's own order of its graphics and compute jobs on the GPU (F917, F918).
+2. **The third title**, on a private build: blocks at object borders and wrong wet-surface reflections (F923, Q47), silent machine freezes (the memory wall, F921, Q46; since experiment 0443 also a kernel-side stall as a candidate), and the console's own order of its graphics and compute jobs on the GPU (F917, F918): the module with ten pinned compute rings exists as a test module since 2026-11-27, its port into the builds is open, and the soft CP's marks (F938) are to be fixed first.
 3. **Bake 2**, a candidate that is not deployed (F924), and the unexplained 1 % lean cost of the previous bake on the first title (F907).
 4. **The build on the host**, decided and not done (HANDOFF D31, ADR 0015's amendment).
 5. **Rare hangs of the second title** whose cause is not known (Q20, Q25, Q48) and its job-system crash, not counted in long runs since the fix (Q24, Q31).

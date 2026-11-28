@@ -293,7 +293,7 @@ after the pad is unplugged and plugged in (F93). A pad is connected once, by its
 a game controller only through `SDL_CONTROLLERDEVICEADDED`, other joysticks through
 `SDL_JOYDEVICEADDED`; before, a replugged pad left a ghost on player 1 and landed on player 2.
 With two DualSense pads both pad ports use the first controller audio device SDL lists. The controller's sink and
-its ALSA `PCM` control must be at 100 %: `pad-volume.sh` here sets both (until 2026-11-24 it re-ran itself on the
+its ALSA `PCM` control must be at 100 %: `tools/scripts/launchers/pad-volume.sh` sets both (until 2026-11-24 it re-ran itself on the
 host through `distrobox-host-exec` when called in the container; the launchers run on the host now, ADR 0015), and with `--watch <pid>` keeps
 them there every 3 s while that process lives (the ALSA control comes back at 76 % on every
 plug-in, F94).

@@ -1,0 +1,262 @@
+diff --git a/include/bc5/direct.hpp b/include/bc5/direct.hpp
+index 9175978..6a6288a 100644
+--- a/include/bc5/direct.hpp
++++ b/include/bc5/direct.hpp
+@@ -19,9 +19,14 @@
+ namespace bc5::direct {
+ 
+ // ADR 0009: the kernel ring a job goes to: the GFX ring, or compute ring n (AMDGPU_HW_IP_COMPUTE,
+-// 0 <= n < kComputeRings; the BC-250 offers four to user space, experiment 0127).
++// 0 <= n < Device::compute_rings()).
++// Exp 0443 (tag cr443, README 29): kComputeRings is the compile-time MAXIMUM, the size of every per-ring array, here
++// and in the host. The run-time count is Device::compute_rings(), read at open from the kernel: with the stock
++// module 4 as before (the BC-250 offers four to user space, experiment 0127); with patch 0001's compute_pin=1 the
++// normal-priority indices, popcount(available_rings) - 1 (7 with 0001, 10 with 0003 at num_kcq=11, the maintainer's
++// target of 2026-11-26), at most kComputeRings.
+ inline constexpr int kGfxRing = -1;
+-inline constexpr int kComputeRings = 4;
++inline constexpr int kComputeRings = 16;
+ 
+ struct SubmitResult {
+     // FilterOptions::job_timestamps (experiment 0124): GPU clock at the job's start and end, 0 if none.
+@@ -171,10 +176,17 @@ public:
+                         std::uint64_t timeout_ns, bool with_gds, int ring, const std::function<void()> &before_call);
+ 
+     bool wedged() const { return wedged_; }
++    // Exp 0443 (tag cr443): the compute ring indices this device takes (see kComputeRings), and whether jobs and
++    // waits go through the kernel's ioctls directly: libdrm 2.4.134 refuses a ring index above 7 in
++    // amdgpu_cs_submit and in both fence waits, so the raw path is taken when the kernel offers more than 8
++    // compute rings, and libdrm's path otherwise (the same binary on stock, 0001 and 0003).
++    int compute_rings() const;
++    bool raw_cs() const;
+     // Experiment 0024: submit() returns once the kernel has queued the job, so that the host
+     // can prepare the next IB while the GPU runs this one. Each job in flight keeps its own
+-    // scratch buffer (128 of them: 32 for the GFX ring, 24 for each compute ring, each pool used in
+-    // turn); the host calls finish() for every pending result, in order per ring, and keeps fewer
++    // scratch buffer (32 for the GFX ring, 24 for each compute ring, each pool used in turn; exp 0443
++    // cr443: 24 per ring for up to kComputeRings rings, so a ring's pool is the same with 4 rings or 10);
++    // the host calls finish() for every pending result, in order per ring, and keeps fewer
+     // than 24 in flight on each compute ring.
+     void set_async(bool v) { async_ = v; }
+     bool async() const { return async_; }
+diff --git a/src/direct.cpp b/src/direct.cpp
+index c9fb0a4..f16ed76 100644
+--- a/src/direct.cpp
++++ b/src/direct.cpp
+@@ -24,6 +24,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstring>
++#include <ctime> // exp 0443 (tag cr443): clock_gettime
+ #include <mutex>
+ #include <shared_mutex>
+ #include <cstdlib>
+@@ -278,12 +279,14 @@ struct Device::Impl {
+     // slot 0 only. Each slot has its own VA, 4 GiB apart. Experiment 0045: 64, so that the host
+     // can let more than a dozen jobs fly (24 since experiment 0045); a slot grows to the largest
+     // IB it carried, a few hundred KiB.
+-    static constexpr int kSlots = 128;
+     // ADR 0009: slots [0, kGfxSlots) carry GFX-ring jobs, then kCompSlots for each compute ring.
+     // Each pool is used in turn, so a slot is given back in the order its ring completes jobs; one
+     // shared round would wait for a ring that has fallen behind (-EBUSY).
++    // Exp 0443 (tag cr443): 24 per compute ring as before, for up to kComputeRings (16) rings: 416 slots. Slots of
++    // rings never used stay empty (a slot's BO is made at its first job); the VAs reach kScratchVa + 416 * 4 GiB.
+     static constexpr int kGfxSlots = 32;
+-    static constexpr int kCompSlots = (kSlots - kGfxSlots) / kComputeRings;
++    static constexpr int kCompSlots = 24;
++    static constexpr int kSlots = kGfxSlots + kCompSlots * kComputeRings;
+     static constexpr int pool_first(int ring) { return ring == kGfxRing ? 0 : kGfxSlots + ring * kCompSlots; }
+     static constexpr int pool_size(int ring) { return ring == kGfxRing ? kGfxSlots : kCompSlots; }
+     ScratchBo slots[kSlots];
+@@ -485,7 +488,7 @@ struct Device::Impl {
+     }
+     int cur = 0;
+     int next_gfx = 0;                                  // the slot each ring takes next
+-    int next_comp[kComputeRings] = {pool_first(0), pool_first(1), pool_first(2), pool_first(3)};
++    int next_comp[kComputeRings] = {}; // exp 0443 (tag cr443): set at open to pool_first(k)
+     std::atomic<std::uint64_t> slot_seq[kSlots] = {}; // sequence number of the job using the slot, 0 = free
+     std::atomic<std::uint64_t> last_seq{0};            // the job queued last on the GFX ring (wait_idle)
+     std::atomic<std::uint64_t> last_seq_comp[kComputeRings] = {}; // ... on each compute ring
+@@ -544,6 +547,43 @@ struct Device::Impl {
+                      da_limits.vertices, da_limits.instances);
+     }
+ 
++    // Exp 0443 (tag cr443): the compute indices this device takes, and the raw-ioctl path (README 29).
++    int n_comp = 4;
++    bool raw_cs = false;
++    std::uint32_t ctx_id = 0; // the kernel's id of ctx (amdgpu_cs_chunk_fence_to_dep fills it from the context)
++
++    // Exp 0443 (tag cr443): wait for a job like amdgpu_cs_query_fence_status, through DRM_AMDGPU_WAIT_CS when the
++    // raw path is on (libdrm refuses rings above 7 there). The kernel takes an absolute CLOCK_MONOTONIC time
++    // (amdgpu_gem_timeout); out.status 1 = still busy at the timeout (amdgpu_cs_wait_ioctl). Returns 0 or -errno.
++    int fence_wait(int ring, std::uint64_t seq, std::uint64_t timeout_ns, std::uint32_t *expired) const {
++        if (!raw_cs) {
++            amdgpu_cs_fence f = fence_of(ring, seq);
++            return amdgpu_cs_query_fence_status(&f, timeout_ns, 0, expired);
++        }
++        if (seq == 0) { // as libdrm: a job never submitted counts as done
++            *expired = 1;
++            return 0;
++        }
++        union drm_amdgpu_wait_cs w;
++        std::memset(&w, 0, sizeof w);
++        w.in.handle = seq;
++        w.in.ip_type = ring == kGfxRing ? AMDGPU_HW_IP_GFX : AMDGPU_HW_IP_COMPUTE;
++        w.in.ring = ring == kGfxRing ? 0 : static_cast<std::uint32_t>(ring);
++        w.in.ctx_id = ctx_id;
++        if (timeout_ns == AMDGPU_TIMEOUT_INFINITE) {
++            w.in.timeout = AMDGPU_TIMEOUT_INFINITE;
++        } else if (timeout_ns != 0) {
++            timespec t{};
++            clock_gettime(CLOCK_MONOTONIC, &t);
++            const std::uint64_t now = static_cast<std::uint64_t>(t.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(t.tv_nsec);
++            w.in.timeout = timeout_ns > AMDGPU_TIMEOUT_INFINITE - now ? AMDGPU_TIMEOUT_INFINITE : now + timeout_ns;
++        }
++        const int r = drmCommandWriteRead(fd, DRM_AMDGPU_WAIT_CS, &w, sizeof w);
++        if (r != 0) return r;
++        *expired = w.out.status == 0 ? 1 : 0;
++        return 0;
++    }
++
+     // A fence of this context on `ring`.
+     amdgpu_cs_fence fence_of(int ring, std::uint64_t seq) const {
+         amdgpu_cs_fence f{};
+@@ -703,6 +743,29 @@ std::unique_ptr<Device> Device::open(const std::string &node, const OpenOptions
+         std::fprintf(stderr, "bc5-direct: amdgpu_cs_ctx_create failed\n");
+         return nullptr;
+     }
++    { // exp 0443 (tag cr443, README 29): the compute ring indices, and libdrm's path or the raw ioctls
++        drm_amdgpu_info_hw_ip cr_hw{};
++        const int cr_avail = amdgpu_query_hw_ip_info(d->impl_->dev, AMDGPU_HW_IP_COMPUTE, 0, &cr_hw) == 0
++                                 ? __builtin_popcount(cr_hw.available_rings) : 0;
++        int cr_pin = 0;
++        if (FILE *cr_pf = std::fopen("/sys/module/amdgpu/parameters/compute_pin", "r")) {
++            if (std::fscanf(cr_pf, "%d", &cr_pin) != 1) cr_pin = 0;
++            std::fclose(cr_pf);
++        }
++        int cr_n = cr_pin == 1 ? cr_avail - 1 : std::min(cr_avail, 4); // pinned: the normal-priority indices; stock: 4 as before
++        if (cr_n > kComputeRings) cr_n = kComputeRings;
++        if (cr_n < 0) cr_n = 0;
++        d->impl_->n_comp = cr_n;
++        d->impl_->raw_cs = cr_avail > 8;
++        amdgpu_cs_fence cr_f{};
++        cr_f.context = d->impl_->ctx;
++        drm_amdgpu_cs_chunk_dep cr_dep{};
++        amdgpu_cs_chunk_fence_to_dep(&cr_f, &cr_dep);
++        d->impl_->ctx_id = cr_dep.ctx_id;
++        for (int k = 0; k < kComputeRings; ++k) d->impl_->next_comp[k] = Impl::pool_first(k);
++        std::fprintf(stderr, "bc5-direct: exp 0443 cr443: compute available_rings 0x%x (%d), compute_pin %d: %d compute indices, submit path %s\n",
++                     cr_hw.available_rings, cr_avail, cr_pin, cr_n, d->impl_->raw_cs ? "raw ioctls (more than 8 rings)" : "libdrm");
++    }
+     if (opts.gds_kib != 0) {
+         amdgpu_bo_alloc_request req{};
+         req.alloc_size = static_cast<std::uint64_t>(opts.gds_kib) * 1024;
+@@ -786,7 +849,9 @@ std::unique_ptr<Device> Device::open(const std::string &node, const OpenOptions
+                 comp_kib = b;
+             }
+         }
+-        for (int k = 0; k < Impl::kSlots; ++k) {
++        // exp 0443 (tag cr443): only the pools of the rings this device uses (128 slots with 4 rings, as before)
++        const int cr_pre = Impl::kGfxSlots + Impl::kCompSlots * d->impl_->n_comp;
++        for (int k = 0; k < cr_pre; ++k) {
+             d->impl_->cur = k;
+             const std::uint64_t want = k < Impl::kGfxSlots ? gfx_kib : comp_kib;
+             if (want == 0) continue;
+@@ -1230,7 +1295,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+     if (split) flight = std::shared_lock<std::shared_mutex>(impl_->flight_mu);
+     std::unique_lock lock(impl_->mutex);
+     const bool comp = ring != kGfxRing;
+-    if (comp && (ring < 0 || ring >= kComputeRings)) { // ADR 0009
++    if (comp && (ring < 0 || ring >= impl_->n_comp)) { // ADR 0009; exp 0443 (tag cr443): the run-time count
+         r.rc = -EINVAL;
+         return r;
+     }
+@@ -1777,7 +1842,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         if (comp) {
+             if (const std::uint64_t seq = impl_->last_seq.load(); seq != 0) deps[n_deps++] = impl_->fence_of(kGfxRing, seq);
+         } else {
+-            for (int k = 0; k < kComputeRings; ++k) {
++            for (int k = 0; k < impl_->n_comp; ++k) { // exp 0443 (tag cr443): the run-time count
+                 if (const std::uint64_t seq = impl_->last_seq_comp[k].load(); seq != 0) deps[n_deps++] = impl_->fence_of(k, seq);
+             }
+         }
+@@ -1798,7 +1863,36 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         (*before_call)();
+     }
+     const double t0 = now_ms();
+-    r.rc = amdgpu_cs_submit(impl_->ctx, 0, &req, 1);
++    if (!impl_->raw_cs) {
++        r.rc = amdgpu_cs_submit(impl_->ctx, 0, &req, 1);
++    } else { // exp 0443 (tag cr443): the same job as amdgpu_cs_submit_one builds it, without its ring <= 7 check
++        drm_amdgpu_cs_chunk_ib cr_ib[ib_split::kMaxPieces]{};
++        drm_amdgpu_cs_chunk_dep cr_dep[kComputeRings + kMaxNextDeps]{};
++        drm_amdgpu_cs_chunk cr_ch[ib_split::kMaxPieces + 1]{};
++        int cr_nch = 0;
++        for (std::uint32_t k = 0; k < n_ibs; ++k) {
++            cr_ib[k].flags = static_cast<std::uint32_t>(ib_info[k].flags); // the chunk takes 32 bits (amdgpu_drm.h)
++            cr_ib[k].va_start = ib_info[k].ib_mc_address;
++            cr_ib[k].ib_bytes = ib_info[k].size * 4u;
++            cr_ib[k].ip_type = req.ip_type;
++            cr_ib[k].ip_instance = 0;
++            cr_ib[k].ring = req.ring;
++            cr_ch[cr_nch].chunk_id = AMDGPU_CHUNK_ID_IB;
++            cr_ch[cr_nch].length_dw = static_cast<std::uint32_t>(sizeof(drm_amdgpu_cs_chunk_ib) / 4);
++            cr_ch[cr_nch].chunk_data = reinterpret_cast<std::uint64_t>(&cr_ib[k]);
++            cr_nch++;
++        }
++        if (n_deps != 0) {
++            for (std::uint32_t k = 0; k < n_deps; ++k) amdgpu_cs_chunk_fence_to_dep(&deps[k], &cr_dep[k]);
++            cr_ch[cr_nch].chunk_id = AMDGPU_CHUNK_ID_DEPENDENCIES;
++            cr_ch[cr_nch].length_dw = static_cast<std::uint32_t>(n_deps * sizeof(drm_amdgpu_cs_chunk_dep) / 4);
++            cr_ch[cr_nch].chunk_data = reinterpret_cast<std::uint64_t>(cr_dep);
++            cr_nch++;
++        }
++        std::uint64_t cr_seq = 0;
++        r.rc = amdgpu_cs_submit_raw(impl_->dev, impl_->ctx, list, cr_nch, cr_ch, &cr_seq);
++        req.seq_no = cr_seq;
++    }
+     if (split) lock.lock();
+     if (r.rc != 0) // experiment 0348: amdgpu_cs refuses an IB over 0xfffff dwords (amdgpu_cs.c, amdgpu_cs_p2_ib)
+         std::fprintf(stderr, "bc5-direct: cs refused rc %d: the job's IB is %zu dwords (%zu from the title's %zu) in %u IBs, %u BOs; the kernel takes at most 0xfffff dwords per IB\n",
+@@ -1822,8 +1916,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         return r;
+     }
+     if (r.rc == 0) {
+-        amdgpu_cs_fence fence = impl_->fence_of(ring, req.seq_no);
+-        r.rc = amdgpu_cs_query_fence_status(&fence, timeout_ns, 0, &expired);
++        r.rc = impl_->fence_wait(ring, req.seq_no, timeout_ns, &expired); // exp 0443 (tag cr443)
+         if (r.rc == 0 && !expired) {
+             r.timed_out = true;
+             wedged_ = true;
+@@ -1875,15 +1968,17 @@ void *Device::code_area() {
+     return c.cpu;
+ }
+ 
++int Device::compute_rings() const { return impl_->n_comp; } // exp 0443 (tag cr443)
++bool Device::raw_cs() const { return impl_->raw_cs; }
++
+ bool Device::wait_idle(std::uint64_t timeout_ns) {
+     auto idle = [this, timeout_ns](int ring, std::uint64_t seq) {
+         if (seq == 0) return true;
+-        amdgpu_cs_fence fence = impl_->fence_of(ring, seq);
+         std::uint32_t expired = 0;
+-        return amdgpu_cs_query_fence_status(&fence, timeout_ns, 0, &expired) == 0 && expired != 0;
++        return impl_->fence_wait(ring, seq, timeout_ns, &expired) == 0 && expired != 0; // exp 0443 (tag cr443)
+     };
+     bool all = idle(kGfxRing, impl_->last_seq.load());
+-    for (int k = 0; k < kComputeRings; ++k) all = idle(k, impl_->last_seq_comp[k].load()) && all;
++    for (int k = 0; k < impl_->n_comp; ++k) all = idle(k, impl_->last_seq_comp[k].load()) && all;
+     return all;
+ }
+ 
+@@ -1894,9 +1989,8 @@ SubmitResult Device::finish(std::uint64_t seq_no, std::uint32_t slot, std::uint6
+     r.slot = slot;
+     r.ring = slot < static_cast<std::uint32_t>(Impl::kSlots) ? impl_->slot_ring[slot].load() : kGfxRing;
+     const double t0 = now_ms();
+-    amdgpu_cs_fence fence = impl_->fence_of(r.ring, seq_no);
+     std::uint32_t expired = 0;
+-    r.rc = amdgpu_cs_query_fence_status(&fence, timeout_ns, 0, &expired);
++    r.rc = impl_->fence_wait(r.ring, seq_no, timeout_ns, &expired); // exp 0443 (tag cr443)
+     if (r.rc == 0 && !expired) {
+         r.timed_out = true;
+         wedged_ = true;

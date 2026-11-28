@@ -4,9 +4,10 @@
 # back empty, refuses when it holds an amdgpu/drm timeout or reset line, admits otherwise. bc5-gpu-watch's start line
 # ("watching the kernel log for amdgpu resets ...", on every boot, seen 11-22 at 31 s) is not a GPU event and is left out.
 #   gate439.sh            exit 0 admitted, 2 refused (a GPU kernel line), 3 refused (the read failed or was empty)
-#   GATE_DMESG="cmd"      the read command (default: sudo -n dmesg), for the stand-in dry run
+#   GATE_DMESG="cmd"      the read command (default: journalctl -k -b --no-pager), for the stand-in dry run
+# 11-25 21:30 (the top session): sub-sessions never use sudo, not even for a read; the default was sudo -n dmesg until then.
 set -u
-CMD=${GATE_DMESG:-sudo -n dmesg}
+CMD=${GATE_DMESG:-journalctl -k -b --no-pager}
 OUT=$($CMD 2> /dev/null)
 RC=$?
 if [ $RC -ne 0 ] || [ -z "$OUT" ]; then
@@ -14,7 +15,7 @@ if [ $RC -ne 0 ] || [ -z "$OUT" ]; then
     exit 3
 fi
 PAT='amdgpu.*\(timeout\|reset\)\|drm.*\(timeout\|reset\)'
-HIT=$(printf '%s\n' "$OUT" | grep -a "$PAT" | grep -a -v 'bc5-gpu-watch: watching the kernel log' | grep -a -v -e '] Kernel command line: ' -e '] Command line: ')
+HIT=$(printf '%s\n' "$OUT" | grep -a "$PAT" | grep -a -v 'bc5-gpu-watch: watching the kernel log' | grep -a -v -e '] Kernel command line: ' -e '] Command line: ' -e 'kernel: Kernel command line: ' -e 'kernel: Command line: ')
 K=$(printf '%s' "$HIT" | grep -a -c .)
 N=$(printf '%s\n' "$OUT" | grep -c .)
 if [ "$K" != 0 ]; then

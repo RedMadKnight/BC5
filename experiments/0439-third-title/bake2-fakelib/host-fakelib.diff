@@ -1,0 +1,85 @@
+--- a/src/libs/bc5Reimpl.cpp	2026-11-25 15:35:25.217971100 +0100
++++ b/src/libs/bc5Reimpl.cpp	2026-11-25 16:59:54.384232700 +0100
+@@ -277,16 +277,28 @@
+ 
+ } // namespace
+ 
+-// Called by the LLE loader's denylist: a pack copy of a module BC5 provides stays off the LLE load,
+-// unless the title ships its own copy in its root or sce_module(s)/ (then that copy is the title's
+-// and must load). A dump's fakelib/ is a pack: its copies stay off the load too.
++// The choice for one module (select.hpp): libSceAgc and libSceAgcDriver as one pair from one source
++// (exp 0439 fl439x), libScePsml on its own.
++static bc5::reimpl::Choice module_choice(const ModuleDef &m, const std::filesystem::path &title_root) {
++    const std::string name = m.name;
++    if (name == "libSceAgc" || name == "libSceAgcDriver") {
++        return bc5::reimpl::choose_agc_pair(std::getenv("BC5_REIMPL_AGC"),
++                                            !bc5::reimpl::find_game_copy(title_root, "libSceAgc").empty(),
++                                            std::getenv("BC5_REIMPL_AGCDRIVER"),
++                                            !bc5::reimpl::find_game_copy(title_root, "libSceAgcDriver").empty());
++    }
++    return bc5::reimpl::choose(std::getenv(m.env), !bc5::reimpl::find_game_copy(title_root, m.name).empty());
++}
++
++// Called by the LLE loader's denylist: a copy of a module BC5 provides (a pack's or the game's) stays
++// off the LLE load while BC5's own is chosen; the game's own copy (root, sce_module(s)/ or fakelib/,
++// the maintainer's decision of 2026-11-25) is chosen when the game ships it, and then it loads.
+ std::vector<std::string> DeniedSysmodules(const std::filesystem::path &title_root) {
+     std::vector<std::string> out;
+     for (const auto &m : kModules) {
+         // BC5's own (default, no game copy) or forced over the game's copy (test-only "force"):
+         // the module is kept off the LLE load either way.
+-        if (bc5::reimpl::keeps_off_load(std::getenv(m.env),
+-                                        !bc5::reimpl::find_game_copy(title_root, m.name).empty())) {
++        if (bc5::reimpl::is_bc5(module_choice(m, title_root))) {
+             out.push_back(std::string(m.name) + ".sprx");
+         }
+     }
+@@ -310,7 +322,7 @@
+         std::lock_guard<std::mutex> lock(g_mu);
+         for (const auto &m : kModules) {
+             const std::filesystem::path own = bc5::reimpl::find_game_copy(title_root, m.name);
+-            const bc5::reimpl::Choice c = bc5::reimpl::choose(std::getenv(m.env), !own.empty());
++            const bc5::reimpl::Choice c = module_choice(m, title_root);
+             g_choice[m.name] = c;
+             std::fprintf(stderr, "[bc5-reimpl] %s: %s%s%s\n", m.name, bc5::reimpl::choice_name(c),
+                  own.empty() ? "" : " at ", own.empty() ? "" : own.string().c_str());
+--- a/src/loader/runtimeLinker.cpp	2026-11-25 16:59:54.133000100 +0100
++++ b/src/loader/runtimeLinker.cpp	2026-11-25 17:00:43.744160800 +0100
+@@ -2686,13 +2686,34 @@
+ 	add_dir(root / "sce_module");
+ 	add_dir(root / "sce_modules");
+ 
++	// BC5 (the maintainer's decision of 2026-11-25): a game's fakelib/ holds system modules modified for
++	// that game, and the game must use them. They load here, after root and sce_module(s)/ and before
++	// any module pack, with no launcher word; a pack copy of a module the game ships stays off the load.
++	// BC5's own re-creation is still chosen over a game copy where libs/bc5Reimpl.cpp says so (its
++	// entries in the denylist), e.g. libSceAgc and libSceAgcDriver only as a pair from one source.
++	const auto               lle_deny     = KytyLleSysmoduleDenylist(root);
++	const auto               game_fakelib = root / "fakelib";
++	std::vector<std::string> pack_deny    = lle_deny;
++	const bool               has_fakelib  = Common::File::IsDirectoryExisting(game_fakelib);
++	if (has_fakelib) {
++		LOGF("LLE: the game's fakelib: %s\n", Common::PathToString(game_fakelib).c_str());
++		add_lle_dir(game_fakelib, lle_deny);
++		for (const auto& entry: Common::File::GetDirEntries(game_fakelib)) {
++			if (entry.is_file) {
++				pack_deny.push_back(Common::ToLower(entry.name));
++			}
++		}
++	}
++
+ 	// Optional LLE sysmodules: pack dir preferred, staged "sys_modules/" tree
+ 	// beside the executable as a best-effort fallback.
+ 	if (KytyLoadAllSysModules()) {
+-		const auto deny = KytyLleSysmoduleDenylist(root);
++		const auto& deny = pack_deny;
+ 
+-		const auto pack_dir = KytySysModulesPackDir();
+-		if (!pack_dir.empty()) {
++		const auto      pack_dir = KytySysModulesPackDir();
++		std::error_code same_ec;
++		const bool      pack_is_game = has_fakelib && !pack_dir.empty() && std::filesystem::equivalent(pack_dir, game_fakelib, same_ec) && !same_ec;
++		if (!pack_dir.empty() && !pack_is_game) {
+ 			LOGF("LLE: sysmodule pack dir: %s\n", Common::PathToString(pack_dir).c_str());
+ 			add_lle_dir(pack_dir, deny);
+ 		}

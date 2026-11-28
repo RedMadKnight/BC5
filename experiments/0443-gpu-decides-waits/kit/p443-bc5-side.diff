@@ -1,0 +1,83 @@
+--- a/backend/include/bc5/direct.hpp
++++ b/backend/include/bc5/direct.hpp
+@@ -19,9 +19,13 @@
+ namespace bc5::direct {
+ 
+ // ADR 0009: the kernel ring a job goes to: the GFX ring, or compute ring n (AMDGPU_HW_IP_COMPUTE,
+-// 0 <= n < kComputeRings; the BC-250 offers four to user space, experiment 0127).
++// 0 <= n < kComputeRings). The stock kernel offers four indices to user space (experiment 0127;
++// amdgpu_ctx_num_entities[COMPUTE] = 4). Exp 0443's patched amdgpu with compute_pin=1 offers eight,
++// each pinned to one hardware queue (0443 README 10.2, 11.3). kComputeRings sizes the arrays;
++// a caller uses at most kStockComputeRings unless it has read compute_pin=1 (the host's p443_pinned()).
+ inline constexpr int kGfxRing = -1;
+-inline constexpr int kComputeRings = 4;
++inline constexpr int kComputeRings = 8;
++inline constexpr int kStockComputeRings = 4;
+ 
+ struct SubmitResult {
+     // FilterOptions::job_timestamps (experiment 0124): GPU clock at the job's start and end, 0 if none.
+--- a/backend/src/direct.cpp
++++ b/backend/src/direct.cpp
+@@ -272,7 +272,7 @@
+     // slot 0 only. Each slot has its own VA, 4 GiB apart. Experiment 0045: 64, so that the host
+     // can let more than a dozen jobs fly (24 since experiment 0045); a slot grows to the largest
+     // IB it carried, a few hundred KiB.
+-    static constexpr int kSlots = 128;
++    static constexpr int kSlots = 32 + 8 * 24; // exp 0443: 24 slots for each of 8 compute rings, as 4 x 24 before
+     // ADR 0009: slots [0, kGfxSlots) carry GFX-ring jobs, then kCompSlots for each compute ring.
+     // Each pool is used in turn, so a slot is given back in the order its ring completes jobs; one
+     // shared round would wait for a ring that has fallen behind (-EBUSY).
+@@ -389,7 +389,8 @@
+     }
+     int cur = 0;
+     int next_gfx = 0;                                  // the slot each ring takes next
+-    int next_comp[kComputeRings] = {pool_first(0), pool_first(1), pool_first(2), pool_first(3)};
++    int next_comp[kComputeRings] = {pool_first(0), pool_first(1), pool_first(2), pool_first(3),
++                                    pool_first(4), pool_first(5), pool_first(6), pool_first(7)};
+     std::atomic<std::uint64_t> slot_seq[kSlots] = {}; // sequence number of the job using the slot, 0 = free
+     std::atomic<std::uint64_t> last_seq{0};            // the job queued last on the GFX ring (wait_idle)
+     std::atomic<std::uint64_t> last_seq_comp[kComputeRings] = {}; // ... on each compute ring
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -7437,12 +7437,40 @@
+ // the ring thread's acbs on compute rings, each guest queue on its own libdrm ring index (modulo n). Read with
+ // std::getenv: the lean build reads it too. Exp 0427: a ring index is not a fixed hardware queue (the kernel's scheduler
+ // re-picks one when the index is idle), so the queue's compute state comes from aq424's prefix, not from the ring.
++// Experiment 0443 (tag p443): BC5_0443_PIN=1 (read with std::getenv: lean too; default off) uses the patched amdgpu's
++// pinned compute rings. It takes effect only if /sys/module/amdgpu/parameters/compute_pin reads 1, i.e. the box booted
++// exp 0443's module (pin-once). Then a libdrm compute index is one fixed hardware queue for the process's life, and
++// 7 indices exist at normal priority (0443 README 8.9: 0 -> comp_1.1.0, 1 -> 1.2.0, 2 -> 1.3.0, 3 -> 1.0.1,
++// 4 -> 1.1.1, 5 -> 1.2.1, 6 -> 1.3.1). On a stock module (parameter absent or 0) the switch changes nothing: the
++// host form stays (the fall-back). Code that would keep a cross-queue wait on the GPU asks p443_pinned() first.
++static bool p443_pinned() {
++	static const bool v = [] {
++		const char* e  = std::getenv("BC5_0443_PIN");
++		const bool  on = e != nullptr && e[0] != 0 && std::strcmp(e, "0") != 0;
++		if (!on) return false;
++		char  b[8] = {};
++		FILE* f    = std::fopen("/sys/module/amdgpu/parameters/compute_pin", "r");
++		if (f != nullptr) {
++			if (std::fgets(b, sizeof b, f) == nullptr) b[0] = 0;
++			std::fclose(f);
++		}
++		const bool pinned = b[0] == '1';
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0443 (tag p443): BC5_0443_PIN=1, amdgpu compute_pin %s: %s\n", f != nullptr ? "read" : "absent",
++		             pinned ? "7 pinned compute rings" : "stock module, pinning OFF (the host form stays)");
++#endif
++		return pinned;
++	}();
++	return v;
++}
+ static int w428_rings() {
+ 	static const int v = [] {
+ 		const char* e = std::getenv("BC5_DIRECT_ACB_RINGS");
+ 		int         n = e != nullptr && e[0] != 0 ? std::atoi(e) : 0;
+ 		if (n < 0) n = 0;
+-		if (n > bc5::direct::kComputeRings) n = bc5::direct::kComputeRings;
++		// exp 0443 (tag p443): 7 pinned rings with the patched module, else the stock four (a fifth index is EINVAL there)
++		if (n > 0 && p443_pinned()) n = 7;
++		if (n > bc5::direct::kStockComputeRings && !p443_pinned()) n = bc5::direct::kStockComputeRings;
+ #ifndef BC5_LEAN
+ 		std::fprintf(stderr, "[bc5] exp 0428 (tag w428): acb rings %d%s\n", n, n == 0 ? " (off: every acb on the GFX ring)" : " (compute rings, one per guest queue, cross-ring waits kept for the GPU)");
+ #endif

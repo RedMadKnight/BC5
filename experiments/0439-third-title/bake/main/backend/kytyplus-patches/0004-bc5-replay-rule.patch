@@ -1,0 +1,131 @@
+diff --git a/src/bc5/replay_rule.hpp b/src/bc5/replay_rule.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/bc5/replay_rule.hpp
+@@ -0,0 +1,40 @@
++// SPDX-License-Identifier: GPL-2.0
++// BC5 experiment 0439 (bake 0439t): what a soft-CP replay of a command buffer does with the memory side effects of a
++// packet the real GPU already executed. The host replays every submitted buffer after the GPU; for a buffer with no GPU
++// marks (every packet counted as not run on the GPU) the replay used to execute every packet on the CPU, behind the GPU,
++// over words the GPU owns. Two rules (exp 0439 README, 11-27; BAKE-PLAN.md):
++//   1. timestamps: such a replay never writes the GPU clock (RELEASE_MEM / EVENT_WRITE_EOP with DATA_SEL 3) from the
++//      CPU; the GPU's own values stay (on the console the GPU is the only writer of those words).
++//   2. guest memory: such a replay neither waits on memory (WAIT_REG_MEM, WAIT_REG_MEM64) nor writes guest memory
++//      (WRITE_DATA, COPY_DATA to memory, ATOMIC_MEM, the data of RELEASE_MEM / EVENT_WRITE_EOP); writes to host
++//      addresses (BC5's own words outside every guest range) stay, and the EOP events still fire. On unless
++//      BC5_0439_REPLAY_HOST_ONLY=0 (one round, then the word goes).
++// The host's guest-range table decides "guest" (LibKernel's Bc5GuestRangesIn: reserved or mapped ranges); this header
++// only decides from its answer, so it is testable without the host.
++#pragma once
++
++#include <cstdint>
++
++namespace bc5::replay_rule {
++
++struct Replay {
++    bool dcb       = false; // the buffer is a draw command buffer (kind "dcb")
++    bool gpu_marks = false; // the GPU's executed-packet marks are known for this buffer
++    bool host_only = true;  // rule 2 is on (BC5_0439_REPLAY_HOST_ONLY not "0")
++};
++
++// The replay of a buffer the GPU ran in full, without marks: the case both rules are about.
++constexpr bool observed(const Replay& r) { return r.dcb && !r.gpu_marks; }
++
++// Rule 2: a memory wait of the replay is skipped.
++constexpr bool skip_wait(const Replay& r) { return observed(r) && r.host_only; }
++
++// A data write of the replay to `guest` memory (true: the address lies in a guest range) with RELEASE_MEM's DATA_SEL
++// (0 for packets that are not a release): skipped by rule 1 (DATA_SEL 3) or rule 2 (a guest address).
++constexpr bool skip_write(const Replay& r, bool guest, uint32_t data_sel = 0) {
++    if (!observed(r)) return false;
++    if (data_sel == 3) return true;      // rule 1, whatever rule 2's word says
++    return r.host_only && guest;         // rule 2
++}
++
++} // namespace bc5::replay_rule
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -32,6 +32,7 @@
+ #include "libs/libs.h"
+ #include "bc5/save_guard0412.hpp" // exp 0412 (tag sg412): the save guard of the fault record
+ #include "loader/symbolDatabase.h"
++#include "bc5/replay_rule.hpp" // exp 0439, bake 0439t: the replay rule (backend/include/bc5's copy)
+ #include "bc5/start_state.hpp" // experiment 0418 section 4: the start-state table (backend/include/bc5's copy)
+ #include "bc5/gc_trace.hpp"    // experiment 0418 section 3b: the /dev/gc caller trace (backend/include/bc5's copy)
+ #include "common/singleton.h"  // experiment 0418 section 3b: the runtime linker, for the callers' modules
+@@ -851,11 +852,32 @@
+ }
+ // ---- end of experiment 0405's (tag gpu) soft-CP block ------------------------------------------------------------------
+ 
++// ---- exp 0439, bake 0439t: the replay of a dcb the GPU ran without marks (bc5/replay_rule.hpp) ----
++static thread_local bc5::replay_rule::Replay t_rr; // this thread's replay, set by submit()
++static bool rr_host_only() {                       // rule 2's one off word, for one round
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0439_REPLAY_HOST_ONLY");
++		return !(e != nullptr && e[0] == '0' && e[1] == 0);
++	}();
++	return v;
++}
++static bool rr_guest(uint64_t a) { // the address lies in a guest range (reserved or mapped)
++	static thread_local std::vector<std::pair<uint64_t, uint64_t>> r;
++	Libs::LibKernel::Memory::Bc5GuestRangesIn(a, a + 8, &r);
++	return !r.empty();
++}
++// true: the replay leaves this write to the GPU (rule 1 or 2)
++static bool rr_skip_write(uint64_t a, uint32_t data_sel) {
++	if (!bc5::replay_rule::observed(t_rr)) return false;
++	return bc5::replay_rule::skip_write(t_rr, data_sel == 3 || rr_guest(a), data_sel);
++}
++
+ // Writes `value` per DATA_SEL (bits 31:29 of the data-control dword) to `address`.
+ static void write_timestamp_or_data(uint32_t data_sel, uint64_t address, uint32_t lo, uint32_t hi) {
+ 	if (address == 0) {
+ 		return;
+ 	}
++	if (data_sel != 0 && rr_skip_write(address, data_sel)) return; // bake 0439t
+ 	switch (data_sel) {
+ 		case 0: break;
+ 		case 1: *reinterpret_cast<volatile uint32_t*>(address) = lo; break;
+@@ -925,6 +947,7 @@
+ 	if (addr == 0) {
+ 		return;
+ 	}
++	if (rr_skip_write(addr, 0)) return; // bake 0439t
+ 	auto apply = [&](uint64_t old) -> uint64_t {
+ 		switch (base) {
+ 			case 0x00: return src;                                     // swap
+@@ -988,6 +1011,7 @@
+ 		case 5: { // memory
+ 			const uint64_t a = addr64(p[4], p[5]);
+ 			if (a == 0) return;
++			if (rr_skip_write(a, 0)) return; // bake 0439t
+ 			if (is64) {
+ 				*reinterpret_cast<volatile uint64_t*>(a) = value;
+ 			} else {
+@@ -1012,6 +1036,7 @@
+ 	if (a == 0 || payload < 3) {
+ 		return;
+ 	}
++	if (rr_skip_write(a, 0)) return; // bake 0439t
+ 	const uint32_t n = payload - 3;
+ 	auto*          d = reinterpret_cast<volatile uint32_t*>(a);
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -1047,6 +1072,7 @@
+ }
+ 
+ static void wait_reg_mem(const uint32_t* p, bool is64) {
++	if (bc5::replay_rule::skip_wait(t_rr)) return; // bake 0439t: the GPU already passed this wait
+ 	const uint32_t function  = p[1] & 7u;
+ 	const bool     mem_space = ((p[1] >> 4u) & 1u) != 0;
+ 	if (!mem_space) {
+@@ -1368,7 +1394,9 @@
+ 	t_cur_buf  = buf; // experiment 0343: for the soft-cp wait lines
+ 	t_cur_n    = num_dwords;
+ 	t_cur_kind = kind;
++	t_rr = {kind != nullptr && std::strcmp(kind, "dcb") == 0, !t_gpu_done.empty(), rr_host_only()}; // bake 0439t
+ 	execute(buf, num_dwords, 0);
++	t_rr = {};                                                                                          // bake 0439t
+ 	if (r3gpu().any()) r3gpu_summary(); // experiment 0405 (tag gpu): at most every 10 s
+ 	if (n < 16 || (n & 0xffu) == 0) {
+ 		std::string skipped;

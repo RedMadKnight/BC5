@@ -74,10 +74,8 @@ fi
 # showed no difference: the GPU clock had fallen to ~1050 MHz after the ring resets (F235).
 [ "${BC5_CPU_SAMPLER:-0}" = 1 ] && [ "${BC5_LEAN:-0}" != 1 ] && ( ~/bc5-work/cpu-sampler.sh 0 7200 ~/bc5-work/cpu-last.txt < /dev/null > /dev/null 2>&1 & )
 ~/bc5-work/pad-volume.sh >> "$LOG" 2>&1 || true; ~/bc5-work/pad-volume.sh --watch $$ >> "$LOG" 2>&1 &  # F94: the pad ALSA volume resets on every replug
-# Experiment 0301 (the maintainer asked, 2026-10-25): MangoHud is part of the emulator: it loads hidden and
-# Emulation > MangoHud shows its hardware figures and the title's frame rate (saved per title in the input
-# configuration). KYTY_BC5_MANGOHUD=0 keeps MangoHud out, =1 shows it from the start; KYTY_BC5_OSD_FPS=1 the
-# frame rate alone. The former BC5_MANGOHUD=1 switch and its shortcut are gone.
+# MangoHud is part of the emulator (experiment 0301): it loads hidden, and Emulation > MangoHud shows its hardware figures
+# and the frame rate, saved per title. KYTY_BC5_MANGOHUD=0 keeps it out, =1 shows it from the start.
 export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} DISPLAY=${DISPLAY:-:0}
 
 mkdir -p "$M" "$KYTY_BC5_SAVEDATA_DIR"

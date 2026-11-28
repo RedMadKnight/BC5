@@ -6,10 +6,16 @@
 # ~/bc5-work/play-last.log. Close the window to stop.
 set -u
 # ADR 0011: play-any.sh names another image and its mountpoint with these two.
-C=${BC5_FFPFSC:-$HOME/bc5-data/games/"TITLE1 - T1_4xx.ffpfsc"}
-M=${BC5_FFPFSC_MOUNT:-$HOME/bc5-data/mnt/TITLE1}
+# The default image and its mountpoint come from a box-only file (two lines: the image, the mountpoint), so that no
+# path naming a game is in this repository: ~/bc5-work/default-image.txt.
+C=${BC5_FFPFSC:-$(sed -n 1p "$HOME/bc5-work/default-image.txt" 2> /dev/null)}
+M=${BC5_FFPFSC_MOUNT:-$(sed -n 2p "$HOME/bc5-work/default-image.txt" 2> /dev/null)}
 # exp 0420: BC5_GAME_DIR = an installed or unpacked game folder; no image, no mount (as play-pkg.sh does it).
 [ -n "${BC5_GAME_DIR:-}" ] && M=$BC5_GAME_DIR
+[ -n "${BC5_GAME_DIR:-}" ] || { [ -n "$C" ] && [ -n "$M" ]; } || {
+  echo "no image: set BC5_FFPFSC and BC5_FFPFSC_MOUNT, or BC5_GAME_DIR, or write ~/bc5-work/default-image.txt (the image, then the mountpoint)" >&2
+  exit 1
+}
 EMU=~/bc5-work/kytyplus-build/src/kyty_emulator
 ENVF=${BC5_RUN_ENV:-$HOME/bc5-work/bc5-run.env}
 LOG=~/bc5-work/play-last.log
@@ -50,20 +56,8 @@ if [ "${PLAY_CAPTURE:-}" = 1 ]; then
   echo "$CAPD" > ~/bc5-work/last-play-capture
 fi
 ~/bc5-work/pad-volume.sh >> "$LOG" 2>&1 || true; ~/bc5-work/pad-volume.sh --watch $$ >> "$LOG" 2>&1 &  # F94: the pad ALSA volume resets on every replug
-# 2026-10-22 (the maintainer asked): submission chains across the game thread's ioctls (ADR 0010 section B)
-# by default, as for the second title. Measured with tools/scripts/t1-route.sh (AC0/AC1): the title's
-# 60-fps cap with and without, audio clean, no hang; 8 against 2 seconds with a frame gap over 70 ms.
-# BC5_DIRECT_CHAIN=0 turns them off.
-export BC5_DIRECT_CHAIN=${BC5_DIRECT_CHAIN:-2}
-# BC5 (2026-10-23, exps 0227-0229, F286/F287): APR read-ahead is on again, with the fix that leaves
-# large and parallel-run loading buffers to the worker. The slow loads of 10-22/23 were the near-full
-# drive (F286), not read-ahead; the fix keeps loads equal and speeds the cutscene clock-voice reads.
-# KYTY_BC5_APR_READAHEAD=0 turns it off.
-export KYTY_BC5_APR_READAHEAD=${KYTY_BC5_APR_READAHEAD:-4}
-# Experiment 0301 (the maintainer asked, 2026-10-25): MangoHud is part of the emulator: it loads hidden and
-# Emulation > MangoHud shows its hardware figures and the title's frame rate (saved per title in the input
-# configuration). KYTY_BC5_MANGOHUD=0 keeps MangoHud out, =1 shows it from the start; KYTY_BC5_OSD_FPS=1 the
-# frame rate alone. The former BC5_MANGOHUD=1 switch and its shortcut are gone.
+# MangoHud is part of the emulator (experiment 0301): it loads hidden, and Emulation > MangoHud shows its hardware figures
+# and the frame rate, saved per title. KYTY_BC5_MANGOHUD=0 keeps it out, =1 shows it from the start.
 export XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} DISPLAY=${DISPLAY:-:0}
 
 # exp 0439 (2026-11-21): a dead FUSE endpoint (its bc5-mount killed: exp 0438's first title starts at 12:58 and 13:00
