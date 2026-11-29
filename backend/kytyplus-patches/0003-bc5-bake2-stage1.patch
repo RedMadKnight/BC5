@@ -576,37 +576,6 @@ index 0000000..ee1202e
 +}
 +
 +} // namespace bc5::fp439
-diff --git a/src/bc5/switch_defaults.hpp b/src/bc5/switch_defaults.hpp
-index f59f608..92191ed 100644
---- a/src/bc5/switch_defaults.hpp
-+++ b/src/bc5/switch_defaults.hpp
-@@ -144,6 +144,17 @@ inline constexpr Default kSoft[] = {
-     // exp 0428 iteration 6: a two-ring dcb wait polls first and splits only on exp 0132's cycle or after 8 ms (18,625 -> 69
-     // splits per run, w428L11). BC5_DIRECT_ACB_SPLIT_LATE=0 in the environment turns it off.
-     {"BC5_DIRECT_ACB_SPLIT_LATE", "3"},
-+    {"BC5_DIRECT_IB_CHAIN", "1"},        // exp 0439 (ib439): a chained IB ends its caller's buffer at its depth (the chain cut, README item 26)
-+    {"BC5_DIRECT_IB_CHAIN_FLAT", "1"},   // exp 0439 (fl439): a top-level chain laid out flat (the flat compute chain, item 33)
-+    {"BC5_DIRECT_AGC_EOP_IDENT", "1"},   // exp 0439 (ae439, F890): end-of-pipe interrupts with the AGC idents (items 23, 36)
-+    {"BC5_DIRECT_FLAT_APERTURE", "1"},   // exp 0190 (F249) for every title since exp 0439 (F893): BVH stack pushes, by pattern (items 46-47)
-+    {"BC5_DIRECT_DMA_SYNC", "1"}, // exp 0050 for every title since exp 0439 bake 2 (moved from TITLE2; F104/F107)
-+    {"BC5_DIRECT_DMA_SYNC_MEC", "1"}, // exp 0439 (ds439 D): the same wait on the compute rings
-+    {"BC5_DIRECT_DMA_SYNC_LABEL", "1"}, // exp 0439 (ds439 D2): before a label write and at a buffer's end
-+    {"BC5_DIRECT_PREFIX_CHAINS", "1"}, // exp 0439 (pc439, F901): the system prefix for dcbs that draw only in chained pieces
-+    {"BC5_DIRECT_CHAIN_WRITERS", "1"}, // exp 0439 (cw439, F899): label writers registered in chained and called pieces
-+    {"KYTY_BC5_AT9_DMC", "1"}, // exp 0439 (dm439, F892): ATRAC9 DMC configs (sync 0x30) through vgmstream
-+    {"BC5_DIRECT_DCC_PRESENT", "2"}, // exp 0439 (dc439, F891): a DCC display surface decompressed in place at its flip, every title (11-23, the top session; =0 turns it off)
-     {nullptr, nullptr}};
- 
- // exp 0442 (tag tg442; D26, F896): the generic rows of TITLE2's kTitleDefaults, for EVERY title, with their values
-@@ -236,8 +247,6 @@ struct TitleDefault {
- #define BC5_T2 "TITLE2"
- inline constexpr TitleDefault kTitleDefaults[] = {
-     // the direct path (launcher lines 54-56, 75-148)
--    {BC5_T2, "BC5_DIRECT_DMA_SYNC", "1"},          // F107
--    {BC5_T2, "BC5_DIRECT_FLAT_APERTURE", "1"},     // F249
-     {BC5_T2, "BC5_DIRECT_AMM_PRT", "1"},           // F260
-     {BC5_T2, "BC5_DIRECT_GPU_CHECK_PRODUCT", "1"},   // F414, F415
-     {BC5_T2, "BC5_DIRECT_SHADOW_LABELS", "1"},       // F414, F415
 diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
 index 79aadbc..4772bcd 100644
 --- a/src/graphics/presentation/videoOut.cpp
@@ -665,7 +634,7 @@ index 0d2f482..607256d 100644
  	if (handle == nullptr) {
  		return AJM_ERROR_INVALID_PARAMETER;
 diff --git a/src/libs/ajm/atrac9_decoder.h b/src/libs/ajm/atrac9_decoder.h
-index 80b464b..c2d5370 100644
+index 80b464b..621522b 100644
 --- a/src/libs/ajm/atrac9_decoder.h
 +++ b/src/libs/ajm/atrac9_decoder.h
 @@ -20,6 +20,7 @@ extern "C" {
@@ -715,7 +684,17 @@ index 80b464b..c2d5370 100644
  		// BC5 (experiments 0036, 0037): channel configuration indices 6 and 7 are ATRAC9's
  		// vibration layouts, which LibAtrac9's 6-entry ChannelConfigs table lacks (it read past it
  		// and InitFrame wrote past Frame.Channels). Their blocks are those of mono and dual mono, so
-@@ -423,7 +456,9 @@ private:
+@@ -404,8 +437,7 @@ private:
+ 	// LibAtrac9's Atrac9Decode, else a nonzero code.
+ 	static bool VibrationDecodeEnabled() {
+ 		static const bool on = [] {
+-			const char* v = BC5_DIAG_ENV("KYTY_BC5_AT9_VIBRATION");
+-			return v == nullptr || std::strcmp(v, "0") != 0;
++			return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
+ 		}();
+ 		return on;
+ 	}
+@@ -423,7 +455,9 @@ private:
  				                              reinterpret_cast<float*>(m_pcm_buffer.data()), bytes_used);
  				break;
  			case AjmSampleEncoding::S32: {
@@ -726,7 +705,7 @@ index 80b464b..c2d5370 100644
  				samples = atrac9_decode_float(m_vib, input, src_size, tmp, bytes_used);
  				const size_t n = (samples > 0 ? static_cast<size_t>(samples) * m_codec_info.channels : 0);
  				auto* dst = reinterpret_cast<int32_t*>(m_pcm_buffer.data());
-@@ -637,6 +672,7 @@ private:
+@@ -637,6 +671,7 @@ private:
  	uint32_t             m_num_frames              = 0;
  	Atrac9CodecInfo      m_codec_info {};
  	std::vector<uint8_t> m_pcm_buffer;
@@ -735,13 +714,14 @@ index 80b464b..c2d5370 100644
  
  } // namespace Libs::Audio::Ajm
 diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
-index d9a39f8..8d645cf 100644
+index d9a39f8..6fde826 100644
 --- a/src/libs/bc5LleAgc.cpp
 +++ b/src/libs/bc5LleAgc.cpp
-@@ -44,6 +44,11 @@
+@@ -44,6 +44,12 @@
  
  #if defined(KYTY_BC5_DIRECT)
  #include "bc5/direct.hpp"
++#include "bc5/post_rule.hpp" // exp 0448 (tag paf448): when a chain slot's replays may be posted
 +#include "bc5/ib_chain.hpp"    // exp 0439 (tag ib439)
 +#include "bc5/fp0439.hpp" // exp 0439 (tag fp439): the flat-aperture rewrite for every program
 +#include "bc5/state_stack.hpp" // exp 0439 (tag dc439): the GFX ring's context, followed on the host
@@ -750,7 +730,7 @@ index d9a39f8..8d645cf 100644
  #include "bc5/idraws0442.hpp" // exp 0442: BC5_DIRECT_INDIRECT_DRAWS, "0" is off
  #include "bc5/full_state.hpp"
  #include "bc5/load_stat.hpp" // experiment 0415 (ls415)
-@@ -128,8 +133,9 @@ static void*             g_submit_area = nullptr; // 0xc008811b "submit done fla
+@@ -128,8 +134,9 @@ static void*             g_submit_area = nullptr; // 0xc008811b "submit done fla
  // read-write, so that it can be mapped for the GPU (the direct path's anonymous mappings and an
  // explicit map before a flip-label wait is left to the GPU); in the binary's data it was not
  // mapped, and the first wait left to the GPU hung the ring (run 312).
@@ -761,7 +741,7 @@ index d9a39f8..8d645cf 100644
  // Experiment 0069: deferred flips (BC5_DIRECT_FLIP_DEFER) of each buffer still queued; while one
  // is, the buffer's label is legitimately set and the next frame must not render into it.
  static std::atomic<int>  g_flip_pending[64];
-@@ -1090,6 +1096,34 @@ static void wait_reg_mem(const uint32_t* p, bool is64) {
+@@ -1090,6 +1097,34 @@ static void wait_reg_mem(const uint32_t* p, bool is64) {
  	}
  }
  
@@ -796,7 +776,7 @@ index d9a39f8..8d645cf 100644
  static void release_mem(const uint32_t* p, uint32_t payload, bool write) {
  	// gfx10 form (8 dwords): event_cntl, data_cntl, addr lo, addr hi, data lo, data hi, int_ctxid
  	const uint32_t data_cntl = p[2];
-@@ -1097,8 +1131,11 @@ static void release_mem(const uint32_t* p, uint32_t payload, bool write) {
+@@ -1097,8 +1132,11 @@ static void release_mem(const uint32_t* p, uint32_t payload, bool write) {
  	const uint32_t int_sel   = (data_cntl >> 24u) & 3u;
  	const uint64_t a         = addr64(p[3], p[4]);
  	const uint32_t lo = p[5], hi = p[6];
@@ -809,7 +789,7 @@ index d9a39f8..8d645cf 100644
  	if (int_sel != 0) {
  		fire_eop(lo | (static_cast<uint64_t>(hi) << 32u));
  	}
-@@ -1111,6 +1148,10 @@ static void event_write_eop(const uint32_t* p, bool write) {
+@@ -1111,6 +1149,10 @@ static void event_write_eop(const uint32_t* p, bool write) {
  	const uint32_t int_sel   = (data_cntl >> 24u) & 3u;
  	const uint64_t a         = addr64(p[2], data_cntl);
  	if (write) write_timestamp_or_data(data_sel, a, p[4], p[5]);
@@ -820,7 +800,7 @@ index d9a39f8..8d645cf 100644
  	if (int_sel != 0) {
  		fire_eop(p[4] | (static_cast<uint64_t>(p[5]) << 32u));
  	}
-@@ -1220,14 +1261,28 @@ static void record_dispatch(const uint32_t* p, bool indirect) {
+@@ -1220,14 +1262,28 @@ static void record_dispatch(const uint32_t* p, bool indirect) {
  	std::fclose(f);
  }
  
@@ -855,7 +835,7 @@ index d9a39f8..8d645cf 100644
  }
  
  static void execute(const uint32_t* buf, uint32_t num_dwords, int depth) {
-@@ -1261,7 +1316,9 @@ static void execute(const uint32_t* buf, uint32_t num_dwords, int depth) {
+@@ -1261,7 +1317,9 @@ static void execute(const uint32_t* buf, uint32_t num_dwords, int depth) {
  					break;
  				}
  				case IT_INDIRECT_BUFFER:
@@ -866,7 +846,7 @@ index d9a39f8..8d645cf 100644
  				case IT_WRITE_DATA: if (!done) write_data(p, len - 1); break;
  				case IT_WAIT_REG_MEM: if (!done) wait_reg_mem(p, false); break;
  				case IT_WAIT_REG_MEM64: if (!done) wait_reg_mem(p, true); break;
-@@ -1512,6 +1569,7 @@ static void queue_consumer_thread() {
+@@ -1512,6 +1570,7 @@ static void queue_consumer_thread() {
  						const uint32_t len    = plen(off);
  						if ((header >> 30u) == 3 && off + len <= n) {
  							t_compute_ring = (qq.a == 2); // TODO(bc5): which engine is compute is a guess
@@ -874,7 +854,7 @@ index d9a39f8..8d645cf 100644
  							const uint32_t op = (header >> 8u) & 0xffu;
  							if (count < 8) {
  								LOGF("[bc5-q] queue %u/%u/%u/0x%x: packet #%" PRIu64 " op 0x%02x len %u (rptr %u wptr %u)\n",
-@@ -1523,6 +1581,7 @@ static void queue_consumer_thread() {
+@@ -1523,6 +1582,7 @@ static void queue_consumer_thread() {
  								execute(ring + off, len, 1);
  							}
  							t_compute_ring = false;
@@ -882,7 +862,7 @@ index d9a39f8..8d645cf 100644
  						}
  						done += len;
  						count++;
-@@ -2321,11 +2380,34 @@ static bool ls415_name_class(const char* name, bool eager) { // exp 0419 phase 2
+@@ -2321,11 +2381,34 @@ static bool ls415_name_class(const char* name, bool eager) { // exp 0419 phase 2
  	return eager ? direct_eager_name(name) : direct_lazy_name(name);
  }
  
@@ -919,7 +899,139 @@ index d9a39f8..8d645cf 100644
  		});
  	} else {
  		// Private regions: the file offset is the address. Thread stacks (type 3) are lazy:
-@@ -7080,6 +7162,7 @@ static bool hold_release(ChainSlot& s, bool block) {
+@@ -4627,50 +4710,6 @@ static bool covered_sorted(const bc5::direct::MappingIndex& maps, uint64_t a, ui
+ // experiment 0056 (BC5_DIRECT_ALIASES, the file ~/bc5-work/direct-aliases-pkg.txt) are removed with every reader:
+ // nothing a past run wrote is read. F110's question (the PS5 GPU and address bits 47:40) is open; a fault there is a
+ // bug with a record, fixed at its cause.
+-// Experiment 0401 series e11 (tag m11, mkm110401.py; hang2242-0401.md section 4, the 2026-11-09 22:42 hang): four
+-// switches, default off; unset, empty and "0" are off (bc5::env_on, F767), each read once.
+-//   BC5_DIRECT_RESET_REPLAY_ACB     an acb head's GPU marks taken before a device reopen are dropped when the head is used
+-//                                   again, so the soft CP replays the head's memory side effects (its label writes).
+-//   BC5_DIRECT_RESET_LABELS         at the reopen, the lost jobs' label writes (exp 0055's list at the timeout) go to guest
+-//                                   memory: the last write of each label, where memory does not hold it already.
+-//   (the third, BC5_DIRECT_LEARN_GUEST_ONLY, removed in exp 0442 with the learned windows)
+-//   BC5_DIRECT_RESET_LABEL_JOURNAL  the lost label writes are journaled at the reopen, and 5 s and 30 s later.
+-// hang2242's switch 5 (STUCK_AFTER_REOPEN) is not in this build (the runner's external stall0409.sh dump stands in), nor
+-// switch 6 (FAULT_PAGES: the runner keeps every amdgpu fault line of dmesg).
+-#ifdef BC5_LEAN
+-static const char* const kM11Names[4] = {"", "", "", ""}; // exp 0419 (build W): the names are not in the lean binary
+-#else
+-static const char* const kM11Names[4] = {"BC5_DIRECT_RESET_REPLAY_ACB", "BC5_DIRECT_RESET_LABELS", "(removed)", "BC5_DIRECT_RESET_LABEL_JOURNAL"};
+-#endif
+-static bool m11_on(int k) {
+-	static const bool v[4] = {false, false, false,
+-							  false /* exp 0419: option removed */};
+-	return k >= 0 && k < 4 && v[k];
+-}
+-static void m11_switch_line() {
+-	static std::atomic<bool> done {false};
+-	if (done.exchange(true)) return;
+-	journal("e11: switches: %s %s, %s %s, %s %s, %s %s (exp 0401 e11, tag m11)\n", kM11Names[0], m11_on(0) ? "on" : "off", kM11Names[1], m11_on(1) ? "on" : "off", kM11Names[2],
+-			m11_on(2) ? "on" : "off", kM11Names[3], m11_on(3) ? "on" : "off");
+-}
+-static bool m11_guest_in_real(uint64_t lo, uint64_t hi) {
+-	std::vector<std::pair<uint64_t, uint64_t>> guest;
+-	Libs::LibKernel::Memory::Bc5GuestRangesIn(lo, hi, &guest);
+-	return !guest.empty();
+-}
+-static bool (*g_m11_guest_in)(uint64_t lo, uint64_t hi) = m11_guest_in_real; // true when [lo, hi) meets a guest range; the CPU test puts its own here
+-static std::atomic<uint64_t> g_m11_reopens {0};                                // device reopens so far (m11_after_reopen, every reopen)
+-// BC5_DIRECT_RESET_REPLAY_ACB: an acb head's marks taken before the last device reopen are dropped, so the soft CP replays them.
+-static void m11_head_check(std::vector<SoftCp::GpuDone>& marks, uint64_t& reopens, const char* where) {
+-	if (!m11_on(0)) return;
+-	const uint64_t now = g_m11_reopens.load();
+-	if (reopens == now) return;
+-	m11_switch_line();
+-	static std::atomic<uint32_t> lines {0};
+-	if (lines++ < 200) journal("e11: acb head (%s): %zu GPU marks from before reopen %" PRIu64 " dropped, the soft CP replays that part\n", where, marks.size(), now);
+-	marks.clear();
+-	reopens = now;
+-}
+ // Experiment 0412 (tag mr412): BC5_GUARD_LEARN_LOG. What lay at the address of a GPU fault that would be learned: one
+ // journal line per fault, the sample the rule's design asks for. Called before the learning, on the thread that learns.
+ static void mr412_fault_record(uint64_t fault, uint32_t status) {
+@@ -5141,33 +5180,6 @@ static bool stat_faults(const char* text, unsigned long long* minflt, unsigned l
+     return true;
+ }
+ 
+-// BC5_GUARD_FORGET: the forced chunks under no view of `cov` for idle_ns leave `forced`; `since` remembers when each was
+-// first seen so. Returns how many left.
+-static size_t forget_step(std::set<uint64_t>& forced, const Ranges& cov, std::map<uint64_t, uint64_t>& since, uint64_t now, uint64_t idle_ns, uint64_t chunk) {
+-    size_t n = 0;
+-    for (auto it = forced.begin(); it != forced.end();) {
+-        const uint64_t c = *it;
+-        if (cov.overlap(c, c + chunk) != 0) {
+-            since.erase(c);
+-            ++it;
+-            continue;
+-        }
+-        const auto s = since.try_emplace(c, now).first;
+-        if (now - s->second >= idle_ns) {
+-            since.erase(s);
+-            it = forced.erase(it);
+-            n++;
+-        } else {
+-            ++it;
+-        }
+-    }
+-    for (auto it = since.begin(); it != since.end();) { // chunks that left the forced set some other way
+-        if (forced.count(it->first) == 0) it = since.erase(it);
+-        else ++it;
+-    }
+-    return n;
+-}
+-
+ // BC5_GUARD_APPLY_MIN_MS: true when this heap_guards_apply call is put off.
+ struct Defer {
+     uint64_t last_gen = 0, last_ns = 0, last_reopens = 0, deferred = 0;
+@@ -5438,7 +5450,7 @@ static bool guard0412_defer_apply() {
+     static std::atomic<bool> said {false};
+     if (!said.exchange(true)) journal("guard: BC5_GUARD_APPLY_MIN_MS %" PRIu64 ": heap_guards_apply at most once per that while the layout changes (exp 0412, tag g412)\n", static_cast<uint64_t>(c.apply_ns / 1'000'000ull));
+     std::lock_guard l(s.dm);
+-    const bool      put_off = g412::defer(s.d, c.apply_ns, static_cast<uint64_t>(g_layout_gen), g412::mono_ns(), g_m11_reopens.load());
++    const bool      put_off = g412::defer(s.d, c.apply_ns, static_cast<uint64_t>(g_layout_gen), g412::mono_ns(), 0); // exp 0448 (tag dc448a): no device reopen exists
+     if (put_off) s.deferred++;
+     return put_off;
+ }
+@@ -6380,7 +6392,6 @@ struct AcbHead {
+ 	uint32_t                     done;  // dwords already submitted
+ 	std::vector<SoftCp::GpuDone> marks; // what the GPU executed of them, for the soft CP
+ 
+-	uint64_t                     reopens; // exp 0401 e11 (tag m11): g_m11_reopens when made (BC5_DIRECT_RESET_REPLAY_ACB)
+ };
+ static std::vector<AcbHead> g_acb_heads; // the queue consumer thread only
+ 
+@@ -6594,8 +6605,7 @@ static const char* w428_mec_refusal(const uint32_t* ib, uint32_t n, const char*
+ static int compute_ring_env() {
+ 	static const int v = [] {
+ 		if (w428_rings() > 0) return 0; // exp 0428 (tag w428)
+-		const char* e = BC5_DIAG_ENV("BC5_DIRECT_COMPUTE_RING");
+-		return e != nullptr ? std::atoi(e) : bc5::direct::kGfxRing;
++		return bc5::direct::kGfxRing; // exp 0448 (tag dc448c): its word was taken out of the environment at start
+ 	}();
+ 	return v;
+ }
+@@ -6871,10 +6881,9 @@ static bool acb_ready(const uint32_t* ib, uint32_t num_dwords) {
+ 						}
+ 						if (e == nullptr) {
+ 							if (g_acb_heads.size() >= 64) g_acb_heads.erase(g_acb_heads.begin());
+-							g_acb_heads.push_back({ib, num_dwords, 0, {}, g_m11_reopens.load()}); // exp 0401 e11: + the reopen count
++							g_acb_heads.push_back({ib, num_dwords, 0, {}});
+ 							e = &g_acb_heads.back();
+ 						}
+-						m11_head_check(e->marks, e->reopens, "head"); // exp 0401 e11 (tag m11): BC5_DIRECT_RESET_REPLAY_ACB
+ 						e->done = i;
+ 						for (auto& g: SoftCp::t_gpu_done) e->marks.push_back(std::move(g));
+ 						SoftCp::clear_gpu_executed();
+@@ -6956,6 +6965,7 @@ struct ChainSlot {
+ 	std::atomic<uint64_t>        f16_done {0}; // exp 0430 F16: bumped when a submit_now of this slot's chain has returned (after its f10_flight is cleared)
+ 	std::atomic<int>             f16_phase {0}; // exp 0430 F16: 0 idle, 1 in chain_submit before the device lock (back-pressure), 2 asking for g_dev_mutex, 3 holding it, 4 draining the GPU (wait_jobs)
+ 	bool                         ng_marked = false; // exp 0438 (ngcount): counted in g_ng_live (under mu)
++	uint32_t                     paf448_flight = 0; // exp 0448 (tag paf448): chain submits of this slot between taking the segments and adding the marks (under mu)
+ 	~ChainSlot();
+ };
+ static thread_local ChainSlot g_chain_tl;
+@@ -7080,6 +7090,7 @@ static bool hold_release(ChainSlot& s, bool block) {
  static std::atomic<uint64_t> g_chain_flushes {0}, g_chain_segments {0}, g_chain_single {0}, g_chain_dwords {0}, g_chain_cond_segs {0};
  static std::atomic<uint64_t> g_chain_why[12]; // 0 end, 1 wait, 2 ring/class, 3 cond-past-end, 4 size, 5 drain, 6 acb head, 7 other, 8 observe, 9 hold (watchdog), 10 hold (owner)
  static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind, int ring, const Chain* chain);
@@ -927,7 +1039,85 @@ index d9a39f8..8d645cf 100644
  static bool chain_on() {
  	return g_chain_mode >= 1 && g_stage == Stage::All;
  }
-@@ -7506,6 +7589,8 @@ static void r438o_trim_locked() {
+@@ -7131,6 +7142,18 @@ static void eop_stat_callback(uint64_t pub) {
+ 		        d > m ? "a new maximum" : "the first callback", n);
+ 	}
+ }
++// exp 0448 (tag paf448): the post rule (bc5/post_rule.hpp). On unless BC5_0448_POST_AFTER_FLIGHT=0 (one round).
++static bool paf448_on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0448_POST_AFTER_FLIGHT");
++		return !(e != nullptr && e[0] == '0' && e[1] == 0);
++	}();
++	return v;
++}
++// caller holds s.mu
++static bool paf448_posts_now(const ChainSlot& s) {
++	return bc5::post_rule::posts_now(s.c.segs.empty(), s.in_submit, s.paf448_flight, paf448_on());
++}
+ static void chain_post_soft_locked(ChainSlot& s) {
+ 	if (s.soft.empty()) return;
+ 	auto marks = std::make_shared<std::vector<SoftCp::GpuDone>>(s.marks);
+@@ -7164,6 +7187,7 @@ static void chain_submit(ChainSlot& s, int why, bool foreign) {
+ 		if (c.segs.empty() || (foreign && s.in_submit)) return;
+ 		mine.buf.swap(c.buf);
+ 		mine.segs.swap(c.segs);
++		s.paf448_flight++; // exp 0448 (tag paf448): in flight until the marks are added below
+ 		mine.ring    = c.ring;
+ 		mine.compute = c.compute;
+ 		fs_open      = s.open_ns;
+@@ -7207,9 +7231,13 @@ static void chain_submit(ChainSlot& s, int why, bool foreign) {
+ 	t_f16_slot = f16_prev;
+ 	if (s.cross) { // section B.4: the marks this submission produced belong to the slot; replays wait for the chain to be empty
+ 		std::lock_guard lk(s.mu);
++		s.paf448_flight--; // exp 0448 (tag paf448): the marks are added under this lock
+ 		s.marks.insert(s.marks.end(), SoftCp::t_gpu_done.begin(), SoftCp::t_gpu_done.end());
+ 		SoftCp::t_gpu_done.clear();
+-		if (s.c.segs.empty() && !s.in_submit) chain_post_soft_locked(s);
++		if (paf448_posts_now(s)) chain_post_soft_locked(s); // the tail posts what the push, chain_end or the guard left to it
++	} else { // exp 0448 (tag paf448): a slot that keeps no marks: the flight ends here
++		std::lock_guard lk(s.mu);
++		s.paf448_flight--;
+ 	}
+ }
+ static void chain_flush(int why) {
+@@ -7304,7 +7332,7 @@ static void chain_soft_push(const uint32_t* dwords, uint32_t n, const char* kind
+ 	ChainSlot&      s = g_chain_tl;
+ 	std::lock_guard lk(s.mu);
+ 	s.soft.push_back({dwords, n, kind});
+-	if (s.c.segs.empty() && !s.in_submit) chain_post_soft_locked(s); // nothing of the buffer is held back (flushed at a wait, or never appended)
++	if (paf448_posts_now(s)) chain_post_soft_locked(s); // nothing of the buffer is held back (flushed at a wait, or never appended), and no submit of the chain is in flight (exp 0448)
+ }
+ // Experiment 0416 (Codex's review of exp 0413): host-generated packets must survive both the held chain and the
+ // completion queue. Guest command-buffer replays keep their borrowed-buffer semantics.
+@@ -7313,7 +7341,7 @@ static void chain_soft_push_copy(const uint32_t* dwords, uint32_t n, const char*
+ 	ChainSlot& s = g_chain_tl;
+ 	std::lock_guard lk(s.mu);
+ 	s.soft.push_back({owned->data(), n, kind, owned, eop_stat_on() ? g_eop_stat_pub.fetch_add(1, std::memory_order_relaxed) + 1 : 0}); // exp 0417: its running number
+-	if (s.c.segs.empty() && !s.in_submit) chain_post_soft_locked(s);
++	if (paf448_posts_now(s)) chain_post_soft_locked(s); // exp 0448 (tag paf448)
+ }
+ // Appends `pre` (host-built, may be empty) then `ib` to the thread's chain, closing it first if the buffer
+ // cannot share it. host_built: no soft-CP marks for `ib` (a state prefix submitted on its own).
+@@ -7406,7 +7434,7 @@ static void chain_end() {
+ 			std::lock_guard lk(s.mu);
+ 			over = !s.c.segs.empty() && s.hold.empty() && SoftCp::now_ns() >= s.open_ns + chain_hold_ns();
+ 			if (!over && !s.c.segs.empty() && s.f10_wanted && s.hold.empty()) over = true; // exp 0430 F10: an acb waits on one of its writes
+-			if (s.c.segs.empty() && !s.in_submit) chain_post_soft_locked(s);
++			if (paf448_posts_now(s)) chain_post_soft_locked(s); // exp 0448 (tag paf448)
+ 		}
+ 		if (over) chain_flush(10);
+ 		return;
+@@ -7432,7 +7460,7 @@ struct ChainInSubmit {
+ 			s->marks.insert(s->marks.end(), SoftCp::t_gpu_done.begin(), SoftCp::t_gpu_done.end());
+ 			SoftCp::t_gpu_done.clear();
+ 			open = !s->c.segs.empty();
+-			if (!open) chain_post_soft_locked(*s);
++			if (!open && paf448_posts_now(*s)) chain_post_soft_locked(*s); // exp 0448 (tag paf448): in_submit is false here; the flight decides
+ 		}
+ 		if (open) chainwd_wake();
+ 	}
+@@ -7506,6 +7534,8 @@ static void r438o_trim_locked() {
  #ifndef BC5_LEAN
  	g_r438o_trims++;
  	g_r438o_kept += kept;
@@ -936,7 +1126,20 @@ index d9a39f8..8d645cf 100644
  #endif
  }
  static std::condition_variable             g_plw_cv; // exp 0438 (b438, PLWCV): real writes registered or early ones gone
-@@ -8332,6 +8417,28 @@ static bool ib_has_draw(const uint32_t* ib, uint32_t num_dwords) {
+@@ -7597,11 +7627,7 @@ static thread_local bc5::full_state::Tracker t_fs_before;
+ // the full prefix in front of every graphics buffer (run 684: half the frame rate); 0 = off.
+ static int prefix_mode() {
+ 	static const int v = [] {
+-		const char* e = BC5_DIAG_ENV("BC5_DIRECT_PREFIX_ALL");
+-		if (e == nullptr || *e == 0 || std::strcmp(e, "draws") == 0) return 2;
+-		if (std::strcmp(e, "0") == 0) return 0;
+-		if (std::strcmp(e, "sx") == 0) return 3;
+-		return 1;
++		return 2; // exp 0448 (tag dc448c): the prefix on draws; its word was taken out of the environment at start
+ 	}();
+ 	return v;
+ }
+@@ -8332,6 +8358,28 @@ static bool ib_has_draw(const uint32_t* ib, uint32_t num_dwords) {
  	}
  	return false;
  }
@@ -965,7 +1168,7 @@ index d9a39f8..8d645cf 100644
  static std::vector<uint32_t> sx_prefix(const bc5::full_state::Tracker& t) {
  	std::vector<uint32_t> p;
  	p.push_back(0xC0000000u | (11u << 16u) | (0x69u << 8u)); // SET_CONTEXT_REG, 12 body dwords
-@@ -8925,7 +9032,7 @@ static void r438_scan(const uint32_t* ring_part, uint32_t n, std::vector<Pending
+@@ -8925,7 +8973,7 @@ static void r438_scan(const uint32_t* ring_part, uint32_t n, std::vector<Pending
  	}
  }
  static void r438_begin(const uint32_t* s1, uint32_t n1, const uint32_t* s2, uint32_t n2) {
@@ -974,7 +1177,159 @@ index d9a39f8..8d645cf 100644
  	std::vector<PendingLabelWrite> found;
  	r438_scan(s1, n1, found);
  	if (s2 != nullptr) r438_scan(s2, n2, found);
-@@ -9434,7 +9541,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+@@ -9156,151 +9204,6 @@ static void wd438_dump(const std::string& path) { // appended to the fault recor
+ #endif
+ // ---- end of exp 0438 (tag ng438w) ---
+ 
+-// Experiment 0401 series e11 (tag m11): the label writes the jobs in flight had pending at a timeout (exp 0055's list, kept by
+-// m11_keep_lost just before forget_label_writes clears it) and what the reopen does with them (BC5_DIRECT_RESET_LABELS,
+-// BC5_DIRECT_RESET_LABEL_JOURNAL; the switches are in m11's block above learned_add).
+-static std::vector<PendingLabelWrite> g_m11_lost;         // under g_plw_mutex
+-static uint64_t                       g_m11_lost_for = 0; // the reopen they belong to (g_m11_reopens + 1 when kept)
+-// BC5 experiment 0412 (tag rl412, README section 62): the lost jobs' label writes when TWO jobs time out in one hang.
+-// m11_keep_lost() (exp 0401 e11) copies the pending label writes at a timeout so that the reopen can write them
+-// (BC5_DIRECT_RESET_LABELS). It is called once per timed-out job, and each call is followed by a forget of ALL
+-// pending writes. With two jobs timed out together (a draw buffer and a compute buffer: his play of 2026-11-13, and
+-// the pairs of F260, sections 38 and 53) the second call copied the list the first call's forget had just emptied,
+-// over the kept one: "0 label writes of the lost jobs", nothing written, and the title waited for ever on labels of
+-// the lost compute buffer. BC5_DIRECT_RESET_LABELS_ADD=1 (default off): a second keep for the SAME reopen adds to
+-// what is kept instead of replacing it. This text is included by the main unit and by the CPU test rlabels0412.cpp.
+-namespace rl412 {
+-inline bool on() {
+-	static const bool v = [] {
+-		const char* e = nullptr; /* exp 0419: option removed */
+-		return e != nullptr && e[0] != 0 && !(e[0] == '0' && e[1] == 0);
+-	}();
+-	return v;
+-}
+-// kept, kept_for: what is held for a reopen and which reopen; pending: the list at this timeout; for_reopen: the
+-// reopen this timeout leads to. add = the switch.
+-template <typename V> inline void keep(V& kept, uint64_t& kept_for, const V& pending, uint64_t for_reopen, bool add) {
+-	if (add && kept_for == for_reopen) {
+-		kept.insert(kept.end(), pending.begin(), pending.end());
+-	} else {
+-		kept = pending;
+-	}
+-	kept_for = for_reopen;
+-}
+-} // namespace rl412
+-static void m11_keep_lost() {
+-	if (!m11_on(1) && !m11_on(3)) return;
+-	std::lock_guard lk(g_plw_mutex);
+-	const size_t rl_before = g_m11_lost.size(); // exp 0412 (tag rl412)
+-	const bool   rl_same   = g_m11_lost_for == g_m11_reopens.load() + 1;
+-	rl412::keep(g_m11_lost, g_m11_lost_for, g_plw, g_m11_reopens.load() + 1, rl412::on());
+-	if (rl_same) journal("e11: a second timed-out job before reopen %" PRIu64 ": %zu label writes were kept, %zu are pending now; kept after this call %zu (BC5_DIRECT_RESET_LABELS_ADD %s; exp 0412, tag rl412)\n",
+-	                    g_m11_lost_for, rl_before, g_plw.size(), g_m11_lost.size(), rl412::on() ? "on" : "off: the earlier ones are dropped");
+-}
+-static uint64_t m11_read(uint64_t a, bool is64) {
+-	return is64 ? *reinterpret_cast<const volatile uint64_t*>(a) : *reinterpret_cast<const volatile uint32_t*>(a);
+-}
+-static void m11_after_reopen(bool ok) {
+-	const uint64_t reopen = g_m11_reopens.fetch_add(1) + 1;
+-	const bool     labels = m11_on(1), lj = m11_on(3);
+-	if (!labels && !lj) return;
+-	m11_switch_line();
+-	std::vector<PendingLabelWrite> lost;
+-	uint64_t                       kept_for = 0;
+-	{
+-		std::lock_guard lk(g_plw_mutex);
+-		lost.swap(g_m11_lost);
+-		kept_for = g_m11_lost_for;
+-	}
+-	if (kept_for != reopen) {
+-		journal("e11: reopen %" PRIu64 ": no lost label writes kept for it (%zu kept for reopen %" PRIu64 ", dropped)\n", reopen, lost.size(), kept_for);
+-		return;
+-	}
+-	std::vector<char> last(lost.size(), 0); // the last write of its label in the list
+-	{
+-		std::set<uint64_t> seen;
+-		for (size_t i = lost.size(); i-- > 0;) last[i] = seen.insert(lost[i].label).second ? 1 : 0;
+-	}
+-	size_t held = 0, outside = 0, superseded = 0, written = 0;
+-	for (size_t i = 0; i < lost.size(); i++) {
+-		const PendingLabelWrite& w   = lost[i];
+-		const bool               in  = g_m11_guest_in(w.label, w.label + (w.is64 ? 8u : 4u));
+-		const uint64_t           was = in ? m11_read(w.label, w.is64) : 0;
+-		if (lj && i < 64) {
+-			journal("e11: lost write %zu: label 0x%" PRIx64 " value 0x%" PRIx64 " (%s), seq %" PRIu64 " ring %d%s; %s 0x%" PRIx64 "\n", i, w.label, w.value, w.is64 ? "64-bit" : "32-bit",
+-					w.seq, w.ring, last[i] != 0 ? "" : ", superseded", in ? "memory holds" : "not in guest memory, read", was);
+-		}
+-		if (!in) {
+-			outside++;
+-		} else if (was == w.value) {
+-			held++;
+-		} else if (last[i] == 0) {
+-			superseded++;
+-		} else if (labels && ok) {
+-			if (w.is64) {
+-				*reinterpret_cast<volatile uint64_t*>(w.label) = w.value;
+-			} else {
+-				*reinterpret_cast<volatile uint32_t*>(w.label) = static_cast<uint32_t>(w.value);
+-			}
+-			written++;
+-		}
+-	}
+-	journal("e11: reopen %" PRIu64 " (%s): %zu label writes of the lost jobs: %zu held already, %zu not in guest memory, %zu superseded, %zu written (BC5_DIRECT_RESET_LABELS %s)\n",
+-			reopen, ok ? "ok" : "FAILED", lost.size(), held, outside, superseded, written, labels ? "on" : "off");
+-	if (!lj || lost.empty()) return;
+-	if (lost.size() > 64) lost.resize(64);
+-	std::thread([lost = std::move(lost), reopen] {
+-		for (const int s: {5, 30}) {
+-			std::this_thread::sleep_for(std::chrono::seconds(s == 5 ? 5 : 25));
+-			size_t holds = 0;
+-			for (const PendingLabelWrite& w: lost) {
+-				const bool     in  = g_m11_guest_in(w.label, w.label + (w.is64 ? 8u : 4u));
+-				const uint64_t now = in ? m11_read(w.label, w.is64) : 0;
+-				if (in && now == w.value) holds++;
+-				journal("e11: %d s after reopen %" PRIu64 ": label 0x%" PRIx64 " %s 0x%" PRIx64 " (the lost value 0x%" PRIx64 ")\n", s, reopen, w.label, in ? "holds" : "not in guest memory, read",
+-						now, w.value);
+-			}
+-			journal("e11: %d s after reopen %" PRIu64 ": %zu of %zu lost label writes held\n", s, reopen, holds, lost.size());
+-		}
+-	}).detach();
+-}
+-// The CPU test's seams (m110401.cpp); nothing in the emulator calls them.
+-extern "C" int bc5_m11_0401_switch(int k) {
+-	return k >= 0 && k < 4 ? (m11_on(k) ? 1 : 0) : -1;
+-}
+-static uint64_t g_m11_test_lo = 0, g_m11_test_hi = 0;
+-static bool m11_guest_in_test(uint64_t lo, uint64_t hi) {
+-	return lo < hi && lo < g_m11_test_hi && hi > g_m11_test_lo;
+-}
+-extern "C" void bc5_m11_0401_guest(uint64_t lo, uint64_t hi) { // [lo, hi) is the only guest memory from now on; hi 0: the real test again
+-	g_m11_test_lo  = lo;
+-	g_m11_test_hi  = hi;
+-	g_m11_guest_in = hi != 0 ? m11_guest_in_test : m11_guest_in_real;
+-}
+-extern "C" void bc5_m11_0401_plw_add(uint64_t label, uint64_t value, int is64, uint64_t seq) {
+-	std::lock_guard   lk(g_plw_mutex);
+-	PendingLabelWrite w {label, value, seq, is64 != 0, bc5::direct::kGfxRing, 0};
+-	w.order = g_plw.size() + 1;
+-	g_plw.push_back(w);
+-}
+-extern "C" uint64_t bc5_m11_0401_timeout(uint64_t seq) { // the completion thread's two calls for a timed-out job; the writes left
+-	m11_keep_lost();
+-	forget_label_writes(seq, bc5::direct::kGfxRing, true);
+-	std::lock_guard lk(g_plw_mutex);
+-	return g_plw.size();
+-}
+-extern "C" void bc5_m11_0401_reopen(int ok) {
+-	m11_after_reopen(ok != 0);
+-}
+-extern "C" uint64_t bc5_m11_0401_reopens() {
+-	return g_m11_reopens.load();
+-}
+-extern "C" uint64_t bc5_m11_0401_head(uint64_t head_reopens) { // the marks left of two after m11_head_check
+-	std::vector<SoftCp::GpuDone> marks(2);
+-	m11_head_check(marks, head_reopens, "m110401");
+-	return marks.size();
+-}
+-
+ // Experiment 0133 (BC5_DIRECT_WAIT_TRACE=1): the last pending write of a label, for the journal.
+ static bool wait_trace() {
+ 	static const bool v_env = BC5_DIAG_ENV("BC5_DIRECT_WAIT_TRACE") != nullptr;
+@@ -9434,7 +9337,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
  	uint32_t                                dry_at = 0;
  	std::vector<uint32_t>                   full_prefix; // the prefix of the piece at start
  	bool                                    full_used = false;
@@ -983,7 +1338,7 @@ index d9a39f8..8d645cf 100644
  		full_prefix = prefix_mode() == 3 ? sx_prefix(t_fs_before) : prefix_of(t_fs_before);
  		full_used   = !full_prefix.empty();
  	}
-@@ -9580,7 +9687,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+@@ -9580,7 +9483,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
  					// nobody did, 2 s per frame).
  					{
  						const auto l0 = reinterpret_cast<uint64_t>(&g_labels[0]);
@@ -992,7 +1347,7 @@ index d9a39f8..8d645cf 100644
  							// Experiment 0069: with the flip deferred, a label still set at the wait
  							// usually belongs to a flip still queued behind the GPU's jobs; clearing it
  							// let the frame render into the buffer on screen (tearing whenever the
-@@ -9602,7 +9709,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+@@ -9602,7 +9505,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
  								frame_profile_wait(on_game_thread(), false, static_cast<double>(SoftCp::now_ns() - tw) / 1e6);
  							}
  						}
@@ -1001,7 +1356,15 @@ index d9a39f8..8d645cf 100644
  							*reinterpret_cast<volatile uint64_t*>(label & ~7ull) = 0;
  							journal("flip label 0x%" PRIx64 " still set at the wait: cleared\n", label);
  						}
-@@ -10943,6 +11050,38 @@ static void umr_on_timeout() {
+@@ -10883,7 +10786,6 @@ static void submit(const uint32_t* ib, uint32_t num_dwords, const char* kind) {
+ 					for (size_t k = 0; k < g_acb_heads.size(); k++) {
+ 						if (g_acb_heads[k].ib == t && g_acb_heads[k].num_dwords == tn) {
+ 							skip = g_acb_heads[k].done;
+-							m11_head_check(g_acb_heads[k].marks, g_acb_heads[k].reopens, "rest"); // exp 0401 e11 (tag m11): BC5_DIRECT_RESET_REPLAY_ACB
+ 							for (auto& g: g_acb_heads[k].marks) SoftCp::t_gpu_done.push_back(std::move(g));
+ 							g_acb_heads.erase(g_acb_heads.begin() + static_cast<long>(k));
+ 							break;
+@@ -10943,6 +10845,38 @@ static void umr_on_timeout() {
  	}
  }
  
@@ -1040,7 +1403,7 @@ index d9a39f8..8d645cf 100644
  // Experiment 0058: the kernel resets the gfx ring ~2 s after a job hangs on it — at the moment the
  // host's own 2 s fence wait gives up — so a dump at the host's timeout shows the ring after the
  // reset (run 267). A watchdog dumps instead once a completion wait has lasted 0.9 s.
-@@ -10955,10 +11094,10 @@ static void umr_watchdog_start() {
+@@ -10955,27 +10889,18 @@ static void umr_watchdog_start() {
  		std::thread([] {
  			for (;;) {
  				std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1053,7 +1416,100 @@ index d9a39f8..8d645cf 100644
  				}
  			}
  		}).detach();
-@@ -14074,7 +14213,8 @@ static void completion_thread(int index) {
+ 	});
+ }
+ 
+-// Experiment 0412 (tag fr412): BC5_FAULT_RECORD. A GPU fault is a bug to remove at its source: write what is needed to
+-// find it, then end the game. No reopen, no recovery.
+-namespace fr412 {
+-inline bool on() {
+-	static const bool v = [] {
+-		const char* e = BC5_DIAG_ENV("BC5_FAULT_RECORD");
+-		return e == nullptr || !(e[0] == '0' && e[1] == 0); // exp 0412 (mkdef0412.py): on by default, "0" turns it off
+-	}();
+-	return v;
+-}
+-} // namespace fr412
++// Experiment 0412 (tag fr412): a GPU fault is a bug to remove at its source: write what is needed to find it,
++// then end the game. No reopen, no recovery, and no word that turns the record off (exp 0448, tag dc448a).
+ static void fr412_copy(const std::string& from, const std::string& to, long tail_bytes) {
+ 	FILE* in = std::fopen(from.c_str(), "rb");
+ 	if (in == nullptr) return;
+@@ -11248,49 +11173,7 @@ static void recover_after_timeout(const bc5::direct::SubmitResult& r) {
+ 			}
+ 		}
+ 		mr412_fault_record(r.fault_addr, static_cast<uint32_t>(r.fault_status)); // exp 0412 (tag mr412)
+-		if (fr412::on()) fr412_record_and_exit(r.fault_addr, static_cast<uint32_t>(r.fault_status), r.timed_out, r.rc); // exp 0412 (tag fr412)
+-		// exp 0412 (tag nl412): no learned_add; the line above (mr412_fault_record) is all that happens for a fault
+-		// After the kernel's ring reset (F28) the process opens a fresh device and goes on; the
+-		// mappings are rebuilt by the next sync, the learned region is in. After any timeout: the
+-		// kernel's ring reset recovers shader stalls too (run 41).
+-		std::this_thread::sleep_for(std::chrono::seconds(12)); // the kernel's timeout + reset
+-		std::unique_lock finish_lock(g_finish_mutex);
+-		g_dev.reset();
+-		bc5::direct::OpenOptions ro;
+-		ro.gds_kib    = 64;
+-		ro.oa_count   = 16;
+-		ro.gws_count  = 64;
+-		ro.gds_shadow = true;
+-		g_dev = bc5::direct::Device::open(kRenderNode, ro);
+-		if (g_dev) g_dev->set_state_stack(true);
+-		mr412_prt_open(); // exp 0412 (tag mr412): after a reopen, as at the first open (experiment 0102)
+-		if (g_dev) g_dev->set_short_lists(true);
+-		if (g_dev) g_dev->set_dma_idle(true);
+-		if (g_dev) g_dev->set_async(g_async);
+-		g_hinted.clear();
+-		g_scratch.clear();
+-		g_scratch_id = 0;
+-		g_k1r_id     = 0; // exp 0412 (tag k1r412)
+-		g_bytes_mapped = 0;
+-		g_last_sync_ns = 0;
+-		g_as415_walk_valid = false; // experiment 0415 (as415): the mappings are gone, the next walk must run
+-		for (auto& S: g_d) {
+-			S.bos.clear();
+-			S.maps.clear();
+-			S.views_sig  = 0;
+-			S.bos_mapped = 0;
+-			S.bytes      = 0;
+-			S.blocks     = ~0ull;
+-			S.merge_failed.clear();
+-			// Experiment 0038: S.reported is kept, so the re-import after the reopen is not taken
+-			// for growth: the breakdown it triggered walked 11,500 views with SEEK_DATA while
+-			// holding the device lock, and the title's render thread waited on it for a minute.
+-			S.sync_ns  = 0;
+-		}
+-		g_layout_gen++;
+-		LOGF_COLOR(Log::Color::Yellow, "[bc5-direct] device reopened after the fault: %s\n", g_dev ? "ok" : "FAILED");
+-		journal("reopen: %s\n", g_dev ? "ok" : "FAILED");
+-		m11_after_reopen(static_cast<bool>(g_dev)); // exp 0401 e11 (tag m11): BC5_DIRECT_RESET_LABELS, BC5_DIRECT_RESET_LABEL_JOURNAL
++		fr412_record_and_exit(r.fault_addr, static_cast<uint32_t>(r.fault_status), r.timed_out, r.rc); // exp 0412 (tag fr412)
+ 	}
+ 
+ // Experiment 0401 series e (BC5_DIRECT_TABLE_CATCHER=1, default off; F403 sub-class B, exp 0402 item 4): the submit-time
+@@ -14025,7 +13908,6 @@ struct Cq {
+ static Cq                    g_cqs[2];
+ static thread_local int      t_cq = 0;
+ static std::atomic<uint32_t> g_cq_fences {0}, g_cq_items {0};
+-static std::atomic<bool>     g_recovering {false};
+ static std::atomic<uint64_t> g_dev_gen {0}; // counts device reopens: a job queued on an earlier device is dead
+ 
+ static void set_source(int index) {
+@@ -14040,8 +13922,7 @@ static void set_source(int index) {
+ // and while drain() holds the game thread at the flip that work cannot come (exp 0341's 22-s hold, F415:
+ // eleven polls at 2 s). The packets after the wait run as before, only sooner.
+ static uint64_t soft_wait_ns() {
+-	static const uint64_t v = (BC5_DIAG_ENV("BC5_DIRECT_SOFT_WAIT_MS") != nullptr ? std::strtoull(BC5_DIAG_ENV("BC5_DIRECT_SOFT_WAIT_MS"), nullptr, 10) : 8ull) * 1'000'000ull;
+-	return v;
++	return 8ull * 1'000'000ull; // exp 0448 (tag dc448c): 8 ms; its word was taken out of the environment at start
+ }
+ static void completion_thread(int index) {
+ 	{
+@@ -14069,12 +13950,12 @@ static void completion_thread(int index) {
+ 		if (it.fence) {
+ 			const PendingJob&          j = it.job;
+ 			bc5::direct::SubmitResult r;
+-			while (g_recovering.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ 			if (g_dev && j.dev_gen == g_dev_gen.load()) {
  				std::shared_lock finish_lock(g_finish_mutex);
  				umr_watchdog_start(); // experiment 0058
  				g_fence_wait_since = j.queued_ns != 0 ? j.queued_ns : SoftCp::now_ns(); // from the job's submission: the kernel resets ~2 s after it hangs
@@ -1063,7 +1519,7 @@ index d9a39f8..8d645cf 100644
  				if (g_dev) r = g_dev->finish(j.seq, j.slot, fence_ns);
  				if (g_dev) bc5_ranges_complete(j.ib, j.n, g_dev->sorted_mappings()); // experiment 0157
  				// Experiment 0124: the GPU's time line from the jobs' own timestamps (100 MHz clock):
-@@ -14120,6 +14260,7 @@ static void completion_thread(int index) {
+@@ -14120,10 +14001,10 @@ static void completion_thread(int index) {
  					}
  				}
  				g_fence_wait_since = 0;
@@ -1071,7 +1527,22 @@ index d9a39f8..8d645cf 100644
  			} else {
  				r.rc = -125; // -ECANCELED: the device it was queued on is gone
  			}
-@@ -14578,7 +14719,7 @@ static uint64_t loop_bound_copy(uint64_t pgm) {
+-			if (r.timed_out) m11_keep_lost(); // exp 0401 e11 (tag m11): the lost jobs' label writes, before they are forgotten
+ 			forget_label_writes(j.seq, r.ring, r.timed_out || r.rc == -125); // experiment 0055
+ 			// experiment 0415 (fs415b): every job, also one that failed or timed out (its stamps are 0 then)
+ 			fs415_job(j.n, j.kind, r.ring, j.num_dwords, j.filter, j.bo_count, j.prepare_ms, j.list_ms, j.cs_ms, j.fs_sub_ns, j.fs_ask_ns, j.fs_got_ns, j.queued_ns,
+@@ -14159,10 +14040,8 @@ static void completion_thread(int index) {
+ 			if (r.timed_out) {
+ 				std::lock_guard lock(g_dev_mutex);
+ 				if (j.dev_gen == g_dev_gen.load()) { // the other queue's thread may have been first
+-					g_recovering = true;
+ 					g_dev_gen++; // what is still queued was queued on the old device
+ 					recover_after_timeout(r);
+-					g_recovering = false;
+ 				}
+ 			}
+ 			g_cq_fences--;
+@@ -14578,7 +14457,7 @@ static uint64_t loop_bound_copy(uint64_t pgm) {
  // code before the program's first dispatch, each such literal to 0x10000000 and the s_brev_b32 operand 1
  // to 4 (0x20000000): the same median with the host's apertures. Off by default (D16).
  // Encodings: llvm-mc -triple=amdgcn -mcpu=gfx1013 -show-encoding.
@@ -1080,7 +1551,7 @@ index d9a39f8..8d645cf 100644
  	struct Cfg {
  		bool               on = false, all = false;
  		std::set<uint64_t> list;
-@@ -14602,17 +14743,32 @@ static void flat_aperture_fix(uint64_t pgm, const bc5::direct::MappingIndex& map
+@@ -14602,17 +14481,32 @@ static void flat_aperture_fix(uint64_t pgm, const bc5::direct::MappingIndex& map
  		return c;
  	}();
  	if (!cfg.on || pgm == 0 || (!cfg.all && cfg.list.count(pgm) == 0)) return;
@@ -1121,7 +1592,7 @@ index d9a39f8..8d645cf 100644
  	uint32_t end = 0;
  	while (end < n && w[end] != 0xBF810000u) end++; // up to the program's s_endpgm
  	uint32_t sites = 0, brevs = 0;
-@@ -14634,12 +14790,19 @@ static void flat_aperture_fix(uint64_t pgm, const bc5::direct::MappingIndex& map
+@@ -14634,12 +14528,19 @@ static void flat_aperture_fix(uint64_t pgm, const bc5::direct::MappingIndex& map
  			brevs++;
  		}
  		w[k + 2] = 0x10000000u;
@@ -1142,7 +1613,16 @@ index d9a39f8..8d645cf 100644
  }
  
  static void submit_one(const uint32_t* ib, uint32_t num_dwords, const char* kind) {
-@@ -14918,6 +15081,66 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -14687,7 +14588,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+ 		// ahead of a GPU-bound frame instead of letting the queue drain (experiment 0028).
+ 		static constexpr uint32_t max_in_flight = 24;
+ 		const uint64_t t_cap = SoftCp::now_ns();
+-		while (g_cq_fences.load() >= max_in_flight || g_recovering.load()) std::this_thread::sleep_for(std::chrono::microseconds(50));
++		while (g_cq_fences.load() >= max_in_flight) std::this_thread::sleep_for(std::chrono::microseconds(50));
+ 		frame_profile_wait(t_cq == 0, true, static_cast<double>(SoftCp::now_ns() - t_cap) / 1e6);
+ 	}
+ 	bc5::load_stat::delay(bc5::load_stat::kDevLockWait); // experiment 0415 (ls415): a delay outside the lock, measurement only
+@@ -14918,6 +14819,66 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  	}
  	std::shared_ptr<const bc5::direct::MappingIndex> maps_p = g_dev->sorted_mappings();
  	shader_dump(ib, num_dwords, *maps_p); // experiment 0049
@@ -1209,7 +1689,7 @@ index d9a39f8..8d645cf 100644
  	bc5::policy::FilterOptions opt;
  	opt.cu_mask       = g_cu_mask;
  	opt.clear_int_sel = true;
-@@ -15482,6 +15705,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -15482,6 +15443,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  		offsets.swap(back);
  	};
  	const uint64_t ls_t3 = SoftCp::now_ns(); // experiment 0415 (ls415c)
@@ -1217,7 +1697,7 @@ index d9a39f8..8d645cf 100644
  	bc5::direct::SubmitResult r;
  	if (su) { // exp 0436 (tag su436): the backend calls back before the CS ioctl; the device mutex is taken again after it
  		bool                        let_go = false;
-@@ -15489,7 +15713,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -15489,7 +15451,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  			lock.unlock();
  			let_go = true;
  		};
@@ -1226,7 +1706,7 @@ index d9a39f8..8d645cf 100644
  		if (!lock.owns_lock()) lock.lock();
  #ifndef BC5_LEAN
  		if (let_go) {
-@@ -15500,7 +15724,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -15500,7 +15462,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  		(void)let_go;
  #endif
  	} else {
@@ -1235,7 +1715,7 @@ index d9a39f8..8d645cf 100644
  	}
  	if (bc5::load_stat::on()) { // experiment 0415 (ls415c): the hold by part
  		bc5::load_stat::add(bc5::load_stat::kHoldPre, ls_t3 - t2);
-@@ -15612,7 +15836,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -15612,7 +15574,7 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  		sync_mappings(true, true, true);
  		maps_p  = g_dev->sorted_mappings();
  		retried = true;
@@ -1244,7 +1724,7 @@ index d9a39f8..8d645cf 100644
  		mec_back(r.executed_offsets);
  		fl_back(r.executed_offsets); // experiment 0404
  	}
-@@ -15672,6 +15896,22 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+@@ -15672,6 +15634,22 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  		frame_profile_job(t_cq == 0, r.prepare_ms, r.list_ms, r.cs_ms);
  		frame_profile_prep(t_cq == 0, r.prep_filter_ms, r.prep_tracker_ms, r.prep_cu_ms, r.prep_nested_ms, r.prep_copy_ms);
  		register_label_writes(ib, num_dwords, r.executed_offsets, r.seq_no, r.ring); // experiment 0055
@@ -1267,10 +1747,17 @@ index d9a39f8..8d645cf 100644
  		ho430::job_submitted(ib, num_dwords, r.executed_offsets, r.seq_no, r.ring, kind); // exp 0430 (tag ho430)
  		cq_push(std::move(it));
  		return;
-@@ -15750,7 +15990,154 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
- 		g_recovering = false;
+@@ -15743,14 +15721,159 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
  	}
- }
+ 	if (r.timed_out) {
+ 		if (g_async) { // what the game's threads still have in flight was queued on this device
+-			g_recovering = true;
+ 			g_dev_gen++;
+ 		}
+ 		recover_after_timeout(r);
+-		g_recovering = false;
++	}
++}
 +
 +// ---- BC5 exp 0439 (tag dc439): the third title's DCC display buffers (dcc-present-design.md; F891) ----
 +// BC5_DIRECT_DCC_PRESENT=2 (a kSoft row of switch_defaults.hpp, every title, since 11-23; =0 or any other value: off). The GFX ring's
@@ -1415,14 +1902,14 @@ index d9a39f8..8d645cf 100644
 +		const uint64_t               k = n_failed++;
 +		if (k < 16 || (k & 1023u) == 0)
 +			std::fprintf(stderr, "[bc5] exp 0439 (tag dc439): decompress of index %d (surface 0x%" PRIx64 ") FAILED (%" PRIu64 " failed so far); the present reads it compressed\n", index, s.data, k + 1);
-+	}
-+}
+ 	}
+ }
  #else
 +static void dc439_flip(int) {}
  static void init_once() {}
  static void submit(const uint32_t*, uint32_t, const char*) {}
  static void post(std::function<void(bool failed)> fn) { fn(false); }
-@@ -16859,6 +17246,7 @@ static KYTY_SYSV_ABI int SubmitEopFlip(int handle, int index, int flip_mode, int
+@@ -16859,6 +16982,7 @@ static KYTY_SYSV_ABI int SubmitEopFlip(int handle, int index, int flip_mode, int
  		LOGF("[bc5-gc] VideoOutSubmitEopFlip(%d, %d, %d, 0x%" PRIx64 ", %p)\n", handle, index,
  		     flip_mode, flip_arg, unk);
  	}
@@ -1430,7 +1917,7 @@ index d9a39f8..8d645cf 100644
  	// Experiment 0025: BC5_DIRECT_FLIP_DEFER=1 — with jobs in flight the flip is not waited for
  	// here. It is queued behind the frame's jobs and submitted by the completion thread once the
  	// GPU has finished them, the buffer's label reset with it; the game's thread goes on with the
-@@ -16932,6 +17320,14 @@ static KYTY_SYSV_ABI int SubmitEopFlip(int handle, int index, int flip_mode, int
+@@ -16932,6 +17056,14 @@ static KYTY_SYSV_ABI int SubmitEopFlip(int handle, int index, int flip_mode, int
  	// the presentation, so the game's thread is not held here.
  	if (index >= 0 && index < 64) {
  		if (rc != 0) {
@@ -1445,7 +1932,7 @@ index d9a39f8..8d645cf 100644
  			Bc5Gc::g_labels[index] = 0;
  		} else {
  			static std::mutex                      lm;
-@@ -17069,3 +17465,35 @@ LIB_DEFINE(InitBc5LleAgc_1) {
+@@ -17069,3 +17201,35 @@ LIB_DEFINE(InitBc5LleAgc_1) {
  }
  
  } // namespace Libs

@@ -5986,10 +5986,10 @@ index 0000000..6567205
 +} // namespace bc5::start_state
 diff --git a/src/bc5/switch_defaults.hpp b/src/bc5/switch_defaults.hpp
 new file mode 100644
-index 0000000..f59f608
+index 0000000..46222b6
 --- /dev/null
 +++ b/src/bc5/switch_defaults.hpp
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,266 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +// Experiment 0413: the defaults of switches that went from the private test builds (exps 0401, 0405, 0409, 0412) into
 +// both shared builds. Each row is applied at process start with setenv(name, value, 0), before any static initializer
@@ -6126,7 +6126,7 @@ index 0000000..f59f608
 +    // (pthread.cpp), in place of exp 0425's wake slice. Soft, so KYTY_BC5_0429_RR=0 turns it off.
 +    {"KYTY_BC5_0429_RR", "1"},
 +    // exp 0428 way 2, for every title since exp 0431 (the maintainer, 2026-11-16: it must work in any game; until then
-+    // TITLE2's rows): the acbs on kernel compute rings, one libdrm ring per busy guest queue; each acb part that
++    // the former title table's rows): the acbs on kernel compute rings, one libdrm ring per busy guest queue; each acb part that
 +    // dispatches gets its own guest queue's tracked compute state in front; indirect dispatches on the MEC under the CP's
 +    // check (verified on real dispatches, exp 0428 step 2). BC5_DIRECT_ACB_RINGS=0 in the environment turns way 2 off.
 +    {"BC5_DIRECT_ACB_RINGS", "4"},
@@ -6136,11 +6136,21 @@ index 0000000..f59f608
 +    // exp 0428 iteration 6: a two-ring dcb wait polls first and splits only on exp 0132's cycle or after 8 ms (18,625 -> 69
 +    // splits per run, w428L11). BC5_DIRECT_ACB_SPLIT_LATE=0 in the environment turns it off.
 +    {"BC5_DIRECT_ACB_SPLIT_LATE", "3"},
++    {"BC5_DIRECT_IB_CHAIN", "1"},        // exp 0439 (ib439): a chained IB ends its caller's buffer at its depth (the chain cut, README item 26)
++    {"BC5_DIRECT_IB_CHAIN_FLAT", "1"},   // exp 0439 (fl439): a top-level chain laid out flat (the flat compute chain, item 33)
++    {"BC5_DIRECT_AGC_EOP_IDENT", "1"},   // exp 0439 (ae439, F890): end-of-pipe interrupts with the AGC idents (items 23, 36)
++    {"BC5_DIRECT_FLAT_APERTURE", "1"},   // exp 0190 (F249) for every title since exp 0439 (F893): BVH stack pushes, by pattern (items 46-47)
++    {"BC5_DIRECT_DMA_SYNC", "1"}, // exp 0050 for every title since exp 0439 bake 2 (moved from the former title table; F104/F107)
++    {"BC5_DIRECT_DMA_SYNC_MEC", "1"}, // exp 0439 (ds439 D): the same wait on the compute rings
++    {"BC5_DIRECT_DMA_SYNC_LABEL", "1"}, // exp 0439 (ds439 D2): before a label write and at a buffer's end
++    {"BC5_DIRECT_PREFIX_CHAINS", "1"}, // exp 0439 (pc439, F901): the system prefix for dcbs that draw only in chained pieces
++    {"BC5_DIRECT_CHAIN_WRITERS", "1"}, // exp 0439 (cw439, F899): label writers registered in chained and called pieces
++    {"KYTY_BC5_AT9_DMC", "1"}, // exp 0439 (dm439, F892): ATRAC9 DMC configs (sync 0x30) through vgmstream
++    {"BC5_DIRECT_DCC_PRESENT", "2"}, // exp 0439 (dc439, F891): a DCC display surface decompressed in place at its flip, every title (11-23, the top session; =0 turns it off)
 +    {nullptr, nullptr}};
 +
-+// exp 0442 (tag tg442; D26, F896): the generic rows of TITLE2's kTitleDefaults, for EVERY title, with their values
++// exp 0442 (tag tg442; D26, F896): the generic rows of the former title table, for EVERY title, with their values
 +// unchanged. Applied after kSoft with setenv(name, value, 0): a value in the environment wins, NAME=0 turns one off.
-+// A table of its own so exp 0439's bake (kSoft's end, kTitleDefaults' head) and this one apply in either order.
 +inline constexpr Default kGeneric0442[] = {
 +    // G1-G3: the twenty system-library ports and fixes (every title by the port rule; the 0413 claim was F816)
 +    {"KYTY_BC5_SAVEDATA_MEMORY_FIXES", "1"}, // exp 0405 port (audit 0413 rows A15-A17, A21, A22)
@@ -6184,135 +6194,14 @@ index 0000000..f59f608
 +                                            "KYTY_BC5_RT", "KYTY_BC5_RT_BUILD_PGM", nullptr}; // + bake 1d
 +#endif
 +
-+// exp 0419: words whose option is removed and whose code default (the value when unset) is the tested behaviour.
-+// They are taken out of the environment at process start, before any static initializer reads one.
-+inline constexpr const char* kIgnored[] = {
-+#ifndef BC5_LEAN
-+    "BC5_FAULT_RECORD",             // a GPU fault always ends the game with a record (the maintainer's rule, exp 0412)
-+    "BC5_DIRECT_COMPUTE_RING",      // one ring (F412, F415)
-+#endif
-+    "BC5_DIRECT_IB_MAX_DW",         // the built-in cut size
-+#ifndef BC5_LEAN
-+    "BC5_DIRECT_PREFIX_ALL",        // the prefix on draws
-+    "BC5_DIRECT_SOFT_WAIT_MS",      // 8 ms (F432)
-+    "KYTY_BC5_AMM_SETBUFFER_GUARD", // exp 0416
-+    "KYTY_BC5_APR_READAHEAD",       // 4
-+    "KYTY_BC5_APR_SYNC",            // the old synchronous path
-+    "KYTY_BC5_AT9_VIBRATION",
-+    "KYTY_BC5_NP_SESSION_V2",       // exp 0413
-+    "KYTY_BC5_PAD_PW_PROPS",
-+    "KYTY_BC5_PAD_RUMBLE_FALLBACK",
-+    "KYTY_BC5_SWITCH_DEFAULTS",     // removed with this change: a control is a build of the older patch
-+    "BC5_GUARD_FORGET",             // exp 0412 section 95: its effect is below the threshold; code cut in phase 2
-+#endif
-+    nullptr};
++// exp 0448 (tag dc448c): the table of ignored words is gone with their readers: each reader was always handed "unset",
++// so its code now holds that answer as a constant (bc5LleAgc.cpp, libAmpr.cpp, audio.cpp, atrac9_decoder.h,
++// libNpCppWebApi.cpp, the backend's direct.cpp). A launcher that still sets one of those words changes nothing.
 +
-+// ---- experiment 0419: the defaults of ONE title, by its title id ------------------------------------------------------
-+// Until 2026-11-13 these words lived in the second title's launcher (play-pkg.sh 47426d8e): a new launcher or a desktop
-+// shortcut that forgot one silently lost a fix. They are applied like the tables above (setenv(name, value, 0): a value
-+// in the environment wins, NAME=0 turns one off), after the title id is read from the game directory on the command
-+// line, which is all this needs before any static initializer runs. KYTY_BC5_TITLE_DEFAULTS=0 skips the table
-+// (KYTY_BC5_SWITCH_DEFAULTS is in kIgnored since exp 0419 and skips nothing).
-+// exp 0442 (D26, F896: no per-title fixes): the generic rows moved to kGeneric0442 (every title). Exp 0413's
-+// "the library words end the first title at 5-6 s" was the host's own F816 (CommandBufferSetBuffer), fixed since 2026-11-12.
-+// What is left here: the G5 rows exp 0439 moves (DMA_SYNC, FLAT_APERTURE) and the G8 rows that need a
-+// cause or a source first (AMM_PRT, GPU_CHECK_PRODUCT, SHADOW_LABELS; experiments/0442-title-defaults-audit). The learned rows
-+// (GUARD_SPLIT, ALIASES, HOST_INDIRECT, GUARD_LEARN_LOG) are gone with their code (tag nl442, the maintainer's order of 2026-11-13). The heap-name lists, the RT program list and every path stay in the
-+// launcher (title data and paths).
-+struct TitleDefault {
-+	const char* title;
-+	const char* name;
-+	const char* value;
-+};
-+
-+#define BC5_T2 "TITLE2"
-+inline constexpr TitleDefault kTitleDefaults[] = {
-+    // the direct path (launcher lines 54-56, 75-148)
-+    {BC5_T2, "BC5_DIRECT_DMA_SYNC", "1"},          // F107
-+    {BC5_T2, "BC5_DIRECT_FLAT_APERTURE", "1"},     // F249
-+    {BC5_T2, "BC5_DIRECT_AMM_PRT", "1"},           // F260
-+    {BC5_T2, "BC5_DIRECT_GPU_CHECK_PRODUCT", "1"},   // F414, F415
-+    {BC5_T2, "BC5_DIRECT_SHADOW_LABELS", "1"},       // F414, F415
-+    {nullptr, nullptr, nullptr}};
-+#undef BC5_T2
-+
-+// The game path of a command line: the argument after "--game" (NUL-separated, as /proc/self/cmdline). Empty: none.
-+inline std::string GamePathOf(const std::string& cmdline) {
-+	size_t i = 0;
-+	bool   next = false;
-+	while (i < cmdline.size()) {
-+		const size_t      e = cmdline.find('\0', i);
-+		const std::string a = cmdline.substr(i, e == std::string::npos ? std::string::npos : e - i);
-+		if (next) return a;
-+		next = (a == "--game");
-+		if (e == std::string::npos) break;
-+		i = e + 1;
-+	}
-+	return {};
-+}
-+
-+// The value of "titleId" in a param.json text: the first quoted string after the key and a colon. Empty: none.
-+inline std::string TitleIdOf(const std::string& json) {
-+	const size_t k = json.find("\"titleId\"");
-+	if (k == std::string::npos) return {};
-+	const size_t c = json.find(':', k + 9);
-+	if (c == std::string::npos) return {};
-+	const size_t a = json.find('"', c + 1);
-+	if (a == std::string::npos) return {};
-+	const size_t b = json.find('"', a + 1);
-+	if (b == std::string::npos || b - a - 1 > 16) return {};
-+	for (size_t i = c + 1; i < a; i++) {
-+		if (json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') return {};
-+	}
-+	return json.substr(a + 1, b - a - 1);
-+}
-+
-+inline std::string ReadSmallFile(const std::string& path) {
-+	std::string out;
-+	if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
-+		char   buf[4096];
-+		size_t n = 0;
-+		while (out.size() < (1u << 20) && (n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-+		std::fclose(f);
-+	}
-+	return out;
-+}
-+
-+// The title id of this process: --game names the game directory, or a file in it (main.cpp's two forms).
-+inline std::string DetectTitle() {
-+	std::string game = GamePathOf(ReadSmallFile("/proc/self/cmdline"));
-+	if (game.empty()) return {};
-+	std::string id = TitleIdOf(ReadSmallFile(game + "/sce_sys/param.json"));
-+	if (id.empty()) {
-+		const size_t s = game.find_last_of('/');
-+		if (s != std::string::npos) id = TitleIdOf(ReadSmallFile(game.substr(0, s) + "/sce_sys/param.json"));
-+	}
-+	return id;
-+}
-+
-+// exp 0419 step i (exp 0412 section 95): title rows that are forced. The word is unset at process start, so the
-+// environment never decides it, and the title's row sets it with overwrite.
-+// exp 0442: empty. LAZY_RELEASE is every title's (kGeneric0442) with its off-word; GUARD_SPLIT is gone (tag nl442).
-+inline constexpr const char* kTitleForced[] = {nullptr};
-+inline bool TitleForced(const char* name) {
-+	for (const char* const* n = kTitleForced; *n != nullptr; n++) {
-+		if (std::strcmp(*n, name) == 0) return true;
-+	}
-+	return false;
-+}
-+
-+// Applies the rows of `title`; returns how many rows the title has and, in *took, how many were not set before.
-+inline int ApplyTitle(const std::string& title, int* took) {
-+	int rows = 0;
-+	*took    = 0;
-+	for (const TitleDefault* d = kTitleDefaults; d->name != nullptr; d++) {
-+		if (title != d->title) continue;
-+		rows++;
-+		if (std::getenv(d->name) == nullptr) (*took)++;
-+		setenv(d->name, d->value, TitleForced(d->name) ? 1 : 0);
-+	}
-+	return rows;
-+}
++// exp 0448 (tag dc448t): no title-keyed code. exp 0419's title table, its struct, the title-id detection only it
++// used, the forced list and ApplyTitle are gone. Its last three rows (BC5_DIRECT_AMM_PRT, BC5_DIRECT_GPU_CHECK_PRODUCT,
++// BC5_DIRECT_SHADOW_LABELS; exp 0442 rows 11, 16, 17) have no row now: off for every title, as exp 0439's on/off runs
++// of 2026-11-28 found each title to run. NAME=1 in the environment still turns one on for a run.
 +
 +// exp 0419 (test build T): KYTY_BC5_DIAG_UNFORCE=<NAME>[,<NAME>...]: a diagnostic. A listed row of kFixes or kDefaults is
 +// not applied, so the environment's own value of that word stands. Whole names between commas; unset or empty: none.
@@ -6353,12 +6242,6 @@ index 0000000..f59f608
 +		}
 +	}
 +#endif
-+	for (const char* const* n = kIgnored; *n != nullptr; n++) {
-+		unsetenv(*n);
-+	}
-+	for (const char* const* n = kTitleForced; *n != nullptr; n++) {
-+		unsetenv(*n);
-+	}
 +#ifdef BC5_LEAN
 +	// build W: diagnostic words the BACKEND reads (one archive for both builds) are taken out of the environment
 +	unsetenv("BC5_DIRECT_DRAW_ARGS_JOURNAL");
@@ -6369,16 +6252,7 @@ index 0000000..f59f608
 +	for (const Default* d = kGeneric0442; d->name != nullptr; d++) { // exp 0442: the generic rows, every title
 +		setenv(d->name, d->value, 0);
 +	}
-+	// the title's own rows
-+	const char* per = std::getenv("KYTY_BC5_TITLE_DEFAULTS");
-+	if (per != nullptr && std::strcmp(per, "0") == 0) return;
-+	const std::string title = DetectTitle();
-+	int               took  = 0;
-+	const int         rows  = title.empty() ? 0 : ApplyTitle(title, &took);
-+	if (rows != 0) {
-+		std::fprintf(stderr, "[bc5] exp 0419: title %s: %d title defaults, %d taken, %d already set in the environment\n", title.c_str(), rows, took,
-+		             rows - took);
-+	}
++	// exp 0448 (tag dc448t): no title's own rows
 +}
 +
 +} // namespace bc5::switch_defaults
@@ -8768,10 +8642,10 @@ index 0000000..5a3fd52
 +#endif // KYTY_GRAPHICS_PRESENTATION_HOST_MENU_H_
 diff --git a/src/graphics/presentation/settingsOverlay.cpp b/src/graphics/presentation/settingsOverlay.cpp
 new file mode 100644
-index 0000000..acf3089
+index 0000000..eae2b1e
 --- /dev/null
 +++ b/src/graphics/presentation/settingsOverlay.cpp
-@@ -0,0 +1,1007 @@
+@@ -0,0 +1,1006 @@
 +#include "bc5/env_rule.hpp" // exp 0419: the one reading rule
 +#include "graphics/presentation/settingsOverlay.h"
 +
@@ -9622,16 +9496,15 @@ index 0000000..acf3089
 +			video_status = std::string("fullscreen ") + (fs ? "on" : "off") + " (live); Save to keep it";
 +		}
 +		ImGui::TextDisabled("Resolution of the game's 3D view:");
-+		// BC5 (experiment 0179, F237): the steps below were measured on the first title. The second title
-+		// (TITLE2) paces its frames by the scaled GPU time instead: at 1.7 its intro ran at 18-20
-+		// flips/s instead of 28-30 and its start screen at 25 instead of 46, from one save of this tab.
-+		// exp 0442: the first title's run-time TITLE_ID is TITLE1B (F863); TITLE1 is its image name.
-+		if (HostInputTitleId() != "TITLE1B") {
-+			const std::string warn = "These steps were measured on the first title, not on this title (" + HostInputTitleId() +
-+			                         "). A title that paces its frames by the GPU time runs slower above 1.0: the second "
-+			                         "title runs at half rate at 1.7. Keep 1.0 (the first step) unless you have measured it.";
++		// BC5 (experiment 0179, F237): a step above 1.0 also scales the GPU time the title reads; a title that paces
++		// its frames by that time runs slower (one measured title ran at half rate at 1.7).
++		// exp 0448 (tag dc448t): the same text for every title (no title id compared, none named).
++		{
++			const char* warn = "A step above 1.0 also scales the GPU time the game reads. A game that paces its frames by "
++			                   "that time runs slower above 1.0 (one measured game ran at half rate at 1.7). Keep 1.0 (the "
++			                   "first step) unless you have measured this game.";
 +			ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.75f, 0.3f, 1.0f));
-+			ImGui::TextWrapped("%s", warn.c_str());
++			ImGui::TextWrapped("%s", warn);
 +			ImGui::PopStyleColor();
 +		}
 +		double k = draft.RenderScale() > 0.0 ? draft.RenderScale() : live;
@@ -36039,7 +35912,7 @@ index e82b93e..6cf1b61 100644
  
  } // namespace Libs::Audio::Ajm
 diff --git a/src/libs/audio.cpp b/src/libs/audio.cpp
-index fe4b332..875bbde 100644
+index fe4b332..cf9ce2d 100644
 --- a/src/libs/audio.cpp
 +++ b/src/libs/audio.cpp
 @@ -1,6 +1,8 @@
@@ -36309,7 +36182,7 @@ index fe4b332..875bbde 100644
  }
  
  KYTY_SUBSYSTEM_UNEXPECTED_SHUTDOWN(Audio) {}
-@@ -221,13 +423,157 @@ SDL_AudioFormat Audio::SdlFormat(Format format) {
+@@ -221,13 +423,156 @@ SDL_AudioFormat Audio::SdlFormat(Format format) {
  	return FormatIsFloat(format) ? AUDIO_F32SYS : AUDIO_S16SYS;
  }
  
@@ -36362,8 +36235,7 @@ index fe4b332..875bbde 100644
 +static SDL_AudioDeviceID Bc5OpenSdlAudioDevice(const char* name, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained,
 +                                               int allowed_changes, bool pad, bool* pad_props) {
 +	static const bool props_on = [] {
-+		const char* e = BC5_DIAG_ENV("KYTY_BC5_PAD_PW_PROPS");
-+		return e == nullptr || std::strcmp(e, "0") != 0;
++		return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +	}();
 +	std::lock_guard<std::mutex> lock(g_bc5_sdl_open_mutex);
 +	std::string                 props;
@@ -36467,7 +36339,7 @@ index fe4b332..875bbde 100644
  
  	SDL_AudioSpec desired {};
  	desired.freq     = static_cast<int>(port->freq);
-@@ -236,20 +582,84 @@ bool Audio::OpenSdlDevice(PortOut* port) {
+@@ -236,20 +581,84 @@ bool Audio::OpenSdlDevice(PortOut* port) {
  	desired.samples  = static_cast<Uint16>(port->samples_num);
  	desired.callback = nullptr;
  
@@ -36558,7 +36430,7 @@ index fe4b332..875bbde 100644
  	return true;
  }
  
-@@ -326,16 +736,183 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
+@@ -326,16 +735,182 @@ const void* Audio::PrepareOutputBuffer(const PortOut& port, const void* data,
  	return buffer->data();
  }
  
@@ -36571,8 +36443,7 @@ index fe4b332..875bbde 100644
 +// (AudioOut2PadMix.hpp); F69 recorded the titles opening types 4 and 10, which this file keeps.
 +static bool PadRumbleFallbackEnabled() {
 +	static const bool enabled = [] {
-+		const char* e = BC5_DIAG_ENV("KYTY_BC5_PAD_RUMBLE_FALLBACK");
-+		return e == nullptr || std::strcmp(e, "0") != 0;
++		return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +	}();
 +	return enabled;
 +}
@@ -36743,7 +36614,7 @@ index fe4b332..875bbde 100644
  
  	std::vector<uint8_t> convert_buffer;
  	const void*          queue_data = prepared_data;
-@@ -343,7 +920,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
+@@ -343,7 +918,7 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
  
  	SDL_AudioCVT cvt {};
  	const int    cvt_result =
@@ -36752,7 +36623,7 @@ index fe4b332..875bbde 100644
  	                      static_cast<int>(port->freq), port->audio_spec.format,
  	                      port->audio_spec.channels, port->audio_spec.freq);
  
-@@ -368,6 +945,31 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
+@@ -368,6 +943,31 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
  		queue_size = static_cast<uint32_t>(cvt.len_cvt);
  	}
  
@@ -36784,7 +36655,7 @@ index fe4b332..875bbde 100644
  	if (blocking) {
  		// More aggressive buffer management to prevent audio issues
  		// during heavy GPU load (common in gameplay vs cutscene)
-@@ -378,17 +980,35 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
+@@ -378,17 +978,35 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
  		                   : 2u;
  		const auto min_queued_size = queue_size * std::clamp(buffers, 2u, 8u); // Smaller max
  		const auto wait_start      = LibKernel::KernelGetProcessTime();
@@ -36822,7 +36693,7 @@ index fe4b332..875bbde 100644
  
  	if (SDL_QueueAudio(port->audio_device, queue_data, queue_size) < 0) {
  		LOGF("AudioOut: SDL_QueueAudio failed: %s\n", SDL_GetError());
-@@ -398,7 +1018,198 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
+@@ -398,7 +1016,198 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking) {
  	return true;
  }
  
@@ -37021,7 +36892,7 @@ index fe4b332..875bbde 100644
  	Common::LockGuard lock(m_mutex);
  
  	for (int id = 0; id < OUT_PORTS_MAX; id++) {
-@@ -428,7 +1239,7 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
+@@ -428,7 +1237,7 @@ Audio::Id Audio::AudioOutOpen(int type, uint32_t samples_num, uint32_t freq, For
  				port.volume[i] = 32768;
  			}
  
@@ -37030,7 +36901,7 @@ index fe4b332..875bbde 100644
  				// KytyPlus diagnostic: OpenSdlDevice() may fail (no host audio device,
  				// unsupported sample rate/format, or SDL init failure). The return is
  				// otherwise ignored, which silently leaves audio_device == 0 and makes
-@@ -478,6 +1289,19 @@ bool Audio::AudioOutHasDevice(Id handle) {
+@@ -478,6 +1287,19 @@ bool Audio::AudioOutHasDevice(Id handle) {
  	        m_out_ports[handle.GetId()].used && m_out_ports[handle.GetId()].audio_device != 0);
  }
  
@@ -37050,7 +36921,7 @@ index fe4b332..875bbde 100644
  bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
  	Common::LockGuard lock(m_mutex);
  
-@@ -568,6 +1392,52 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
+@@ -568,6 +1390,52 @@ uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking
  		m_out_ports[params[i].handle.GetId()].last_output_time = LibKernel::KernelGetProcessTime();
  	}
  
@@ -37103,7 +36974,7 @@ index fe4b332..875bbde 100644
  	return first_port.samples_num;
  }
  
-@@ -621,6 +1491,13 @@ uint32_t Audio::AudioInInput(Id handle, void* dest) {
+@@ -621,6 +1489,13 @@ uint32_t Audio::AudioInInput(Id handle, void* dest) {
  
  	m_in_ports[handle.GetId()].last_input_time = LibKernel::KernelGetProcessTime();
  
@@ -37117,7 +36988,7 @@ index fe4b332..875bbde 100644
  	return port.samples_num;
  }
  
-@@ -663,6 +1540,11 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
+@@ -663,6 +1538,11 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
  	if (!audio_out_port_type_is_valid(type)) {
  		return AUDIO_OUT_ERROR_INVALID_PORT_TYPE;
  	}
@@ -37129,7 +37000,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(index != 0);
  
  	Audio::Format format       = Audio::Format::Unknown;
-@@ -773,6 +1655,11 @@ int KYTY_SYSV_ABI AudioOutOutputs(AudioOutOutputParam* param, uint32_t num) {
+@@ -773,6 +1653,11 @@ int KYTY_SYSV_ABI AudioOutOutputs(AudioOutOutputParam* param, uint32_t num) {
  	PRINT_NAME();
  
  	EXIT_NOT_IMPLEMENTED(param == nullptr);
@@ -37141,7 +37012,7 @@ index fe4b332..875bbde 100644
  
  	Audio::OutputParam params[Audio::OUT_PORTS_MAX];
  
-@@ -827,7 +1714,25 @@ int KYTY_SYSV_ABI AudioInOpen(int user_id, uint32_t type, uint32_t index, uint32
+@@ -827,7 +1712,25 @@ int KYTY_SYSV_ABI AudioInOpen(int user_id, uint32_t type, uint32_t index, uint32
  	if (user_id != 255 && user_id != 1) {
  		LOGF("\t temporary: accepting unsupported audio input user_id %d\n", user_id);
  	}
@@ -37168,7 +37039,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(index != 0);
  
  	Audio::Format format = Audio::Format::Unknown;
-@@ -858,6 +1763,13 @@ int KYTY_SYSV_ABI AudioInOpen(int user_id, uint32_t type, uint32_t index, uint32
+@@ -858,6 +1761,13 @@ int KYTY_SYSV_ABI AudioInOpen(int user_id, uint32_t type, uint32_t index, uint32
  int KYTY_SYSV_ABI AudioInInput(int handle, void* dest) {
  	PRINT_NAME();
  
@@ -37182,7 +37053,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(dest == nullptr);
  
  	EXIT_IF(g_audio == nullptr);
-@@ -974,6 +1886,27 @@ int KYTY_SYSV_ABI AcmBatchJobNotification(AcmBatchInfo* batch_info) {
+@@ -974,6 +1884,27 @@ int KYTY_SYSV_ABI AcmBatchJobNotification(AcmBatchInfo* batch_info) {
  	return OK;
  }
  
@@ -37210,7 +37081,7 @@ index fe4b332..875bbde 100644
  int KYTY_SYSV_ABI AcmConvReverbSharedInput(AcmBatchInfo* batch_info, uint32_t block_count, void* in,
                                             uint32_t count, const void* const ir[],
                                             const float* gain, void* const out[]) {
-@@ -1094,6 +2027,124 @@ constexpr uint32_t MAX_PORTS = 4;
+@@ -1094,6 +2025,124 @@ constexpr uint32_t MAX_PORTS = 4;
  
  static Audio3dInternal g_ports[MAX_PORTS] = {};
  
@@ -37335,7 +37206,7 @@ index fe4b332..875bbde 100644
  static void playback_simulate(void* arg) {
  	auto* port = static_cast<Audio3dInternal*>(arg);
  	EXIT_IF(port == nullptr);
-@@ -1137,7 +2188,15 @@ static void playback_simulate(void* arg) {
+@@ -1137,7 +2186,15 @@ static void playback_simulate(void* arg) {
  int KYTY_SYSV_ABI Audio3dInitialize(int64_t reserved) {
  	PRINT_NAME();
  
@@ -37351,7 +37222,7 @@ index fe4b332..875bbde 100644
  
  	return OK;
  }
-@@ -1154,9 +2213,17 @@ int KYTY_SYSV_ABI Audio3dPortOpen(int user_id, const Audio3dOpenParameters* para
+@@ -1154,9 +2211,17 @@ int KYTY_SYSV_ABI Audio3dPortOpen(int user_id, const Audio3dOpenParameters* para
                                    uint32_t* id) {
  	PRINT_NAME();
  
@@ -37370,7 +37241,7 @@ index fe4b332..875bbde 100644
  
  	LOGF("\t user_id     = %d\n"
  	     "\t granularity = %u\n"
-@@ -1213,6 +2280,11 @@ int KYTY_SYSV_ABI Audio3dPortSetAttribute(uint32_t port_id, uint32_t attribute_i
+@@ -1213,6 +2278,11 @@ int KYTY_SYSV_ABI Audio3dPortSetAttribute(uint32_t port_id, uint32_t attribute_i
                                            const void* attribute, size_t attribute_size) {
  	PRINT_NAME();
  
@@ -37382,7 +37253,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(port_id >= MAX_PORTS);
  	EXIT_NOT_IMPLEMENTED(!g_ports[port_id].used);
  	EXIT_NOT_IMPLEMENTED(attribute == nullptr);
-@@ -1246,6 +2318,16 @@ int KYTY_SYSV_ABI Audio3dPortGetQueueLevel(uint32_t port_id, uint32_t* queue_lev
+@@ -1246,6 +2316,16 @@ int KYTY_SYSV_ABI Audio3dPortGetQueueLevel(uint32_t port_id, uint32_t* queue_lev
                                             uint32_t* queue_available) {
  	PRINT_NAME();
  
@@ -37399,7 +37270,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(port_id >= MAX_PORTS);
  	EXIT_NOT_IMPLEMENTED(!g_ports[port_id].used);
  	EXIT_NOT_IMPLEMENTED(queue_level == nullptr && queue_available == nullptr);
-@@ -1285,6 +2367,13 @@ int KYTY_SYSV_ABI Audio3dPortGetQueueLevel(uint32_t port_id, uint32_t* queue_lev
+@@ -1285,6 +2365,13 @@ int KYTY_SYSV_ABI Audio3dPortGetQueueLevel(uint32_t port_id, uint32_t* queue_lev
  int KYTY_SYSV_ABI Audio3dPortAdvance(uint32_t port_id) {
  	PRINT_NAME();
  
@@ -37413,7 +37284,7 @@ index fe4b332..875bbde 100644
  	EXIT_NOT_IMPLEMENTED(port_id >= MAX_PORTS);
  	EXIT_NOT_IMPLEMENTED(!g_ports[port_id].used);
  
-@@ -1295,6 +2384,15 @@ int KYTY_SYSV_ABI Audio3dPortAdvance(uint32_t port_id) {
+@@ -1295,6 +2382,15 @@ int KYTY_SYSV_ABI Audio3dPortAdvance(uint32_t port_id) {
  		uint32_t current_index = port->data_index;
  		uint32_t next_index    = (current_index + 1) % port->params.queue_depth;
  
@@ -37429,7 +37300,7 @@ index fe4b332..875bbde 100644
  		if (port->data[current_index].state == Audio3dData::State::Empty) {
  			port->data[current_index].state = Audio3dData::State::Ready;
  		}
-@@ -1313,12 +2411,20 @@ int KYTY_SYSV_ABI Audio3dPortAdvance(uint32_t port_id) {
+@@ -1313,12 +2409,20 @@ int KYTY_SYSV_ABI Audio3dPortAdvance(uint32_t port_id) {
  int KYTY_SYSV_ABI Audio3dPortPush(uint32_t port_id, uint32_t blocking) {
  	PRINT_NAME();
  
@@ -37451,7 +37322,7 @@ index fe4b332..875bbde 100644
  
  	LOGF("\t blocking = %u\n", blocking);
  
-@@ -1764,6 +2870,123 @@ static uint32_t Ngs2GetStateFlags(const Ngs2VoiceInternal* voice) {
+@@ -1764,6 +2868,123 @@ static uint32_t Ngs2GetStateFlags(const Ngs2VoiceInternal* voice) {
  	return 0;
  }
  
@@ -37575,7 +37446,7 @@ index fe4b332..875bbde 100644
  static Ngs2SystemOption Ngs2DefaultSystemOption() {
  	Ngs2SystemOption option {};
  	option.size              = sizeof(Ngs2SystemOption);
-@@ -1845,6 +3068,245 @@ int KYTY_SYSV_ABI Ngs2SystemCreate(const Ngs2SystemOption*      option,
+@@ -1845,6 +3066,245 @@ int KYTY_SYSV_ABI Ngs2SystemCreate(const Ngs2SystemOption*      option,
  	return OK;
  }
  
@@ -37821,7 +37692,7 @@ index fe4b332..875bbde 100644
  static void Ngs2FillDefaultRackOption(uint32_t rack_id, Ngs2RackOptionUnion* option) {
  	EXIT_NOT_IMPLEMENTED(option == nullptr);
  
-@@ -1952,6 +3414,9 @@ int KYTY_SYSV_ABI Ngs2RackQueryBufferSize(uint32_t rack_id, const Ngs2RackOption
+@@ -1952,6 +3412,9 @@ int KYTY_SYSV_ABI Ngs2RackQueryBufferSize(uint32_t rack_id, const Ngs2RackOption
  	     "\t max_voices = %u\n",
  	     rack_id, option->max_voices);
  
@@ -37831,7 +37702,7 @@ index fe4b332..875bbde 100644
  	buffer_info->host_buffer_size =
  	    sizeof(Ngs2RackInternal) + sizeof(Ngs2VoiceInternal) * option->max_voices;
  
-@@ -2055,6 +3520,9 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
+@@ -2055,6 +3518,9 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
  	}
  
  	EXIT_NOT_IMPLEMENTED(option->size < sizeof(Ngs2RackOption));
@@ -37841,7 +37712,7 @@ index fe4b332..875bbde 100644
  
  	LOGF("\t rack_id                = 0x%" PRIx32 "\n"
  	     "\t name                   = %.64s\n"
-@@ -2127,8 +3595,18 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
+@@ -2127,8 +3593,18 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
  	rack->allocator = Ngs2BufferAllocator();
  	rack->ngs       = ngs;
  
@@ -37860,7 +37731,7 @@ index fe4b332..875bbde 100644
  
  	for (uint32_t i = 0; i < option->max_voices; i++) {
  		voices[i].rack  = rack;
-@@ -2163,6 +3641,9 @@ int KYTY_SYSV_ABI Ngs2RackCreateWithAllocator(uintptr_t system_handle, uint32_t
+@@ -2163,6 +3639,9 @@ int KYTY_SYSV_ABI Ngs2RackCreateWithAllocator(uintptr_t system_handle, uint32_t
  	}
  
  	EXIT_NOT_IMPLEMENTED(option->size < sizeof(Ngs2RackOption));
@@ -37870,7 +37741,7 @@ index fe4b332..875bbde 100644
  
  	LOGF("\t rack_id                = 0x%" PRIx32 "\n"
  	     "\t name                   = %.64s\n"
-@@ -2215,6 +3696,9 @@ int KYTY_SYSV_ABI Ngs2RackDestroy(uintptr_t rack_handle, Ngs2ContextBufferInfo*
+@@ -2215,6 +3694,9 @@ int KYTY_SYSV_ABI Ngs2RackDestroy(uintptr_t rack_handle, Ngs2ContextBufferInfo*
  	if (buffer_info != nullptr) {
  		std::memset(buffer_info, 0, sizeof(Ngs2ContextBufferInfo));
  	}
@@ -37880,7 +37751,7 @@ index fe4b332..875bbde 100644
  
  	return OK;
  }
-@@ -2274,6 +3758,12 @@ int KYTY_SYSV_ABI Ngs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuff
+@@ -2274,6 +3756,12 @@ int KYTY_SYSV_ABI Ngs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuff
  		}
  	}
  
@@ -37893,7 +37764,7 @@ index fe4b332..875bbde 100644
  	for (auto* rack = g_racks_list; rack != nullptr; rack = rack->next) {
  		if (rack->ngs == ngs) {
  			auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
-@@ -2314,6 +3804,9 @@ int KYTY_SYSV_ABI Ngs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuff
+@@ -2314,6 +3802,9 @@ int KYTY_SYSV_ABI Ngs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuff
  			}
  		}
  	}
@@ -37903,7 +37774,7 @@ index fe4b332..875bbde 100644
  
  	return OK;
  }
-@@ -2326,6 +3819,11 @@ int KYTY_SYSV_ABI Ngs2ParseWaveformData(const void* data, size_t data_size,
+@@ -2326,6 +3817,11 @@ int KYTY_SYSV_ABI Ngs2ParseWaveformData(const void* data, size_t data_size,
  
  	EXIT_NOT_IMPLEMENTED(info == nullptr);
  
@@ -37915,7 +37786,7 @@ index fe4b332..875bbde 100644
  	std::memset(info, 0, sizeof(Ngs2WaveformInfo));
  	info->format.waveform_type = 0x80;
  	info->format.num_channels  = 1;
-@@ -2665,6 +4163,15 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
+@@ -2665,6 +4161,15 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
  
  	Common::LockGuard lock(voice->rack->ngs->mutex);
  
@@ -57746,7 +57617,7 @@ index 5b0fc93..5b78760 100644
  	LOGF("\t target = %d\n"
  	     "\t msg    = 0x%016" PRIx64 "\n",
 diff --git a/src/libs/libAmpr.cpp b/src/libs/libAmpr.cpp
-index 073361d..813eb8c 100644
+index 073361d..b762dbf 100644
 --- a/src/libs/libAmpr.cpp
 +++ b/src/libs/libAmpr.cpp
 @@ -1,3 +1,7 @@
@@ -59255,7 +59126,7 @@ index 073361d..813eb8c 100644
  					LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64
  					     " dmem=0x%016" PRIx64 " size=0x%016" PRIx64 " type=%" PRId32
  					     " prot=0x%08" PRIx32 " result=0x%08" PRIx32 "\n",
-@@ -1552,20 +2545,465 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
+@@ -1552,20 +2545,463 @@ static int ExecuteAprCommandBuffer(uint64_t command_buffer, int32_t* execution_r
  					     static_cast<uint32_t>(result));
  					*execution_result = result;
  					*error_offset     = static_cast<uint32_t>(command.record_offset);
@@ -59325,8 +59196,7 @@ index 073361d..813eb8c 100644
 +// per priority queue runs that queue in order, with the waits polled as before, and a submit only
 +// enqueues. KYTY_BC5_APR_SYNC=1 restores the synchronous execution (diagnostic).
 +static bool AprAsync() {
-+	static const bool sync = bc5::env_rule::on(BC5_DIAG_ENV("KYTY_BC5_APR_SYNC")); // exp 0419: "=0" is off
-+	return !sync;
++	return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +}
 +static std::condition_variable_any                g_apr_queue_cv;
 +static std::array<std::once_flag, APR_PRIORITIES> g_apr_worker_once;
@@ -59345,8 +59215,7 @@ index 073361d..813eb8c 100644
 +// timeout regression in exps 0203 and 0205.
 +static size_t AprReadahead() {
 +	static const size_t n = [] {
-+		const char* e = BC5_DIAG_ENV("KYTY_BC5_APR_READAHEAD");
-+		const long  v = e != nullptr ? std::strtol(e, nullptr, 10) : 4;
++		const long v = 4; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +		return v > 0 ? static_cast<size_t>(std::min<long>(v, 16)) : size_t {0};
 +	}();
 +	return n;
@@ -59729,7 +59598,7 @@ index 073361d..813eb8c 100644
  	}
  
  	auto& state = it->second;
-@@ -1583,6 +3021,8 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
+@@ -1583,6 +3019,8 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
  	if (bytes_read == nullptr) {
  		return LibKernel::KERNEL_ERROR_EINVAL;
  	}
@@ -59738,7 +59607,7 @@ index 073361d..813eb8c 100644
  
  	*bytes_read = 0;
  	if (size == 0) {
-@@ -1592,6 +3032,18 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
+@@ -1592,6 +3030,18 @@ static int ReadHostFileToGuest(const std::string& host_path, uint64_t file_offse
  		return LibKernel::KERNEL_ERROR_EFAULT;
  	}
  
@@ -59757,7 +59626,7 @@ index 073361d..813eb8c 100644
  	Common::File file;
  	if (!file.Open(host_path, Common::File::Mode::Read)) {
  		LOGF("\tAPR read missing host file: %s\n", host_path.c_str());
-@@ -1678,13 +3130,186 @@ static int KYTY_SYSV_ABI CommandBufferDestructor(void* command_buffer) {
+@@ -1678,13 +3128,185 @@ static int KYTY_SYSV_ABI CommandBufferDestructor(void* command_buffer) {
  	return OK;
  }
  
@@ -59784,8 +59653,7 @@ index 073361d..813eb8c 100644
 +static bool Bc5SetBufferGuardOn() {
 +	// A bug fix, not a behaviour choice: on in code, off only with KYTY_BC5_AMM_SETBUFFER_GUARD=0 (the top, 2026-11-12).
 +	static const bool on = [] {
-+		const char* e = BC5_DIAG_ENV("KYTY_BC5_AMM_SETBUFFER_GUARD");
-+		const bool  v = e == nullptr || std::strcmp(e, "0") != 0;
++		const bool v = true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +		std::fprintf(stderr, "[bc5] exp 0413: KYTY_BC5_AMM_SETBUFFER_GUARD %s\n", v ? "on" : "off");
 +		return v;
 +	}();
@@ -59945,7 +59813,7 @@ index 073361d..813eb8c 100644
  	const auto command_buffer_addr = reinterpret_cast<uint64_t>(command_buffer);
  	if (!ValidateCommandBufferHeader(command_buffer_addr)) {
  		return LibKernel::KERNEL_ERROR_EFAULT;
-@@ -1767,15 +3392,25 @@ static int KYTY_SYSV_ABI AprCommandBufferReadFile(void*    command_buffer, uint6
+@@ -1767,15 +3389,25 @@ static int KYTY_SYSV_ABI AprCommandBufferReadFile(void*    command_buffer, uint6
  	PRINT_NAME();
  
  	const auto destination_addr = reinterpret_cast<uint64_t>(destination);
@@ -59977,7 +59845,7 @@ index 073361d..813eb8c 100644
  }
  
  static uint64_t AlignUp4(uint64_t value) {
-@@ -1811,11 +3446,11 @@ static uint64_t KYTY_SYSV_ABI MeasureCommandSizeFixed32(uint64_t, uint64_t, uint
+@@ -1811,11 +3443,11 @@ static uint64_t KYTY_SYSV_ABI MeasureCommandSizeFixed32(uint64_t, uint64_t, uint
  	return 0x20;
  }
  
@@ -59992,7 +59860,7 @@ index 073361d..813eb8c 100644
  }
  
  static uint64_t KYTY_SYSV_ABI
-@@ -2111,27 +3746,45 @@ static int KYTY_SYSV_ABI CommandBufferPopMarker(void* command_buffer) {
+@@ -2111,27 +3743,45 @@ static int KYTY_SYSV_ABI CommandBufferPopMarker(void* command_buffer) {
  	return AppendNoOpCommand(command_buffer, sizeof(uint32_t));
  }
  
@@ -60045,7 +59913,7 @@ index 073361d..813eb8c 100644
  	           ? OK
  	           : LibKernel::KERNEL_ERROR_EBUSY;
  }
-@@ -2139,8 +3792,12 @@ static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* ad
+@@ -2139,8 +3789,12 @@ static int AppendWriteAddressCommand(void* command_buffer, volatile uint64_t* ad
  static int KYTY_SYSV_ABI CommandBufferWriteAddress(void* command_buffer, volatile uint64_t* address,
                                                     uint64_t value, uint32_t) {
  	PRINT_NAME();
@@ -60059,7 +59927,7 @@ index 073361d..813eb8c 100644
  }
  
  static int KYTY_SYSV_ABI CommandBufferWriteAddressOnCompletion(void*              command_buffer,
-@@ -2148,12 +3805,15 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressOnCompletion(void*
+@@ -2148,12 +3802,15 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressOnCompletion(void*
                                                                 uint64_t           value) {
  	PRINT_NAME();
  
@@ -60078,7 +59946,7 @@ index 073361d..813eb8c 100644
  
  	return AppendNoOpCommand(command_buffer, 0x20);
  }
-@@ -2170,44 +3830,56 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*
+@@ -2170,44 +3827,56 @@ static int KYTY_SYSV_ABI CommandBufferWriteAddressFromTimeCounter(void*
                                                                    uint32_t) {
  	PRINT_NAME();
  
@@ -60146,7 +60014,7 @@ index 073361d..813eb8c 100644
  }
  
  static int KYTY_SYSV_ABI AprCommandBufferReadFileGather(void*    command_buffer, uint64_t, uint64_t,
-@@ -2314,15 +3986,27 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
+@@ -2314,15 +3983,27 @@ static int KYTY_SYSV_ABI AprCommandBufferResetGatherScatterState(void* command_b
  	return OK;
  }
  
@@ -60176,7 +60044,7 @@ index 073361d..813eb8c 100644
  		return LibKernel::KERNEL_ERROR_EFAULT;
  	}
  
-@@ -2333,7 +4017,7 @@ static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t
+@@ -2333,7 +4014,7 @@ static int KYTY_SYSV_ABI AprCommandBufferMapBegin(void* command_buffer, uint64_t
  
  static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, uint64_t va,
                                                          uint64_t dmem_offset, uint64_t size,
@@ -60185,7 +60053,7 @@ index 073361d..813eb8c 100644
  	PRINT_NAME();
  
  	if (command_buffer == nullptr || !ValidateAmmMapArgs(va, size) ||
-@@ -2341,7 +4025,15 @@ static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, ui
+@@ -2341,7 +4022,15 @@ static int KYTY_SYSV_ABI AprCommandBufferMapDirectBegin(void* command_buffer, ui
  		return LibKernel::KERNEL_ERROR_EINVAL;
  	}
  
@@ -60202,7 +60070,7 @@ index 073361d..813eb8c 100644
  		return LibKernel::KERNEL_ERROR_EFAULT;
  	}
  
-@@ -2504,38 +4196,60 @@ static int KYTY_SYSV_ABI AmmGiveDirectMemory(int64_t search_start, int64_t searc
+@@ -2504,38 +4193,60 @@ static int KYTY_SYSV_ABI AmmGiveDirectMemory(int64_t search_start, int64_t searc
  	}
  
  	*dmem_offset = allocated;
@@ -60275,7 +60143,7 @@ index 073361d..813eb8c 100644
  	}
  }
  
-@@ -2588,14 +4302,17 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetId(void* command_buffer_bas
+@@ -2588,14 +4299,17 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetId(void* command_buffer_bas
  
  	int32_t  execution_result = OK;
  	uint32_t error_offset     = 0;
@@ -60296,7 +60164,7 @@ index 073361d..813eb8c 100644
  		return LibKernel::KERNEL_ERROR_EFAULT;
  	}
  
-@@ -2617,12 +4334,27 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetResult(void* command_buffer
+@@ -2617,12 +4331,27 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetResult(void* command_buffer
  
  	int32_t  execution_result = OK;
  	uint32_t error_offset     = 0;
@@ -60326,7 +60194,7 @@ index 073361d..813eb8c 100644
  
  	if (out_submission_id != nullptr &&
  	    !AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id)) {
-@@ -2648,35 +4380,1064 @@ static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id)
+@@ -2648,35 +4377,1064 @@ static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id)
  	return OK;
  }
  
@@ -61419,7 +61287,7 @@ index 073361d..813eb8c 100644
  	LIB_FUNC("FI2JD0jAHCs", Ampr::CommandBufferWriteAddressFromTimeCounterOnCompletion);
  	LIB_FUNC("t4ExS+SwLjs", Ampr::CommandBufferWriteAddressFromCounter);
  	LIB_FUNC("gSF5OsXdfIg", Ampr::CommandBufferWriteAddressFromCounterOnCompletion);
-@@ -2685,14 +5446,14 @@ LIB_DEFINE(InitAmpr_1_Ampr) {
+@@ -2685,14 +5443,14 @@ LIB_DEFINE(InitAmpr_1_Ampr) {
  	LIB_FUNC("vWU-odnS+fU", Ampr::MeasureCommandSizeReadFile);
  	LIB_FUNC("sSAUCCU1dv4", Ampr::MeasureCommandSizeWriteKernelEventQueue);
  	LIB_FUNC("Zi3dBUjgyXI", Ampr::MeasureCommandSizeWriteKernelEventQueue);
@@ -61436,7 +61304,7 @@ index 073361d..813eb8c 100644
  	LIB_FUNC("gAtc79UTt5E", Ampr::MeasureCommandSizeFixed32);
  	LIB_FUNC("JYd9g9L+TmE", Ampr::MeasureCommandSizeFixed32);
  	LIB_FUNC("2Hw8gjMdwSY", Ampr::MeasureCommandSizeFixed32);
-@@ -2743,6 +5504,40 @@ LIB_DEFINE(InitAmpr_1_Ampr) {
+@@ -2743,6 +5501,40 @@ LIB_DEFINE(InitAmpr_1_Ampr) {
  	LIB_FUNC("NnKhlMJtIsI", Ampr::AmmSubmitCommandBufferAndGetId);
  	LIB_FUNC("OJf3vCckPAM", Ampr::AmmSubmitCommandBufferAndGetResult);
  	LIB_FUNC("HXymib4T8gc", Ampr::AmmWaitCommandBufferCompletion);
@@ -73596,10 +73464,10 @@ index 0000000..6b58dd4
 +} // namespace Libs::NpCommerceDialog
 diff --git a/src/libs/libNpCppWebApi.cpp b/src/libs/libNpCppWebApi.cpp
 new file mode 100644
-index 0000000..d6761db
+index 0000000..a91dbf4
 --- /dev/null
 +++ b/src/libs/libNpCppWebApi.cpp
-@@ -0,0 +1,1114 @@
+@@ -0,0 +1,1113 @@
 +#include "bc5/env_rule.hpp" // exp 0419 (build W): BC5_DIAG_ENV, BC5_FIXED_ENV, BC5_LEAN_OR
 +// SPDX-License-Identifier: GPL-2.0-only
 +// KytyPlus host library: libSceNpCppWebApi (the PS5's C++ web API — Common, SessionManager V1, TitleCloudStorage V1)
@@ -74690,8 +74558,7 @@ index 0000000..d6761db
 +	// by default. KYTY_BC5_NP_SESSION_V2=0 leaves the ten NIDs unregistered, so the loader answers them with its
 +	// return-0 stub as before 0413. Read here, not cached.
 +	{
-+		const char* v2 = BC5_DIAG_ENV("KYTY_BC5_NP_SESSION_V2");
-+		const bool  on = v2 == nullptr || std::strcmp(v2, "0") != 0;
++		const bool on = true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
 +		{
 +			Common::HostException::RawLog log;
 +			log.Append(on ? "[bc5] NpCppWebApi SessionManager V2 on (10 exports registered)\n"
