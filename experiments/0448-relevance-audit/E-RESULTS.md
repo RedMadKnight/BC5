@@ -58,7 +58,7 @@ All four runs ended with exit 0 at their bound; no GPU kernel line during the ce
 | Second (60-fps mode, RT on) | warm-up and control 29.79, arm 31.26, arm: **hung at 379.6 s** | A compute ring timeout (its reset succeeded), then a GFX ring timeout whose reset failed; the watcher rebooted the box. Fault record of 11:50:44: a submission timed out after 2 s, no fault address. The series ended there |
 | Third | not run | - |
 
-**Verdict for rows B17 and B18:** the pair is **not removable as a pair** on the second title: one hang in two arm
+**(Withdrawn on 2026-11-29, see the correction at the end of this file.)** **Verdict for rows B17 and B18:** the pair is **not removable as a pair** on the second title: one hang in two arm
 runs, none in the two control runs of the series. Two runs each is a small count, and this title has rare hangs of its
 own (README section D, row 29), so the hang is a strong reason to keep at least one of the two words, not a proof of
 which. The bisect (`ck0448.sh one <WORD>=0`, the second title) can reboot the box: it is the top session's to schedule
@@ -77,3 +77,66 @@ and is not a cheap run. Rows B17 and B18 change from "redundant" to "needed, at 
 - The second title's count of flip-label lines is not split by text here.
 - The unit that ran had the directory-naming weakness described in `KIT-AUDIT.md`; no run of this series ended early
   before another began in the same minute (every run reached its bound or the hang ended the series).
+
+## Correction (2026-11-29): the pack's verdict is withdrawn; rows B17 and B18 are "unknown"
+
+**What happened:** the second title hung a second time, without the arm. Record `20261129-000042`: the private
+normal build of the seams chain (`a604404c`; its text is the dead-code cut 1's, the seams cut is lean only), stock
+words (`BC5_DIRECT_CS_PREFIX=1`, `BC5_DIRECT_DMA_SYNC_LABEL=1`), 432.4 s after the start; then the kernel's GFX ring
+timeout, a failed reset and the watcher's reboot. The record of the arm's hang is `20261128-115044` (the shared lean
+`17cfa2a2` with both words 0, 379.6 s).
+
+**Rows B17 and B18: unknown.** A hang of the same shape occurs without the arm; base rate 2 hangs in about 35
+second-title runs of 480 s on 2026-11-28. One hang in two arm runs is inside that rate, so the pack run shows neither
+that the two words are needed nor that they are removable. Section B's counts go back: needed 2 becomes 0, and the
+two rows are counted as unknown, not as redundant.
+
+### The two records side by side
+
+| | `20261128-115044` | `20261129-000042` |
+|---|---|---|
+| Build | shared lean `17cfa2a2` | private normal `a604404c` (cut 1's text) |
+| The two words | both 0 (the arm) | both 1 (stock) |
+| Diagnostics | none (lean) | the normal run's: frame profile, timing, timeout probe, journal |
+| The host's line | a submission timed out after 2 s, rc 0, no fault address | the same words |
+| When | 379.6 s | 432.4 s |
+| Pinned memory, mappings | 11,800 MiB in 82 buffers; 29,798 | 11,808 MiB in 93 buffers; 29,884 |
+| Memory left; pressure (full, 10 s) | 1.03 GB available; 7.0 % | 0.87 GB available; 4.7 % |
+| Journal | none: which job, ring and label is not known | below |
+
+**What the second record's journal says:**
+
+- The submission that timed out is a dcb on the GFX ring: #425487, 7,552 dwords, 2,008 ms in its fence. Its own four
+  waits were all met.
+- The probe dumped one more job with it: acb #425495 (991 dwords). Its first packet is a wait for label
+  `0x12004b53c8` to be 0; the label held a non-zero value and the wait was **not met** at the timeout. None of that
+  acb's label writes had happened.
+- The host's last decisions for that label, every frame before and at the end: the acb's first piece "met at the
+  gate", its second piece "kept for the GPU; writer in flight 0; in an open chain 0". So the wait was handed to the
+  GPU while the host knew of no job that would write the label.
+- What this does not tell: why the dcb's fence did not complete (its waits were met; the kernel named the GFX ring),
+  and which job was to write that label. The capture on the box holds the two dumped buffers.
+
+**The same hang or two?** Not established. The shared part is the host's symptom line, which any hang without a page
+fault gives, and the circumstances: the same title and route, late in the run, memory nearly exhausted. The first
+record has no journal, so the job, the ring and the label cannot be compared. What could compare them: the kernel's
+device dump of each hang, if both were saved (the ring and the buffer position the command processor stopped at).
+
+**Does anything tie the second to the dead-code cut 1 or the seams cut?**
+
+- The seams cut: no. It is under the lean guard; the normal view of the patched unit equals the unit before it line
+  for line, and the normal binary's text is equal in size to the cut-1 build's (19,264,479).
+- Cut 1: nothing in the record points at it, and its edits do not touch the code the record shows. Read again in
+  the diff: in live submit and wait code cut 1 changed only (a) three readers of ignored words to the constant they
+  already returned with the word unset (the compute ring index, the prefix mode, the 8 ms soft wait), none of which
+  is in this run's environment; (b) the removal of a label-reset check call whose gate was a constant false, and of
+  its count in a structure; (c) the block of dead label-reset functions that stood between two wait functions. The
+  wait-decision code that logged "kept for the GPU" is unchanged.
+- The cut-1 text ran this title's 480 s route clean seven times on 2026-11-28 (two smokes in lean and normal each,
+  two A/B runs, the seams chain's lean run) before this hang; the shared build hung once in its runs. That is the
+  same rate within what one hang can show.
+- One caution of the run itself: the normal run carries the timeout probe, the timing lines and the frame profile.
+  A diagnostic can create a symptom; the hang of 2026-11-28 had none of them, so they are not needed for it.
+
+**So:** the hang is not shown to be the cut's, and it is not shown to be one known hang either. It is an open defect
+of the second title on stock, at about one in fifteen to twenty 480 s runs, with one journal now.

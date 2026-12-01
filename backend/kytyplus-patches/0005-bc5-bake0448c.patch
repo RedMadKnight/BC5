@@ -1,0 +1,127 @@
+diff --git a/src/bc5/switch_defaults.hpp b/src/bc5/switch_defaults.hpp
+--- a/src/bc5/switch_defaults.hpp
++++ b/src/bc5/switch_defaults.hpp
+@@ -155,7 +155,8 @@
+     {"BC5_DIRECT_CHAIN_WRITERS", "1"}, // exp 0439 (cw439, F899): label writers registered in chained and called pieces
+     {"KYTY_BC5_AT9_DMC", "1"}, // exp 0439 (dm439, F892): ATRAC9 DMC configs (sync 0x30) through vgmstream
+     {"BC5_DIRECT_DCC_PRESENT", "2"}, // exp 0439 (dc439, F891): a DCC display surface decompressed in place at its flip, every title (11-23, the top session; =0 turns it off)
+-    {"BC5_DIRECT_EAGER_GPU_WRITE", "unnamed"}, // exp 0448: a GPU-writable view the title gave no name is imported at its map (=0 off; =1 every GPU-writable view)
++    {"BC5_DIRECT_EAGER_GPU_WRITE", "1"}, // exp 0448 (tf448): every view the title maps GPU-writable is imported at its map, for every title; no name list (=unnamed: bake 0448b's rule; =0 off)
++    {"BC5_DIRECT_FLIP_DEFER", "1"}, // exp 0448 (tf448), INTERIM: the flip is queued behind the jobs of the frame for every title (it was a line of the settings file, undone by one launcher); =0 for a run
+     {"BC5_0439_PASS_CONTEXT_CONTROL", "1"}, // exp 0439 (pcc439, F926): the title's own CONTEXT_CONTROL passes (=0: the forced value)
+     {nullptr, nullptr}};
+ 
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -2261,47 +2261,11 @@
+ static uint64_t g_dprof_scan_ns = 0, g_dprof_merge_ns = 0, g_dprof_drain_ns = 0, g_dprof_maps_ns = 0, g_dprof_drains = 0;
+ static uint64_t g_dprof_want_ns = 0, g_dprof_drop_ns = 0, g_dprof_scratch_ns = 0, g_dprof_add_ns = 0; // the mapping rebuild's parts
+ 
+-// BC5_DIRECT_LAZY_NAMES=name[,name...]: views of direct memory with these names (the game names
+-// its mappings; "orbis_user_malloc" is its CPU heap) are not imported for holding data, only where
+-// a hint or a learned fault region asks. Everything a draw's BO list names has to sit in the
+-// driver's GTT domain at once, and that domain is half of the machine's RAM by default (run 96:
+-// -ENOMEM at 6.8 GiB imported, experiment 0020); memory the GPU never reads should not count.
+-static bool direct_lazy_name(const char* name) {
+-	static const std::vector<std::string> names = [] {
+-		std::vector<std::string> v;
+-		if (const char* e = std::getenv("BC5_DIRECT_LAZY_NAMES"); e != nullptr) {
+-			std::string cur;
+-			for (const char* c = e;; c++) {
+-				if (*c == ',' || *c == 0) {
+-					if (!cur.empty()) v.push_back(cur);
+-					cur.clear();
+-					if (*c == 0) break;
+-				} else {
+-					cur.push_back(*c);
+-				}
+-			}
+-		}
+-		// exp 0419 (build V) for exp 0412: "FileSystem" is never lazy (fault record 20261114-184017: a shader read two
+-		// of its written pages, which a lazy heap does not import). BC5_DIAG_LAZY_FILESYSTEM=1 keeps the old list.
+-		if (!bc5::env_on(BC5_DIAG_ENV("BC5_DIAG_LAZY_FILESYSTEM"))) {
+-			const auto it = std::find(v.begin(), v.end(), std::string("FileSystem"));
+-			if (it != v.end()) {
+-				v.erase(it);
+-				std::fprintf(stderr, "[bc5] exp 0419: FileSystem taken out of BC5_DIRECT_LAZY_NAMES (fault record 20261114-184017); "
+-				                     "BC5_DIAG_LAZY_FILESYSTEM=1 keeps the old list\n");
+-			}
+-		}
+-		return v;
+-	}();
+-	static const bool by_data = [] { // exp 0412 (tag kl412): BC5_GUARD_LAZY_BY_DATA=1, no view is lazy
+-		const char* e = BC5_DIAG_ENV("BC5_GUARD_LAZY_BY_DATA");
+-		const bool  v = e != nullptr && e[0] != 0 && !(e[0] == '0' && e[1] == 0);
+-		if (v) std::fprintf(stderr, "[bc5] exp 0412 (tag kl412): BC5_GUARD_LAZY_BY_DATA on: BC5_DIRECT_LAZY_NAMES is ignored, every view of direct memory is imported where it holds data\n");
+-		return v;
+-	}();
+-	if (by_data) return false;
+-	if (name == nullptr || names.empty()) return false;
+-	return std::find(names.begin(), names.end(), name) != names.end();
++// exp 0448 (tag tf448): no view is lazy by its NAME any more. BC5_DIRECT_LAZY_NAMES is gone as a word, with the
++// built-in exception for one heap name (exp 0419) and the two diagnostic words that switched the list. A view is
++// imported at its map when the map call says the GPU may write it (mw439_eager), and by data otherwise.
++static bool direct_lazy_name(const char*) {
++	return false;
+ }
+ 
+ // Experiment 0412 (tag bd412): bd0412.inc, BC5_GUARD_BYDATA_NAMES, option B's rule per heap.
+@@ -2337,39 +2301,10 @@
+ 	const auto& n = bd412_names();
+ 	return !n.empty() && bd412::has(n, name);
+ }
+-// BC5_DIRECT_EAGER_NAMES=name[,name...]: views with these names are imported in full as soon as
+-// they exist, data or not. The game's GPU heaps hold render targets and GPU-written textures no
+-// CPU ever touches; the first draw into one faulted, and a fault is a 14 s freeze (2 s fence
+-// timeout, 12 s for the kernel's reset; run 103: opening the pause menu). 17 of the 18 regions learned
+-// from faults so far lie in those two heaps.
+-static bool direct_eager_name(const char* name) {
+-	static const std::vector<std::string> names = [] {
+-		std::vector<std::string> v;
+-		if (const char* e = std::getenv("BC5_DIRECT_EAGER_NAMES"); e != nullptr) {
+-			std::string cur;
+-			for (const char* c = e;; c++) {
+-				if (*c == ',' || *c == 0) {
+-					if (!cur.empty()) v.push_back(cur);
+-					cur.clear();
+-					if (*c == 0) break;
+-				} else {
+-					cur.push_back(*c);
+-				}
+-			}
+-		}
+-		// Exp 0421 (tag fs421e): the title's heap "FileSystem" is always eager: imported whole when its view appears, as
+-		// the heaps of BC5_DIRECT_EAGER_NAMES are. The title keeps GPU-written buffers there (F443, F468, F472) and the
+-		// GPU read its CPU-written chunks (fault record 20261114-184017); on the console every page of it is the GPU's
+-		// from the map call. One import of the view instead of one per freshly written 2 MiB chunk during the loads.
+-		if (std::find(v.begin(), v.end(), std::string("FileSystem")) == v.end()) v.push_back("FileSystem");
+-#ifndef BC5_LEAN
+-		std::fprintf(stderr, "[bc5] exp 0421 (tag fs421e): \"FileSystem\" is eager (imported whole when its view appears)\n");
+-#endif
+-		return v;
+-	}();
+-	if (bd412_name(name)) return false; // exp 0412 (tag bd412): this heap is imported by data
+-	if (name == nullptr || names.empty()) return false;
+-	return std::find(names.begin(), names.end(), name) != names.end();
++// exp 0448 (tag tf448): no view is eager by its NAME any more. BC5_DIRECT_EAGER_NAMES is gone as a word, with the
++// heap name exp 0421 built in. The views imported whole at their map are those of mw439_eager (the map call).
++static bool direct_eager_name(const char*) {
++	return false;
+ }
+ 
+ // Experiment 0415 (ls415d), KYTY_BC5_NAMES_FAST (default off; "verify" asks the old function too): the lazy and eager
+@@ -3851,11 +3786,9 @@
+ 	if (S.file_size == 0) {
+ 		const off_t e = lseek(fd, 0, SEEK_END);
+ 		S.file_size = e > 0 ? static_cast<uint64_t>(e) : 0;
+-		journal("%s memory: memfd %d, %.1f MiB; chunks of %" PRIu64 " MiB, BOs up to %" PRIu64 " MiB; GTT %.1f of %.1f MiB in use%s%s\n", S.label, fd,
++		journal("%s memory: memfd %d, %.1f MiB; chunks of %" PRIu64 " MiB, BOs up to %" PRIu64 " MiB; GTT %.1f of %.1f MiB in use\n", S.label, fd,
+ 		        static_cast<double>(S.file_size) / 1048576.0, kDChunk >> 20u, kDMaxBo >> 20u, static_cast<double>(direct_gtt("mem_info_gtt_used")) / 1048576.0,
+-		        static_cast<double>(direct_gtt("mem_info_gtt_total")) / 1048576.0, std::getenv("BC5_DIRECT_LAZY_NAMES") != nullptr ? "; lazy names: " : "",
+-		        std::getenv("BC5_DIRECT_LAZY_NAMES") != nullptr ? std::getenv("BC5_DIRECT_LAZY_NAMES") : "");
+-		if (const char* e = std::getenv("BC5_DIRECT_EAGER_NAMES"); e != nullptr && S.kind == 0) journal("direct memory: eager names: %s\n", e);
++		        static_cast<double>(direct_gtt("mem_info_gtt_total")) / 1048576.0);
+ 		if (const char* e = BC5_DIAG_ENV("BC5_GUARD_BYDATA_NAMES"); e != nullptr && e[0] != 0 && S.kind == 0) journal("direct memory (exp 0412, tag bd412): by data, not whole, though eager by name: %s\n", e);
+ 	}
+ 	const auto               views_p = direct_views(S);

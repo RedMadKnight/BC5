@@ -126,17 +126,20 @@ step_census() {
 
 # ---- counts: the two guards' count modes, where the 0439n verdict keeps the word ----
 step_counts() {
-    local V=$K/raw/nb-verdict.txt w words="" P
-    [ -s "$V" ] || { say "counts: no $V (the 0439n chain's verdict): skipped"; echo "counts | second | $MODE2 | - | - | SKIPPED: no 0439n verdict" >> "$T"; return 0; }
+    local V=$K/raw/nb-verdict.txt w words="" P n
+    # CK448_COUNT_ALL=1 (cut T's check): both guards counted whatever the 0439n verdict says; CK448_COUNT_RUNS runs (default 1)
+    [ "${CK448_COUNT_ALL:-0}" = 1 ] || [ -s "$V" ] || { say "counts: no $V (the 0439n chain's verdict): skipped"; echo "counts | second | $MODE2 | - | - | SKIPPED: no 0439n verdict" >> "$T"; return 0; }
     for w in BC5_DIRECT_SHADOW_LABELS BC5_DIRECT_GPU_CHECK_PRODUCT; do
-        grep -q "^$w: off for every title" "$V" || words="$words $w=count"
+        { [ "${CK448_COUNT_ALL:-0}" != 1 ] && grep -q "^$w: off for every title" "$V"; } || words="$words $w=count"
     done
     [ -n "$words" ] || { say "counts: both words are off for every title by the 0439n verdict: nothing to count"; echo "counts | second | $MODE2 | - | - | NOT NEEDED: both off by the 0439n verdict" >> "$T"; return 0; }
     say "counts:$words"
+    for n in $(seq 1 "${CK448_COUNT_RUNS:-1}"); do
     t2 "${words# }" "$R/counts-second.out" NW
     P=$(plog second)
     echo "counts | second | $MODE2 | normal $(m8 "$SN") |${words} | $(grep -a 'product staircase count\|shadow count' "$P" 2> /dev/null | tail -2 | sed 's/^bc5-direct: experiment 0442 //' | tr '\n' ';' | cut -c1-400) $(grep -a '^== ' "$R/counts-second.out" | tail -1 | cut -c1-90)" >> "$T"
     stop_on_gpu counts-second
+    done
 }
 
 # ---- pack / one: a word set as one arm against a control ----

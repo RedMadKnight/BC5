@@ -23,6 +23,11 @@
 #  * Since exp 0377 (F529) every register sample also reads the compute dispatch registers (COMPUTE_PGM_LO/HI, DIM,
 #    START, NUM_THREAD, PGM_RSRC1-3, DISPATCH_INITIATOR, DISPATCH_ID) of the gfx ME, unbanked (see COMPUTE_BANK), and
 #    decodes the program address (PGM_HI:PGM_LO << 8) into regs-N.txt, summary.txt and the census line.
+#  * Since exp 0448, only with --ib-capture: an event also gets jobs.txt and ibs.bin, the stalled rings' buffers
+#    (the ring's INDIRECT_BUFFER packets from debugfs, the buffers' dwords from the emulator's memory through
+#    /proc/<pid>/mem), made once in the writer thread; see "exp 0448" below. Only with --late-wave-scan N: one wave
+#    scan when a stall that has its event is N s old and still stands. Both are off by default; neither reads or
+#    writes a register beyond what the sampler read before, neither runs umr or starts a process.
 #
 # Usage, as root:
 #   bc5-gpu-stall-sampler --owner USER --out DIR     the service (bc5-gpu-stall-sampler.service, from install.sh)
@@ -61,7 +66,7 @@ import threading
 import time
 import queue
 
-VERSION = "0377"
+VERSION = "0448"   # 0377 with exp 0448's --ib-capture and --late-wave-scan
 
 # ---------------------------------------------------------------------------------------------------------------
 # Hardware and debugfs facts, each with its source
@@ -113,6 +118,16 @@ REGS = (
     ("CP_ME_HEADER_DUMP", 0x0F41, 0),           # 2179  (see HEADER_DUMPS)
     ("SPI_CSQ_WF_ACTIVE_STATUS", 0x127B, 0),    # 2681  TODO(verify) whether it is per SE (read unbanked)
     ("GCVM_L2_PROTECTION_FAULT_STATUS", 0x15EC, 0),  # 3221 (devcoredump list)
+    # exp 0448: the counts of the draw the geometry engine holds. An indirect draw takes them from memory when the
+    # command processor reaches it, so the argument buffer read later does not show what was drawn; these do.
+    # Mesa regdb gfx10.json: VGT_PRIMITIVE_TYPE 0x30908, VGT_INDEX_TYPE 0x3090c, VGT_NUM_INDICES 0x30930,
+    # VGT_NUM_INSTANCES 0x30934, GE_CNTL 0x3096c (byte addresses; base segment 1). TODO(verify): that a plain read
+    # returns the stuck draw's values on this chip (compare with the argument buffer of a draw that is not stuck).
+    ("VGT_PRIMITIVE_TYPE", 0x2242, 1),
+    ("VGT_INDEX_TYPE", 0x2243, 1),
+    ("VGT_NUM_INDICES", 0x224C, 1),
+    ("VGT_NUM_INSTANCES", 0x224D, 1),
+    ("GE_CNTL", 0x225B, 1),
     # exp 0377 (F529): the compute dispatch registers, to name the stuck program. The ME waits in the CS_PARTIAL_FLUSH
     # right after the stuck DISPATCH_INDIRECT (F527), so no later SET_SH_REG has reached them. Same header (line of
     # the mm define); every byte offset also equals Mesa's gfx10.json (vendored, tools/bc5-agc/regdb, fe554882).
@@ -482,6 +497,21 @@ class Device:
         except OSError:
             return None
 
+    def read_ring(self, name, limit):
+        """exp 0448: the whole debugfs file of one ring (the pointers and the ring), opened for this one read."""
+        fd = os.open(os.path.join(self.dir, "amdgpu_ring_" + name), os.O_RDONLY)
+        try:
+            chunks, off = [], 0
+            while off < limit:
+                b = os.pread(fd, min(65536, limit - off), off)
+                if not b:
+                    break
+                chunks.append(b)
+                off += len(b)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
     def read_wave(self, se, sa, wgp, simd, wave):
         b = os.pread(self.wave_fd, WAVE_BYTES, wave_pos(se, sa, wgp, simd, wave))
         return struct.unpack("<%dI" % (len(b) // 4), b[: len(b) // 4 * 4])
@@ -511,6 +541,20 @@ class Config:
         # could not recover; the scans read SQ_IND of running waves without a halt and returned torn records (PCs with
         # 0xbebebeef/0xbeef bytes, HW_ID1 naming SE 3 on a 2-SE chip). Until a scan is shown safe it needs --wave-scan.
         self.wave_scan = False
+        # exp 0448: off unless asked for. ib_capture: jobs.txt and ibs.bin at an event. late_wave_at: ONE wave scan
+        # when a stall is that many seconds old, has its event, still stands and no kernel line came (None: never);
+        # not after late_wave_until (the kernel's timeout is 10 s on the box since 2026-11-22). Not before 7 s: stalls
+        # of up to 5.92 s resolved by themselves on the box (stalls.log, 2026-11-26/27, trial modules); none past 3 s
+        # on the stock module.
+        self.ib_capture = False
+        # The capture is MADE when a stall is ib_capture_at old (a thread of its own, the result kept in RAM) and
+        # written with the event: the emulator ends its own run 2 s after a submission stops (its fault record,
+        # exp 0412), and with the process its memory is gone, so a capture made at the event (1.9 s) can come late.
+        self.ib_capture_at = 1.4
+        self.proc_root = "/proc"
+        self.mem_comm = re.compile(r"^kyty_emulator")
+        self.late_wave_at = None
+        self.late_wave_until = 9.0
         for k, v in kw.items():
             setattr(self, k, v)
 
@@ -863,6 +907,331 @@ class Writer:
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# exp 0448: the pending jobs at an event (--ib-capture). Once per event, in the writer thread, never in the poll:
+#  * the stalled rings' debugfs content (amdgpu_ring_<name>): the kernel's read and write pointers and every
+#    INDIRECT_BUFFER packet in the ring (address, size, vmid), so the jobs in flight are named in their order;
+#  * those buffers' dwords, read from the emulator's own memory through /proc/<pid>/mem: the backend maps a title
+#    buffer at GPU VA = CPU VA (backend/src/direct.cpp, Device::map_userptr: va_map(u.bo, 0, size, cpu_va, ...)), so
+#    the address the CP holds is an address of that process. A buffer the host placed elsewhere does not read: said.
+# No register read, no register write, no umr, no process start, no signal to the emulator; /proc/<pid>/mem is opened
+# read-only. Nothing of this runs while no event is written.
+# Files: jobs.txt (numbers only: addresses, sizes, opcodes, counts, label values) and ibs.bin (the buffers' dwords:
+# a title's command buffers, so it stays on the box like every capture here).
+# ibs.bin: b"BC5IBS1\0", u32 records, then per record u64 address, u32 dwords, u32 0, the dwords little-endian.
+# Sources: PM4 type-3 header (opcode bits 15:8, count bits 29:16), PACKET3_INDIRECT_BUFFER 0x3F, WAIT_REG_MEM 0x3C
+# and the other opcode names: drivers/gpu/drm/amd/amdgpu/nvd.h and Mesa src/amd/common/sid.h (torvalds/linux master
+# fe6ff8d5d675, Mesa main 92fc4eca907b, read 2026-11-30). The ring file's layout (three dwords rptr, wptr, the
+# driver's wptr, then the ring) and the INDIRECT_BUFFER body (address low, address high, size in the low 20 bits with
+# the vmid in bits 27:24): amdgpu_ring.c amdgpu_debugfs_ring_read and gfx_v10_0.c gfx_v10_0_ring_emit_ib_gfx /
+# _compute. TODO(verify): both against the box's kernel tree; the reader prints what it found and assumes nothing
+# it cannot check (a ring file shorter than 12 bytes or with no INDIRECT_BUFFER packet is reported as such).
+# TODO(verify): that CP_IB1_CMD_BUFSZ - CP_IB1_BUFSZ is the dword the CP stands on in IB1; both are printed raw.
+# ---------------------------------------------------------------------------------------------------------------
+
+PM4_NOP_PAD = 0xFFFF1000   # the one-dword filler of rings and buffers
+PM4_IB = 0x3F
+PM4_NAMES = {0x10: "NOP", 0x11: "SET_BASE", 0x12: "CLEAR_STATE", 0x15: "DISPATCH_DIRECT", 0x16: "DISPATCH_INDIRECT",
+             0x1E: "ATOMIC_MEM", 0x22: "COND_EXEC", 0x24: "DRAW_INDIRECT", 0x25: "DRAW_INDEX_INDIRECT",
+             0x27: "DRAW_INDEX_2", 0x28: "CONTEXT_CONTROL", 0x2C: "DRAW_INDIRECT_MULTI", 0x2D: "DRAW_INDEX_AUTO",
+             0x33: "INDIRECT_BUFFER_CNST", 0x38: "DRAW_INDEX_INDIRECT_MULTI",
+             0x35: "DRAW_INDEX_OFFSET_2", 0x37: "WRITE_DATA", 0x39: "MEM_SEMAPHORE", 0x3C: "WAIT_REG_MEM",
+             0x3F: "INDIRECT_BUFFER", 0x40: "COPY_DATA", 0x42: "PFP_SYNC_ME", 0x43: "SURFACE_SYNC", 0x45: "COND_WRITE",
+             0x46: "EVENT_WRITE", 0x47: "EVENT_WRITE_EOP", 0x48: "EVENT_WRITE_EOS", 0x49: "RELEASE_MEM",
+             0x50: "DMA_DATA", 0x52: "GFX_CNTX_UPDATE", 0x58: "ACQUIRE_MEM", 0x63: "LOAD_SH_REG_INDEX",
+             0x69: "SET_CONTEXT_REG", 0x76: "SET_SH_REG", 0x79: "SET_UCONFIG_REG", 0x9F: "LOAD_CONTEXT_REG_INDEX"}
+# packets whose body is printed (addresses, label values, counts): the waits, the label writes, the buffers, the work
+PM4_BODY = frozenset((0x15, 0x16, 0x1E, 0x33, 0x37, 0x39, 0x3C, 0x3F, 0x40, 0x42, 0x45, 0x46, 0x47, 0x48, 0x49, 0x58))
+PM4_WORK = frozenset((0x15, 0x16, 0x24, 0x25, 0x27, 0x2C, 0x2D, 0x35, 0x38))   # dispatches and draws: header and place
+# draws whose counts are read by the GPU from memory at SET_BASE + the first body dword (Mesa sid.h: PKT3_SET_BASE
+# is base index, address low, address high; PKT3_DRAW_INDIRECT / _MULTI start with the data offset): the five
+# dwords there now are printed, since a count written late by another job is one way a draw never ends
+PM4_INDIRECT_DRAW = frozenset((0x24, 0x25, 0x2C, 0x38))
+WAIT_FUNCS = ("always", "<", "<=", "==", "!=", ">=", ">", "?")
+IB_MAX_DWORDS = 1 << 18      # 1 MiB per buffer
+IB_MAX_TOTAL = 8 << 20       # bytes over one event
+RING_MAX_BYTES = 8 << 20
+
+
+def pm4_walk(dw):
+    """[(index, header, opcode or None, body length)] over a dword list; a packet that runs past the end is cut."""
+    out, i, n = [], 0, len(dw)
+    while i < n:
+        h = dw[i]
+        t = h >> 30
+        if h == PM4_NOP_PAD or t == 2 or t == 1:
+            out.append((i, h, None if t != 3 else 0x10, 0))
+            i += 1
+            continue
+        body = ((h >> 16) & 0x3FFF) + 1
+        out.append((i, h, (h >> 8) & 0xFF if t == 3 else None, min(body, n - i - 1)))
+        i += 1 + body
+    return out
+
+
+def parse_ring_file(b):
+    """(rptr, wptr, driver wptr, [ring dwords]) or None when the file is too short."""
+    if len(b) < 12:
+        return None
+    n = len(b) // 4
+    dw = struct.unpack("<%dI" % n, b[: n * 4])
+    return dw[0], dw[1], dw[2], dw[3:]
+
+
+def ring_ibs(ring, rptr, wptr):
+    """Every INDIRECT_BUFFER packet (count 2) in the ring: (ring dword, address, dwords, vmid, between rptr and wptr)."""
+    out, n = [], len(ring)
+    for i in range(n):
+        h = ring[i]
+        if h >> 30 != 3 or (h >> 8) & 0xFF != PM4_IB or (h >> 16) & 0x3FFF != 2 or i + 3 >= n:
+            continue
+        lo, hi, ctl = ring[i + 1], ring[i + 2], ring[i + 3]
+        inflight = (rptr <= i < wptr) if rptr <= wptr else (i >= rptr or i < wptr)
+        out.append((i, ((hi & 0xFFFF) << 32) | (lo & 0xFFFFFFFC), ctl & 0xFFFFF, (ctl >> 24) & 0xF, inflight))
+    return out
+
+
+class ProcMem:
+    """The memory of the processes whose name matches: read-only preads of /proc/<pid>/mem."""
+
+    def __init__(self, proc_root, comm_re):
+        self.fds, self.notes = [], []
+        try:
+            pids = [p for p in os.listdir(proc_root) if p.isdigit()]
+        except OSError as e:
+            self.notes.append("cannot list %s: %s" % (proc_root, e))
+            pids = []
+        for p in sorted(pids, key=int):
+            try:
+                with open(os.path.join(proc_root, p, "comm")) as fh:
+                    comm = fh.read().strip()
+            except OSError:
+                continue
+            if not comm_re.search(comm):
+                continue
+            try:
+                fd = os.open(os.path.join(proc_root, p, "mem"), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            except OSError as e:
+                self.notes.append("pid %s (%s): mem not opened: %s" % (p, comm, e))
+                continue
+            self.fds.append((int(p), comm, fd))
+
+    def read(self, va, nbytes):
+        """(bytes, pid) from the first process that has the whole range, else (None, reason)."""
+        why = "no matching process"
+        for pid, comm, fd in self.fds:
+            try:
+                b = os.pread(fd, nbytes, va) if hasattr(os, "pread") else self._seek_read(fd, nbytes, va)
+            except (OSError, OverflowError) as e:
+                why = "pid %d: %s" % (pid, e)
+                continue
+            if len(b) == nbytes:
+                return b, pid
+            why = "pid %d: short read (%d of %d bytes)" % (pid, len(b), nbytes)
+        return None, why
+
+    @staticmethod
+    def _seek_read(fd, nbytes, va):   # (Windows test runs: no pread)
+        os.lseek(fd, va, os.SEEK_SET)
+        return os.read(fd, nbytes)
+
+    def close(self):
+        for _, _, fd in self.fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds = []
+
+
+def loaded_context(dw, pk, mem, upto, extra):
+    """The context registers a buffer loads from memory tables before dword `upto` (LOAD_CONTEXT_REG_INDEX, 0x9F):
+    this title sets its draw state that way, so the state is not in the buffer. Body as the host reads it for the
+    SH variant (bc5LleAgc.cpp, exp 0049: "(offset, value) pairs"): table address low, high, a register offset, the
+    count. TODO(verify): the count's unit; the raw table goes to ibs.bin through `extra`, so nothing is lost."""
+    regs, tables, bad = {}, 0, 0
+    for i, h, op, body in pk:
+        if op != 0x9F or body < 4 or (upto is not None and i > upto):
+            continue
+        addr = ((dw[i + 2] & 0xFFFF) << 32) | (dw[i + 1] & 0xFFFFFFFC)
+        n = min(dw[i + 4] & 0x3FFF, 512)
+        if n == 0 or mem is None:
+            continue
+        b, who = mem.read(addr, n * 8)
+        if b is None:
+            b, who = mem.read(addr, n * 4)
+        if b is None:
+            bad += 1
+            continue
+        tables += 1
+        extra.append((addr, len(b) // 4, b))
+        t = struct.unpack("<%dI" % (len(b) // 4), b)
+        for k in range(0, min(len(t) - 1, n * 2), 2):
+            regs[t[k] & 0xFFFF] = (t[k + 1], i)
+    return regs, tables, bad
+
+
+def fmt_ib(va, dw, mem, cp_at=None, max_lines=1500, extra=None):
+    """The numbers of one buffer: packet counts, the work packets, the wait and label packets with their bodies and,
+    for a WAIT_REG_MEM on memory, the value there now."""
+    pk = pm4_walk(dw)
+    hist = collections.Counter(("0x%02x" % op if op is not None else "type0/2") for _, _, op, _ in pk)
+    L = ["   %d dwords, %d packets: %s" % (len(dw), len(pk), " ".join(
+        "%s%s:%d" % (k, "(" + PM4_NAMES[int(k, 16)] + ")" if k.startswith("0x") and int(k, 16) in PM4_NAMES else "", v)
+        for k, v in sorted(hist.items(), key=lambda kv: -kv[1])))]
+    at_pk = None
+    if cp_at is not None:
+        for j, (i, h, op, body) in enumerate(pk):
+            if i <= cp_at <= i + body:
+                at_pk = j
+        L.append("   the CP's place (CMD_BUFSZ - BUFSZ): dword %d%s" % (cp_at, "" if at_pk is not None else
+                                                                        " (outside the buffer read)"))
+    lines, base = 0, None
+    for j, (i, h, op, body) in enumerate(pk):
+        if op == 0x11 and body >= 3:
+            base = ((dw[i + 3] & 0xFFFF) << 32) | dw[i + 2]
+        near = at_pk is not None and abs(j - at_pk) <= 24
+        if op not in PM4_BODY and op not in PM4_WORK and not near:
+            continue
+        if lines >= max_lines:
+            L.append("   ... (more than %d lines: cut; the dwords are in ibs.bin)" % max_lines)
+            break
+        lines += 1
+        name = PM4_NAMES.get(op, "0x%02x" % op) if op is not None else "type0/2"
+        mark = " <== CP" if j == at_pk else ""
+        text = "   @%-6d %-22s n=%-4d" % (i, name, body)
+        if op in PM4_BODY:
+            b = dw[i + 1: i + 1 + min(body, 8)]
+            text += " " + " ".join("%08x" % x for x in b) + (" ..." if body > 8 else "")
+            if op == 0x3C and body >= 5:
+                space, fn = (b[0] >> 4) & 3, b[0] & 7
+                addr = ((b[2] & 0xFFFF) << 32) | (b[1] & 0xFFFFFFFC)
+                text += " | %s %s 0x%x ref 0x%08x mask 0x%08x" % ("mem" if space == 1 else "reg", WAIT_FUNCS[fn], addr,
+                                                               b[3], b[4])
+                if space == 1 and mem is not None:
+                    v, who = mem.read(addr, 4)
+                    if v is None:
+                        text += " | value now: not read (%s)" % who
+                    else:
+                        cur = struct.unpack("<I", v)[0]
+                        m, r = cur & b[4], b[3]
+                        met = (True, m < r, m <= r, m == r, m != r, m >= r, m > r, None)[fn]
+                        text += " | value now 0x%08x: %s" % (cur, "met" if met else "NOT met" if met is False else "?")
+        if op in PM4_INDIRECT_DRAW and body >= 1:
+            text += " offset 0x%x" % dw[i + 1]
+            if base is None or mem is None:
+                text += " | arguments: not read (no SET_BASE before it)"
+            else:
+                v, who = mem.read(base + dw[i + 1], 20)
+                text += " | arguments at 0x%x now: %s" % (base + dw[i + 1], " ".join(
+                    "%08x" % x for x in struct.unpack("<5I", v)) if v is not None else "not read (%s)" % who)
+        L.append(text + mark)
+    if extra is not None:
+        regs, tables, bad = loaded_context(dw, pk, mem, cp_at, extra)
+        L.append("   context registers loaded from memory tables%s: %d tables read, %d not readable, %d registers; as\n"
+                 "   (register offset in the table = value, the loading packet's dword), the last load of each:"
+                 % (" up to the CP's place" if cp_at is not None else "", tables, bad, len(regs)))
+        for r in sorted(regs)[:600]:
+            L.append("     0x%03x = 0x%08x  @%d" % (r, regs[r][0], regs[r][1]))
+    return L
+
+
+def capture_jobs(dev, cfg, regs, rings, ring_ok, why_no_ring=""):
+    """(jobs.txt text, ibs.bin bytes) for the stalled rings. regs: {name: value} of the last sample (may be empty)."""
+    L = ["bc5-gpu-stall-sampler %s: the jobs in flight at the event (exp 0448, --ib-capture)" % VERSION,
+         "numbers only in this file; the buffers' dwords are in ibs.bin (stays on the box)"]
+    g = lambda n: regs.get(n)
+    cp1 = None
+    if g("CP_IB1_BASE_HI") is not None and g("CP_IB1_BASE_LO") is not None:
+        cp1 = ((g("CP_IB1_BASE_HI") & 0xFFFF) << 32) | (g("CP_IB1_BASE_LO") & 0xFFFFFFFC)
+    L.append("gfx CP, last sample: IB1 base %s, IB1_BUFSZ %s, IB1_CMD_BUFSZ %s, IB2 base 0x%x BUFSZ %s, RB0 rptr %s"
+             % ("0x%x" % cp1 if cp1 is not None else "-", _hex_or(g("CP_IB1_BUFSZ")), _hex_or(g("CP_IB1_CMD_BUFSZ")),
+                (((g("CP_IB2_BASE_HI") or 0) & 0xFFFF) << 32) | ((g("CP_IB2_BASE_LO") or 0) & 0xFFFFFFFC),
+                _hex_or(g("CP_IB2_BUFSZ")), _hex_or(g("CP_RB0_RPTR"))))
+    want = []   # (address, dwords, where from)
+    for name in rings:
+        if not ring_ok:
+            L.append("ring %s: not read (%s)" % (name, why_no_ring))
+            continue
+        try:
+            raw = dev.read_ring(name, RING_MAX_BYTES)
+        except (OSError, AttributeError) as e:
+            L.append("ring %s: not read: %s" % (name, e))
+            continue
+        pr = parse_ring_file(raw)
+        if pr is None:
+            L.append("ring %s: the file has %d bytes: no pointers" % (name, len(raw)))
+            continue
+        rptr, wptr, dwptr, ring = pr
+        ibs = ring_ibs(ring, rptr, wptr)
+        fl = [x for x in ibs if x[4]]
+        L.append("ring %s: %d dwords, rptr %d wptr %d driver wptr %d; INDIRECT_BUFFER packets %d, between rptr and wptr %d"
+                 % (name, len(ring), rptr, wptr, dwptr, len(ibs), len(fl)))
+        for i, va, ndw, vmid, _ in (fl or ibs[-4:]):
+            L.append("   @%-6d buffer 0x%x, %d dwords, vmid %d%s%s" % (i, va, ndw, vmid, "" if fl else " (not in flight: one of the last four)",
+                                                                    " = the gfx CP's IB1 base" if va == cp1 else ""))
+            if fl:
+                want.append((va, ndw, "ring %s @%d" % (name, i)))
+    if cp1 and not any(va == cp1 for va, _, _ in want):
+        n = g("CP_IB1_CMD_BUFSZ") or 0
+        if n:
+            want.append((cp1, n, "the gfx CP's IB1 registers (no ring packet names it)"))
+    mem = ProcMem(cfg.proc_root, cfg.mem_comm)
+    L.extend("process: " + x for x in mem.notes)
+    L.append("processes read: %s" % (", ".join("%d (%s)" % (p, c) for p, c, _ in mem.fds) or "none matches %s" % cfg.mem_comm.pattern))
+    recs, total = [], 0
+    try:
+        for va, ndw, src in want:
+            ndw = min(ndw, IB_MAX_DWORDS)
+            L.append("buffer 0x%x, %d dwords, from %s:" % (va, ndw, src))
+            if ndw == 0 or total + ndw * 4 > IB_MAX_TOTAL:
+                L.append("   not read (%s)" % ("no size" if ndw == 0 else "the event's %d-byte limit" % IB_MAX_TOTAL))
+                continue
+            b, who = mem.read(va, ndw * 4)
+            if b is None:
+                L.append("   not read: %s (a buffer the host placed outside the title's memory?)" % who)
+                continue
+            total += len(b)
+            dw = struct.unpack("<%dI" % ndw, b)
+            recs.append((va, ndw, b))
+            at = None
+            if va == cp1 and g("CP_IB1_CMD_BUFSZ") is not None and g("CP_IB1_BUFSZ") is not None:
+                at = g("CP_IB1_CMD_BUFSZ") - g("CP_IB1_BUFSZ")
+            L.append("   read from pid %d" % who)
+            ext = []
+            L.extend(fmt_ib(va, dw, mem, at, extra=ext if va == cp1 else None))
+            for xa, xn, xb in ext:
+                if total + len(xb) <= IB_MAX_TOTAL:
+                    total += len(xb)
+                    recs.append((xa, xn, xb))
+    finally:
+        mem.close()
+    blob = b"BC5IBS1\0" + struct.pack("<I", len(recs)) + b"".join(struct.pack("<QII", va, ndw, 0) + b for va, ndw, b in recs)
+    return "\n".join(L) + "\n", blob
+
+
+class JobCapture:
+    """One capture per event, made by whichever of its two files the writer asks for first."""
+
+    def __init__(self, fn):
+        self.fn, self.res, self.lock = fn, None, threading.Lock()
+
+    def _get(self):
+        with self.lock:
+            if self.res is None:
+                try:
+                    self.res = self.fn()
+                except Exception as e:   # the event's other files must still be written
+                    self.res = ("capture failed: %r\n" % (e,), b"")
+            return self.res
+
+    def text(self):
+        return self._get()[0]
+
+    def blob(self):
+        return self._get()[1]
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The engine: stall clocks, samples, episodes, events, census
 # ---------------------------------------------------------------------------------------------------------------
 
@@ -889,6 +1258,8 @@ class Episode:
         self.n, self.t_open = n, t
         self.samples, self.stalls = [], []
         self.event, self.event_t, self.event_reason = None, None, None
+        self.late_scanned = False   # exp 0448: the one late wave scan was taken
+        self.cap = None             # exp 0448: the JobCapture, once started
         self.written = 0          # samples already in the event directory
         self.closed_t = None
         self.notes = []
@@ -1007,6 +1378,24 @@ class Engine:
                     else:
                         ep.notes.append("%s: stall clock passed %.1f s at mono %.3f" % (s.ring, self.cfg.write_at, now2))
                         self._event_update(ep)
+            act = ep.active()
+            if self.cfg.ib_capture and ep.cap is None and act and now >= self.quiet_until                     and now - min(s.t_start for s in act) >= self.cfg.ib_capture_at:
+                self._start_capture(ep, True, "")
+            lw = self.cfg.late_wave_at
+            if lw is not None and act and ep.event is not None and not ep.late_scanned and now >= self.quiet_until                     and not any(s.kmsg_line for s in ep.stalls):
+                age = now - min(s.t_start for s in act)
+                oldest = now - min(s.t_start for s in ep.stalls)
+                if age >= lw and oldest < self.cfg.late_wave_until:
+                    ep.late_scanned = True
+                    smp = take_sample(self.dev, self.cfg, "late", now, self.wall(), text, True, regs_only=False,
+                                      clock=self.clock)
+                    smp.idx = len(ep.samples) + 1
+                    for s in act:
+                        smp.clocks[s.ring] = now - s.t_start
+                    ep.samples.append(smp)
+                    ep.notes.append("exp 0448: one late wave scan at stall clock %.2f s (sample %d, %d slots read in "
+                                    "%.1f ms)" % (age, smp.idx, smp.slots_read, smp.scan_s * 1e3))
+                    self._event_update(ep, new_samples=True)
         if self.force_req is not None and (self.ep is None or not self.ep.active()):
             self._forced(now, fences, text)
 
@@ -1038,7 +1427,7 @@ class Engine:
                      "top=%s pgm@first=%s kmsg_timeout=%s event=%s"
                      % (s.ring, now - s.t_start, s.sig, s.emit, sig, len(s.samples), s.missed, nw,
                         ",".join("0x%x:%d" % kv for kv in pcs) or "-", "0x%x" % c["pgm"] if c else "-",
-                        "yes" if s.kmsg_line else "no", ep.event or "-"))
+                        "yes" if s.kmsg_line else "no", ep.event or "-") + (" ep=%d" % ep.n if self.cfg.ib_capture else ""))
         if s in self.lingering:
             self.lingering.remove(s)
         if ep is self.ep and not ep.active():
@@ -1059,10 +1448,45 @@ class Engine:
                  ("kmsg.txt", "## recent amdgpu kernel lines (facility 0), oldest first\n"
                   + "".join(l + "\n" for l in self.recent))]
         files += self._sample_files(ep.samples)
+        if self.cfg.ib_capture:
+            # exp 0448: usually started already (ib_capture_at); else made now, in the writer thread, and then the
+            # ring files are not read once a kernel line opened a reset window.
+            if ep.cap is None:
+                ring_ok = not reason.startswith("kernel timeout") and self.clock() >= self.quiet_until
+                self._start_capture(ep, ring_ok, "a kernel timeout line came first: a reset may be running",
+                                    rings=[ring] if ring != "none" else [], thread=False)
+            files += [("jobs.txt", ep.cap.text), ("ibs.bin", ep.cap.blob)]
         ep.written = len(ep.samples)
         self.writer.submit(("mkdir", ep.event))
         self.writer.submit(("files", ep.event, files))
         self.log("bc5-gpu-stall-sampler: event %s: %s (%d samples)" % (ep.event, reason, len(ep.samples)))
+
+    def _start_capture(self, ep, ring_ok, why, rings=(), thread=True):
+        regs = {}
+        for s in ep.samples:
+            for name, off, vals in s.regs:
+                if vals and vals[0] is not None:
+                    regs[name] = vals[0]
+        rings = [s.ring for s in ep.stalls] or list(rings)
+        t = self.clock()
+        age = t - min([s.t_start for s in ep.stalls] or [t])
+        head = "made at stall clock %.2f s (mono %.3f), %s\n" % (age, t, "ahead of the event" if thread else "at the event")
+        n_ep = ep.n
+
+        def make():
+            t0 = time.monotonic()
+            r = capture_jobs(self.dev, self.cfg, regs, rings, ring_ok, why)
+            # one census word per capture made: how old the stall was, what was read and how long it took. Whether
+            # an event followed is in the stall's own line (event=...) of the same episode number.
+            self._census("capture ep=%d age=%.2f rings=%s buffers=%d bytes=%d ms=%.1f at=%s"
+                         % (n_ep, age, ",".join(rings) or "-", struct.unpack("<I", r[1][8:12])[0], len(r[1]),
+                            (time.monotonic() - t0) * 1e3, "stall" if thread else "event"))
+            return head + r[0], r[1]
+        ep.cap = JobCapture(make)
+        if thread and getattr(self.writer, "threaded", False):
+            threading.Thread(target=ep.cap._get, name="bc5-stall-capture", daemon=True).start()
+        elif thread:
+            ep.cap._get()   # (replays and tests: no threads)
 
     def _event_update(self, ep, new_samples=False):
         if ep.event is None:
@@ -1947,10 +2371,11 @@ def run_service(args, cfg):
     writer = Writer(out, uid, gid, threaded=True, log=log)
     eng = Engine(dev, writer, cfg, log=log, ddir=ddir)
     eng._census("start pid=%d version=%s debugfs=%s (%s) realpath=%s gfxoff=%s rings=%s poll_ms=%d samples_at=%s "
-                "write_at=%.1f slots=%dx%dx%dx%dx%d header_dump_reads=%d wave_scan=%s mlockall=%s"
+                "write_at=%.1f slots=%dx%dx%dx%dx%d header_dump_reads=%d wave_scan=%s mlockall=%s ib_capture=%s late_wave_scan=%s"
                 % (os.getpid(), VERSION, ddir, name, os.path.realpath(ddir), dev.read_gfxoff(), cfg.rings.pattern,
                    cfg.poll * 1000, ",".join("%.1f" % x for x in cfg.thresholds), cfg.write_at, cfg.ses, cfg.sas,
-                   cfg.wgps, cfg.simds, cfg.waves, cfg.header_dump_reads, "on" if cfg.wave_scan else "off", locked))
+                   cfg.wgps, cfg.simds, cfg.waves, cfg.header_dump_reads, "on" if cfg.wave_scan else "off", locked,
+                   "on at %.1f s" % cfg.ib_capture_at if cfg.ib_capture else "off", cfg.late_wave_at))
     import select
     import signal
     signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))   # systemctl stop: let the writer finish (finally below)
@@ -2045,13 +2470,24 @@ def main(argv=None):
     ap.add_argument("--wave-scan", action="store_true",
                     help="allow wave-slot scans through amdgpu_wave (off by default: exp 0374)")
     ap.add_argument("--idle-ok", action="store_true", help="with --once: read even with no job pending")
+    ap.add_argument("--ib-capture", action="store_true",
+                    help="exp 0448: at an event also write jobs.txt and ibs.bin (the stalled rings' buffers, read from "
+                         "the emulator's memory); off by default")
+    ap.add_argument("--mem-comm", default=r"^kyty_emulator", help="regex of the process names whose memory is read")
+    ap.add_argument("--late-wave-scan", type=float, metavar="SECONDS", default=None,
+                    help="exp 0448: ONE wave scan when a stall with an event is this old and still stands (7 to 8.5); "
+                         "off by default; independent of --wave-scan")
     ap.add_argument("--list-regs", action="store_true", help="print the register table and exit")
     ap.add_argument("--compare-check", metavar="FILE", help="compare install.sh's check file and exit")
     a = ap.parse_args(argv)
     if a.header_dump_reads not in (0, 8, 16):
         ap.error("--header-dump-reads: 0, 8 or 16")
     cfg = Config(wgps=a.wgps, waves=a.waves_per_simd, header_dump_reads=a.header_dump_reads, rings=re.compile(a.rings),
-                 wave_scan=a.wave_scan)
+                 wave_scan=a.wave_scan, ib_capture=a.ib_capture, mem_comm=re.compile(a.mem_comm),
+                 late_wave_at=a.late_wave_scan)
+    if a.late_wave_scan is not None and not 7.0 <= a.late_wave_scan <= 8.5:
+        ap.error("--late-wave-scan: 7 to 8.5 seconds (past every stall that resolved by itself, before the kernel's "
+                 "10-s timeout)")
     if a.test:
         return run_selftest()
     if a.list_regs:

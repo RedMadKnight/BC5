@@ -381,7 +381,7 @@ class ComputeDispatch(unittest.TestCase):
         rows = {l.split()[0]: l.split()[2] for l in buf.getvalue().splitlines()}
         self.assertEqual(rows["GRBM_GFX_CNTL"], "sampled-x2")          # install.sh never umr -r's it
         self.assertEqual(rows["COMPUTE_PGM_LO"], "sampled")
-        self.assertEqual(S.VERSION, "0377")
+        self.assertEqual(S.VERSION, "0448")   # 0377 with exp 0448's additions
 
     # -- the cited kernel text --------------------------------------------------------------------------------
     def test_masks_against_sh_mask(self):

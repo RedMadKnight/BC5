@@ -457,3 +457,34 @@ run):
 **The discriminator, cheapest first:** the journal counts of points 1-3 (no build; this unit and tonight's run); then,
 in the census build exp 0439 already has, one counter where a replay is posted with empty marks although its own
 submit call ended pending or ok (point 4), and one for the early returns (point 5).
+
+## The bakes of 2026-12-01: the third title, no title-specific word, the flip mark
+
+Records are in `kit/` (`THIRD-TITLE-SHARED.md`, `TITLE-FREE-INVENTORY.md`, `UNIFIED-MEMORY.md`), the swap kits in
+`kit/bake0448b/uc`, `kit/bake0448c`, `kit/bake0448d`, the chains beside them; the repository's patch series holds
+the three bakes as 0004 to 0006. Every figure below is as the top session reported it from the box.
+
+| Bake | Swapped | What it changes | Tree diff; normal / lean / archive |
+|---|---|---|---|
+| 0448b | 11:06:36 | `BC5_DIRECT_EAGER_GPU_WRITE` learns `unnamed` (a GPU-writable view the title gave no name and that holds a whole import chunk is imported at its map); rows: that value and `BC5_0439_PASS_CONTEXT_CONTROL=1`. The third title runs on the shared build | `56a5a2d3`; `6a4ac841` / `1efa9e34` / `2a8ceebc` |
+| 0448c | 13:24:33 | The heap-name lists and the built-in heap name gone from the build; rows `BC5_DIRECT_EAGER_GPU_WRITE=1` and, as an interim, `BC5_DIRECT_FLIP_DEFER=1`; with it the launchers without any title-specific word (13:25:01) | `13f18d6e`; `87977b71` / `786f4a31` / `d0692b14` |
+| 0448d | 16:28:49 | The presenter keeps the display surface's state per flip request (`BC5_0448_FLIP_MARK`, on unless 0); the interim deferral row removed: no title defers its flips | `c1472b2d`; `e3094084` / `f9e1986a` / `cac4969b` |
+
+**Bake 0448d's candidate** (`kit/dmchain448.sh`, unit x448dm, 15:52 to 16:28, boot fe7d99fe; every title with no
+word, through the installed launchers and one settings file):
+
+| Title | Lean frames a second | Normal run presenting | Lowest MemAvailable, lean / normal | Note |
+|---|---|---|---|---|
+| third | 25.58 | 179 of 180 s | 3,123 / 3,134 MiB | 6 lines of the presenter's line for a surface not plain by its latest state |
+| first | 58.88 | 207 of 207 s | 190 / 156 MiB | 16.0 / 16.9 s stalled on memory per run |
+| second | 33.04 | 480 of 480 s | 885 / 802 MiB | 32.5 frames a second in the 60 s after the load, the slowest second 10 |
+
+No GPU kernel line, no new fault record (107 before and after). `swap0448d.sh newt` printed `c1472b2d`, the value
+predicted on the laptop from the series; check ok; the shortcut check passed for six calls; `switch_defaults.hpp`
+has no deferral row. Undo: `bash ~/bc5-work/exp0448/bake0448d/undo0448d.sh`.
+
+What it settles: the second title's picture no longer shakes from the deferral (the deferral is off for every
+title), and the third title presents with flips not deferred because each flip carries the surface's state as
+judged for it. What it leaves: the deferred path, its 100 ms give-up and the word itself (a later cut); the first
+title at the memory wall (about 13.0 GiB of GPU memory in use against the 13.0 GiB limit and 0.15 to 0.19 GiB of
+RAM available; about 16 s of each run stalled on memory).

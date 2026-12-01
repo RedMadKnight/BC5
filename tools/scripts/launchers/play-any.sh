@@ -5,14 +5,15 @@
 #
 #   play-any.sh                 the empty window (kyty_emulator --menu): File > Open game... /
 #                               Installed games / Install game... / Uninstall game / Recent
-#   play-any.sh <game.pkg>      a package: through play-pkg.sh (the second title's settings) or, when
-#                               the title is installed, from its folder
-#   play-any.sh <dump.ffpfsc>   a game image, through play-t1.sh (mounted under
-#                               ~/bc5-data/mnt/<first word of the file name>), or from its folder
+#   play-any.sh <game.pkg>      a package: mounted and started by play-title.sh or, when the title is
+#                               installed, from its folder
+#   play-any.sh <dump.ffpfsc>   a game image: mounted by play-title.sh under
+#                               ~/bc5-data/mnt/<first word of the file name>, or from its folder
 #                               when the title is installed
-#   play-any.sh <directory>     an installed game or an unpacked app0 folder: through the title's own
-#                               script with BC5_GAME_DIR (the second title: play-pkg.sh; any other:
-#                               play-t1.sh), so the title keeps its settings
+#   play-any.sh <directory>     an installed game or an unpacked app0 folder: started by play-title.sh
+#                               from the folder
+# One script starts every title (exp 0448, 2026-12-01): what it does is decided by what the argument is (a folder, a
+# package, an image), never by a title id; no title has a word of its own.
 #
 # Experiment 0420: one launcher for opening, installing and uninstalling games (it replaces exp
 # 0409's play-any-0409.sh). An installed game is ~/bc5-data/games/<TITLE_ID>/ with the record
@@ -44,11 +45,10 @@ fi
 # 2026-10-25 (exp 0324, the maintainer): with BC5_LEAN=1 this script writes no log at all; BC5_LOGS=1 keeps
 # its logs. The normal shortcut logs as before.
 if [ "${BC5_LEAN:-0}" = 1 ] && [ "${BC5_LOGS:-0}" != 1 ]; then LOG=/dev/null; fi
-PKG_SCRIPT=${BC5_PKG_SCRIPT:-$HOME/bc5-work/play-pkg.sh}
-IMAGE_SCRIPT=${BC5_IMAGE_SCRIPT:-$HOME/bc5-work/play-t1.sh}
+TITLE_SCRIPT=${BC5_TITLE_SCRIPT:-$HOME/bc5-work/play-title.sh}
+PKG_SCRIPT=${BC5_PKG_SCRIPT:-$TITLE_SCRIPT}; IMAGE_SCRIPT=${BC5_IMAGE_SCRIPT:-$TITLE_SCRIPT}  # a test may name another
 GAMES_DIR=${BC5_GAMES_DIR:-$HOME/bc5-data/games}
 BM=${BC5_MOUNT_BIN:-$HOME/bc5-work/bc5-tools-ubuntu/release/bc5-mount}
-SECOND_TITLE=TITLE2
 
 say() { echo "$*"; command -v notify-send >/dev/null 2>&1 && notify-send "BC5" "$*" 2>/dev/null; }
 result() { printf '%s\n' "$*" > "$KYTY_BC5_MENU_DIR/result.txt"; echo "$*"; }
@@ -111,21 +111,14 @@ run_menu() {
   )
 }
 
-# A game folder through its title's script: the second title through play-pkg.sh, any other through
-# play-t1.sh; both take BC5_GAME_DIR and run the title's restart loop themselves.
+# A game folder: the one script with BC5_GAME_DIR; it runs the restart loop itself.
 run_dir() {
-  local dir=$1 id
-  id=$(dir_title_id "$dir")
-  if [ "$id" = "$SECOND_TITLE" ]; then
-    [ "${BC5_DRY:-0}" = 1 ] && { echo "[dry-run] $PKG_SCRIPT BC5_GAME_DIR=$dir"; return 0; }
-    BC5_GAME_DIR=$dir "$PKG_SCRIPT"
-  else
-    [ "${BC5_DRY:-0}" = 1 ] && { echo "[dry-run] $IMAGE_SCRIPT BC5_GAME_DIR=$dir (title ${id:-unknown})"; return 0; }
-    BC5_GAME_DIR=$dir "$IMAGE_SCRIPT"
-  fi
+  local dir=$1
+  [ "${BC5_DRY:-0}" = 1 ] && { echo "[dry-run] $TITLE_SCRIPT BC5_GAME_DIR=$dir (title $(dir_title_id "$dir"))"; return 0; }
+  BC5_GAME_DIR=$dir "$TITLE_SCRIPT"
 }
 
-# A game: an installed title runs from its folder; else the title script mounts the image.
+# A game: an installed title runs from its folder; else the one script mounts the package or the image.
 run_game() {
   local path=$1 lower inst name mnt
   lower=$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')
@@ -142,11 +135,7 @@ run_game() {
       name=$(basename "$path"); name=${name%% *}; name=${name%.ffpfsc}
       mnt=$HOME/bc5-data/mnt/$name
       [ "${BC5_DRY:-0}" = 1 ] && { echo "[dry-run] $IMAGE_SCRIPT BC5_FFPFSC=$path BC5_FFPFSC_MOUNT=$mnt"; return 0; }
-      if [ "$name" = TITLE1 ]; then
-        BC5_FFPFSC=$path BC5_FFPFSC_MOUNT=$mnt "$IMAGE_SCRIPT"
-      else
-        BC5_FFPFSC=$path BC5_FFPFSC_MOUNT=$mnt BC5_SYSMODULES_PACK_DIR=$mnt/fakelib "$IMAGE_SCRIPT"
-      fi
+      BC5_FFPFSC=$path BC5_FFPFSC_MOUNT=$mnt "$IMAGE_SCRIPT"
     fi
   else
     say "Not a game: $path (a .pkg, a .ffpfsc or a folder)"

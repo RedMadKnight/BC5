@@ -7,7 +7,9 @@ After=systemd-modules-load.service sys-kernel-debug.mount
 Wants=sys-kernel-debug.mount
 
 [Service]
-ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/bc5-gpu-stall-sampler --owner @OWNER@ --out @OUT@
+# exp 0448: --ib-capture adds jobs.txt and ibs.bin to an event (nothing while no ring stalls). Remove the word to
+# have the sampler as it was. Not set here: --late-wave-scan 7 (one wave scan of a stall that still stands at 7 s).
+ExecStart=/usr/bin/python3 -I -B /usr/local/sbin/bc5-gpu-stall-sampler --owner @OWNER@ --out @OUT@ --ib-capture
 Restart=always
 RestartSec=5
 # exp 0370 D5: keep the sampler itself from stalling under memory pressure (exp 0203 O2)

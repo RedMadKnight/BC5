@@ -1,0 +1,596 @@
+diff --git a/backend/CMakeLists.txt b/backend/CMakeLists.txt
+index 7f0328cb..969218cc 100644
+--- a/backend/CMakeLists.txt
++++ b/backend/CMakeLists.txt
+@@ -4,6 +4,9 @@ project(bc5_backend VERSION 0.0.0 LANGUAGES CXX)
+ 
+ option(BC5_WITH_AMDGPU "Build the libdrm_amdgpu submission path" OFF)
+ option(BC5_BUILD_TESTS "Build unit tests (Catch2)" ON)
++# Experiment 0448: the archive for the lean emulator. The definition is PUBLIC and the archive exports a symbol named
++# after its kind (include/bc5/backend_kind.hpp), so a host of the other kind fails at link time.
++option(BC5_LEAN "The lean archive: diagnostics compiled out" OFF)
+ 
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -28,6 +31,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS policy/pm4-policy
+ # builds everywhere.
+ add_library(bc5_backend
+     src/version.cpp
++    src/backend_kind.cpp
+     src/pm4.cpp
+     src/dispatch_min.cpp
+     src/policy.cpp
+@@ -42,6 +46,9 @@ add_library(bc5_backend
+ )
+ target_include_directories(bc5_backend PUBLIC include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+ target_link_libraries(bc5_backend PRIVATE bc5_warnings)
++if(BC5_LEAN)
++    target_compile_definitions(bc5_backend PUBLIC BC5_LEAN=1)
++endif()
+ 
+ # Clean-room re-creations of libSceAgc, libSceAgcDriver and libScePsml (src/reimpl/PROVENANCE.md).
+ # No GPU access. The host uses them by default (BC5_REIMPL_<X>=0 opts out; a game's own copy wins).
+@@ -120,7 +127,8 @@ if(BC5_BUILD_TESTS)
+     endif()
+     include(Catch)
+ 
+-    add_executable(bc5_backend_tests tests/placeholder_test.cpp tests/pm4_test.cpp tests/policy_test.cpp
++    add_executable(bc5_backend_tests tests/placeholder_test.cpp tests/backend_kind_test.cpp tests/pm4_test.cpp
++                   tests/policy_test.cpp
+                    tests/state_stack_test.cpp tests/full_state_test.cpp tests/cu_tables_test.cpp
+                    tests/indirect_check_test.cpp tests/shadow_labels_test.cpp tests/ib_split_test.cpp
+                    tests/pad_audio_route_test.cpp tests/selftest_route_test.cpp
+diff --git a/backend/include/bc5/backend_kind.hpp b/backend/include/bc5/backend_kind.hpp
+new file mode 100644
+index 00000000..6932b241
+--- /dev/null
++++ b/backend/include/bc5/backend_kind.hpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++
++// The kind of the backend archive (experiment 0448). The archive is built twice: as it is, and with the
++// CMake option BC5_LEAN (the compile definition BC5_LEAN=1), where its diagnostics are compiled out. Once a
++// structure of a public header differs between the two (a result struct without its timing fields in
++// lean), an emulator built one way and linked against the archive built the other way would misread it
++// silently. So the archive defines exactly one of the two symbols below, the one whose NAME carries its
++// kind, and a host that includes this header refers to the one of its own kind through BC5_BACKEND_KIND:
++// a mismatch is then an undefined symbol at link time, not a wrong read at run time.
++//
++// The host and the archive agree when both were compiled with BC5_LEAN defined, or both without.
++
++extern "C" {
++extern const int bc5_backend_kind_normal;
++extern const int bc5_backend_kind_lean;
++}
++
++#ifdef BC5_LEAN
++#define BC5_BACKEND_KIND bc5_backend_kind_lean
++#else
++#define BC5_BACKEND_KIND bc5_backend_kind_normal
++#endif
++
++namespace bc5 {
++
++// "lean" or "normal": what the archive itself was built as (for the build's report line and the tests).
++const char* backend_kind() noexcept;
++
++} // namespace bc5
+diff --git a/backend/include/bc5/full_state.hpp b/backend/include/bc5/full_state.hpp
+index 09bf88ae..5d0ca455 100644
+--- a/backend/include/bc5/full_state.hpp
++++ b/backend/include/bc5/full_state.hpp
+@@ -65,7 +65,14 @@ public:
+     void apply(std::span<const std::uint32_t> ib, const Reader &read, Stats &stats);
+ 
+     // Packets that set the tracked state on a context of unknown state.
+-    std::vector<std::uint32_t> emit_prefix() const;
++    // Experiment 0448 (indexed_uconfig): a uconfig register whose last write was SET_UCONFIG_REG_INDEX (0x7A) is
++    // put back with that packet and its index field, one packet a register, instead of the plain SET_UCONFIG_REG.
++    // Without the argument the prefix is byte for byte the one before the experiment.
++    std::vector<std::uint32_t> emit_prefix(bool indexed_uconfig = false) const;
++    // Experiment 0448: how many uconfig registers were last written in the indexed form, and the index field of
++    // one (offset from 0xc000 in dwords; -1: its last write was plain or it was never written).
++    std::size_t uconfig_indexed() const { return uconfig_index_.size(); }
++    int uconfig_index_of(std::uint32_t offset) const;
+ 
+     // Register value, if tracked. space: Context (offset from 0xa000), Sh (0x2c00), Uconfig
+     // (0xc000), Config (0x2000).
+@@ -112,6 +119,7 @@ private:
+     RegFile regs_[Spaces] = {RegFile(0xc00), RegFile(0x2000), RegFile(0x400), RegFile(0x4000)};
+     std::vector<RegFile> context_stack_;
+     PacketState packets_;
++    std::map<std::uint32_t, std::uint32_t> uconfig_index_; // experiment 0448: offset -> index field of its last 0x7A write
+ };
+ 
+ // `before`: the state after the frame's earlier buffers. Draws and dispatches: Mesa sid.h
+diff --git a/backend/include/bc5/indirect_check.hpp b/backend/include/bc5/indirect_check.hpp
+index 4b4ae0e2..ec2aa48c 100644
+--- a/backend/include/bc5/indirect_check.hpp
++++ b/backend/include/bc5/indirect_check.hpp
+@@ -42,6 +42,8 @@ struct Stats {
+     std::uint32_t args_written_back = 0; // ... given a GL2 write-back before their check (0380, F570)
+     std::uint32_t args_flushed = 0;      // checked dispatches and draws given a CS_PARTIAL_FLUSH first (0380, F617)
+     std::uint32_t unbased = 0;         // dispatches without a known base: PFP_SYNC_ME only
++    std::uint32_t unbased_zero = 0;    // ... of them behind this buffer's own SET_BASE to address 0 (exp 0448)
++    std::uint32_t base_reemitted = 0;  // SET_BASE index 1 emitted with the caller's base (exp 0448, reemit_base)
+     std::uint32_t conditional = 0;     // dispatches NOP-ed: a COND_EXEC range grew too long
+     std::uint32_t inserted_dwords = 0; // growth of the IB
+ };
+@@ -189,7 +191,12 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib, std::uint64_
+                                  bool zero_dims = false, bool force_start = false,
+                                  bool args_copy = false,
+                                  ArgsWb args_wb = ArgsWb::off, std::uint64_t copy_va = 0,
+-                                 ArgsFlush args_flush = ArgsFlush::off, bool flush_draws = false);
++                                 ArgsFlush args_flush = ArgsFlush::off, bool flush_draws = false,
++                                 bool reemit_base = false);
++// Experiment 0448 (reemit_base): `base` is then the base the queue's earlier buffer left (a console's command
++// processor keeps SET_BASE across the buffers of a queue; here several queues share the GFX ring's). Before the
++// first base-relative packet this pass checks, when no SET_BASE index 1 of this buffer precedes it and the base
++// is not 0, SET_BASE index 1 = base is emitted once (4 dwords, Stats::base_reemitted). Not on a compute ring.
+ 
+ // Experiment 0442 bake 1c (D28, GC_NOCOPY): true when ib holds a packet apply() would check (the same test as its first
+ // pass). With none apply() returns a copy of ib that equals it; Device::submit then skips the call and the copy.
+diff --git a/backend/include/bc5/policy.hpp b/backend/include/bc5/policy.hpp
+index bd52e173..c70be97a 100644
+--- a/backend/include/bc5/policy.hpp
++++ b/backend/include/bc5/policy.hpp
+@@ -77,6 +77,8 @@ struct FilterStats {
+     std::uint64_t dma_syncs = 0;        // CP DMA waits inserted before dispatches (Device::submit)
+     std::uint64_t gpu_checks = 0;       // DISPATCH_INDIRECT checked by the CP (gpu_check_indirect)
+     std::uint64_t gpu_check_unbased = 0; // the same without a known base: PFP_SYNC_ME only
++    std::uint64_t gpu_check_unbased_zero = 0;   // ... of them behind the buffer's own SET_BASE to 0 (exp 0448)
++    std::uint64_t gpu_check_base_reemitted = 0; // SET_BASE index 1 set again from carried_base1 (exp 0448)
+     std::uint64_t gpu_check_skipped = 0; // NOP-ed instead: a COND_EXEC range grew past its count
+     std::uint64_t gfx_only_drops = 0; // graphics-only packets NOP-ed on a compute ring (FilterOptions::compute_ring)
+     // IB offsets (dwords) where a SAMPLE_PIPELINESTAT took a dropped marker's place
+@@ -191,6 +193,12 @@ struct FilterOptions {
+     // multiple of 4 GiB): compute-form packets whose address lies in [base, base + 4 GiB) become
+     // GFX form (offset = the low address dword, initiator, NOP), the others are dropped.
+     std::uint64_t mec_indirect_base = 0;
++    // Experiment 0448: the SET_BASE index 1 base the queue's earlier buffer left (0: none, or not given), and
++    // whether Device::submit sets it again in front of a GFX buffer's first base-relative indirect packet that
++    // has no SET_BASE of its own before it (indirect_check::apply, reemit_base). Used only when
++    // mec_indirect_base is 0 and the job goes to the GFX ring.
++    std::uint64_t carried_base1 = 0;
++    bool reemit_base = false;
+     // ADR 0009: the job goes to a kernel compute ring (the MEC). The packets of
+     // compute_ring_refusal() are NOP-ed (FilterStats::gfx_only_drops; a caller sends IBs holding
+     // them to the GFX ring instead), and RELEASE_MEM keeps CS_DONE (cs_done_to_bottom_of_pipe is
+diff --git a/backend/src/backend_kind.cpp b/backend/src/backend_kind.cpp
+new file mode 100644
+index 00000000..99f287d0
+--- /dev/null
++++ b/backend/src/backend_kind.cpp
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// The one unit of the archive whose object differs between the normal and the lean build while nothing
++// else is guarded (experiment 0448, step (a)): see bc5/backend_kind.hpp.
++#include "bc5/backend_kind.hpp"
++
++extern "C" {
++#ifdef BC5_LEAN
++const int bc5_backend_kind_lean = 1;
++#else
++const int bc5_backend_kind_normal = 1;
++#endif
++}
++
++namespace bc5 {
++
++const char* backend_kind() noexcept {
++#ifdef BC5_LEAN
++    return "lean";
++#else
++    return "normal";
++#endif
++}
++
++} // namespace bc5
+diff --git a/backend/src/direct.cpp b/backend/src/direct.cpp
+index c9fb0a40..850ee541 100644
+--- a/backend/src/direct.cpp
++++ b/backend/src/direct.cpp
+@@ -1424,10 +1424,12 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+     // DMA waits above: a COND_EXEC must skip exactly the dispatch). The flag lives in this job's
+     // scratch, after the last piece; its address is filled in once the slot is known.
+     std::vector<std::size_t> flag_refs;
++    // experiment 0448: the base the walk starts with: the queue's carried one on the GFX ring when the caller gives it
++    const std::uint64_t base0 = (!comp && opt.mec_indirect_base == 0) ? opt.carried_base1 : opt.mec_indirect_base;
+     std::vector<draw_args::Rec> da_recs; // experiment 0381: the indirect draws' arguments as the host sees them now
+     if (impl_->env_draw_args && !comp) {
+         std::uint32_t unbased = 0;
+-        da_recs = draw_args::scan(main_out, opt.mec_indirect_base, &Impl::da_read, &unbased);
++        da_recs = draw_args::scan(main_out, base0, &Impl::da_read, &unbased);
+         impl_->da_limits.vertices = opt.gpu_check_draw_max[0];
+         impl_->da_limits.instances = opt.gpu_check_draw_max[1];
+         impl_->da_submit(da_recs, unbased);
+@@ -1436,12 +1438,13 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         indirect_check::Stats st;
+         std::uint32_t check_max[3] = {opt.gpu_check_max[0], opt.gpu_check_max[1], opt.gpu_check_max[2]};
+         if (impl_->env_yz) indirect_check::tighten(check_max, impl_->yz); // experiment 0380
+-        main_out = indirect_check::apply(main_out, opt.mec_indirect_base, check_max,
++        main_out = indirect_check::apply(main_out, base0, check_max,
+                                          opt.gpu_check_draw_max, flag_refs, st, comp,
+                                          impl_->env_product && !comp ? &impl_->product : nullptr, // experiment 0341
+                                          impl_->env_zero, impl_->env_force_start,
+                                          impl_->env_args_copy, impl_->env_args_wb, impl_->args_slot_va, // experiment 0380
+-                                         impl_->env_args_flush, impl_->env_flush_draws); // experiment 0380 (F617)
++                                         impl_->env_args_flush, impl_->env_flush_draws, // experiment 0380 (F617)
++                                         opt.reemit_base && !comp && opt.mec_indirect_base == 0); // experiment 0448
+         impl_->product_sum += st.product_checked;
+         impl_->zero_sum += st.zero_checked;
+         impl_->start_forced_sum += st.start_forced;
+@@ -1451,6 +1454,8 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         if (impl_->env_force_start) impl_->start_seen_sum += st.checked + st.unbased;
+         r.filter.gpu_checks += st.checked;
+         r.filter.gpu_check_unbased += st.unbased;
++        r.filter.gpu_check_unbased_zero += st.unbased_zero;     // experiment 0448
++        r.filter.gpu_check_base_reemitted += st.base_reemitted; // experiment 0448
+         r.filter.gpu_check_skipped += st.conditional;
+     }
+     if (dma_idle_ && !comp) {
+diff --git a/backend/src/full_state.cpp b/backend/src/full_state.cpp
+index 69505c6e..cf08b04a 100644
+--- a/backend/src/full_state.cpp
++++ b/backend/src/full_state.cpp
+@@ -129,6 +129,12 @@ bool Tracker::RegFile::first_difference(const RegFile &o, std::uint32_t &off) co
+ 
+ void Tracker::set(Space space, std::uint32_t offset, std::uint32_t value) {
+     regs_[space].set(offset & 0xffffu, value);
++    if (space == Uconfig && !uconfig_index_.empty()) uconfig_index_.erase(offset & 0xffffu); // experiment 0448: a plain write or a LOAD
++}
++
++int Tracker::uconfig_index_of(std::uint32_t offset) const {
++    const auto it = uconfig_index_.find(offset & 0xffffu);
++    return it == uconfig_index_.end() ? -1 : static_cast<int>(it->second);
+ }
+ 
+ bool Tracker::get(Space space, std::uint32_t offset, std::uint32_t &value) const {
+@@ -179,6 +185,8 @@ void Tracker::apply_level(std::span<const std::uint32_t> ib, const Reader &read,
+             const std::uint32_t off = p[1] & 0xffffu;
+             for (std::size_t k = 2; k < len; ++k) {
+                 set(static_cast<Space>(sp), off + static_cast<std::uint32_t>(k - 2), p[k]);
++                if (op == 0x7a) // experiment 0448: SET_UCONFIG_REG_INDEX, the index field in bits 31:28 of the offset dword
++                    uconfig_index_[(off + static_cast<std::uint32_t>(k - 2)) & 0xffffu] = p[1] >> 28;
+                 stats.registers_set++;
+             }
+         } else if (const int lsp = space_of_load(op); lsp >= 0 && len >= 5) {
+@@ -260,7 +268,7 @@ void Tracker::apply_level(std::span<const std::uint32_t> ib, const Reader &read,
+     }
+ }
+ 
+-std::vector<std::uint32_t> Tracker::emit_prefix() const {
++std::vector<std::uint32_t> Tracker::emit_prefix(bool indexed_uconfig) const {
+     std::vector<std::uint32_t> out;
+     // CONTEXT_CONTROL with load and shadow enables 0x80000000, the form the policy forces.
+     out.insert(out.end(), {0xC0012800u, 0x80000000u, 0x80000000u});
+@@ -277,6 +285,15 @@ std::vector<std::uint32_t> Tracker::emit_prefix() const {
+             values.clear();
+         };
+         regs_[s].for_each([&](std::uint32_t off, std::uint32_t v) {
++            if (indexed_uconfig && s == Uconfig && !uconfig_index_.empty()) { // experiment 0448: as the title wrote it
++                if (const auto it = uconfig_index_.find(off); it != uconfig_index_.end()) {
++                    flush();
++                    put_header(out, 0x7a, 2);
++                    out.push_back((off & 0xffffu) | (it->second << 28));
++                    out.push_back(v);
++                    return;
++                }
++            }
+             if (values.empty() || off != first + values.size() || values.size() >= 0x3fff - 1) {
+                 flush();
+                 first = off;
+diff --git a/backend/src/indirect_check.cpp b/backend/src/indirect_check.cpp
+index dc9467f4..2417452b 100644
+--- a/backend/src/indirect_check.cpp
++++ b/backend/src/indirect_check.cpp
+@@ -84,7 +84,8 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib_in, std::uint
+                                  std::vector<std::size_t> &flag_refs, Stats &stats,
+                                  bool compute_ring, const ProductLimit *product, bool zero_dims,
+                                  bool force_start, bool args_copy, ArgsWb args_wb,
+-                                 std::uint64_t copy_va, ArgsFlush args_flush, bool flush_draws) {
++                                 std::uint64_t copy_va, ArgsFlush args_flush, bool flush_draws,
++                                 bool reemit_base) {
+     // ADR 0010 section A: a COND_EXEC range whose grown count no longer fits has its own checked
+     // packets NOP-ed (nothing of that range runs unchecked) and the pass runs again over the
+     // rest; it used to give up on the whole IB, which in a chain is several buffers.
+@@ -94,6 +95,8 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib_in, std::uint
+     std::uint32_t dropped_total = 0;
+     for (int attempt = 0; attempt < 64; ++attempt) {
+     std::uint64_t base = base_in;
++    bool own_base = false;  // experiment 0448: a SET_BASE index 1 of this buffer was seen
++    bool reemitted = false; // experiment 0448: the caller's base was set again, once
+     bool after_index_base = false; // experiment 0380: an INDEX_BASE since the last DISPATCH_INDIRECT
+     std::uint32_t dispatches = 0;
+     bool has_cond_exec = false;
+@@ -137,12 +140,20 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib_in, std::uint
+         if (h >> 30 == 3 && op == kOpSetBase && len >= 4 && (ib[i + 1] & 0xfu) == 1) {
+             base = (static_cast<std::uint64_t>(ib[i + 2]) & ~3ull) |
+                    (static_cast<std::uint64_t>(ib[i + 3] & 0xffffu) << 32);
++            own_base = true;
+         }
+         std::uint64_t restore_base = 0; // experiment 0380: the title's base, restored after a copied dispatch
+         if (const std::uint32_t dims = checked_dims(h, len, compute_ring); dims != 0) {
+             const std::uint32_t *limit = dims == 3 ? max : draw_max;
+             const std::size_t before = out.size();
+             if (base != 0 || compute_ring) {
++                if (reemit_base && !compute_ring && !own_base && !reemitted) {
++                    // experiment 0448: the queue's base as its earlier buffer left it (kSetBase: index, low, high)
++                    out.insert(out.end(), {kSetBase, 1u, static_cast<std::uint32_t>(base & 0xfffffffcull),
++                                           static_cast<std::uint32_t>((base >> 32) & 0xffffu)});
++                    reemitted = true;
++                    stats.base_reemitted++;
++                }
+                 const std::uint64_t args =
+                     compute_ring ? (static_cast<std::uint64_t>(ib[i + 1]) & ~3ull) |
+                                        (static_cast<std::uint64_t>(ib[i + 2] & 0xffffu) << 32)
+@@ -271,6 +282,8 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib_in, std::uint
+             } else {
+                 out.insert(out.end(), {kPfpSyncMe, 0u});
+                 stats.unbased++;
++                if (own_base)
++                    stats.unbased_zero++; // experiment 0448
+             }
+             stats.inserted_dwords += static_cast<std::uint32_t>(out.size() - before);
+         }
+diff --git a/backend/tests/backend_kind_test.cpp b/backend/tests/backend_kind_test.cpp
+new file mode 100644
+index 00000000..c44a04d5
+--- /dev/null
++++ b/backend/tests/backend_kind_test.cpp
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <catch2/catch_test_macros.hpp>
++
++#include <string_view>
++
++#include "bc5/backend_kind.hpp"
++
++// The test binary gets BC5_LEAN from the archive's PUBLIC definitions, so it is always of the archive's
++// kind: the reference below links, and the name agrees with the definition this unit was compiled with.
++TEST_CASE("the archive names its own kind", "[backend_kind]") {
++    REQUIRE(BC5_BACKEND_KIND == 1);
++#ifdef BC5_LEAN
++    REQUIRE(std::string_view(bc5::backend_kind()) == "lean");
++#else
++    REQUIRE(std::string_view(bc5::backend_kind()) == "normal");
++#endif
++}
+diff --git a/backend/tests/full_state_test.cpp b/backend/tests/full_state_test.cpp
+index fcacb067..dbc56079 100644
+--- a/backend/tests/full_state_test.cpp
++++ b/backend/tests/full_state_test.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <algorithm>
+ #include "bc5/full_state.hpp"
+ #include "bc5/policy.hpp"
+ 
+@@ -265,3 +266,43 @@ TEST_CASE("full state: for_each_draw follows nested buffers", "[full_state]") {
+     CHECK(bases[0] == 0x300);
+     CHECK(bases[1] == 0x300);
+ }
++
++TEST_CASE("full state: exp 0448, an indexed uconfig write is replayed in the indexed form when asked",
++          "[full_state]") {
++    using namespace bc5::full_state;
++    const Tracker::Reader none = [](std::uint64_t, std::uint64_t) -> const std::uint32_t * { return nullptr; };
++    // primitive type 0x242 index 1 = 4, index type 0x243 index 2 = 1 (indexed); 0x25b = 0x201 (plain)
++    const std::vector<std::uint32_t> ib = {0xC0017A00u, 0x10000242u, 4u, 0xC0017A00u, 0x20000243u, 1u,
++                                           0xC0017900u, 0x25bu,      0x201u};
++    Tracker t;
++    Stats st;
++    t.apply(ib, none, st);
++    CHECK(t.uconfig_indexed() == 2);
++    CHECK(t.uconfig_index_of(0x242) == 1);
++    CHECK(t.uconfig_index_of(0x243) == 2);
++    CHECK(t.uconfig_index_of(0x25b) == -1);
++    const auto has = [](const std::vector<std::uint32_t> &p, std::initializer_list<std::uint32_t> seq) {
++        return std::search(p.begin(), p.end(), seq.begin(), seq.end()) != p.end();
++    };
++    const auto plain = t.emit_prefix();
++    CHECK(plain == t.emit_prefix(false));
++    CHECK_FALSE(has(plain, {0xC0017A00u}));
++    CHECK(has(plain, {0xC0027900u, 0x242u, 4u, 1u})); // the old form: one plain run over both registers
++    const auto idx = t.emit_prefix(true);
++    CHECK(has(idx, {0xC0017A00u, 0x10000242u, 4u}));
++    CHECK(has(idx, {0xC0017A00u, 0x20000243u, 1u}));
++    CHECK(has(idx, {0xC0017900u, 0x25bu, 0x201u}));
++    CHECK(idx.size() == plain.size() + 2); // two packets of three dwords instead of one of four
++    // the replay itself restores the same state, form included
++    Tracker fresh;
++    Stats st2;
++    fresh.apply(idx, none, st2);
++    CHECK(fresh.uconfig_index_of(0x242) == 1);
++    CHECK(fresh.emit_prefix(true) == idx);
++    // a later plain write forgets the form
++    const std::vector<std::uint32_t> later = {0xC0017900u, 0x242u, 5u};
++    t.apply(later, none, st);
++    CHECK(t.uconfig_index_of(0x242) == -1);
++    CHECK(t.uconfig_indexed() == 1);
++    CHECK(has(t.emit_prefix(true), {0xC0017900u, 0x242u, 5u}));
++}
+diff --git a/backend/tests/indirect_check_test.cpp b/backend/tests/indirect_check_test.cpp
+index 220c1404..760b9783 100644
+--- a/backend/tests/indirect_check_test.cpp
++++ b/backend/tests/indirect_check_test.cpp
+@@ -795,3 +795,70 @@ TEST_CASE("indirect_check: the copy at a low GPU VA (experiment 0380, F574)", "[
+     // confirm, COND_EXEC), none for the copy
+     CHECK(refs.size() == 6);
+ }
++
++TEST_CASE("indirect_check: exp 0448, a base carried from the queue's earlier buffer is set again and checked",
++          "[indirect_check]") {
++    const std::uint64_t carried = 0x12'3456'7000ull;
++    const auto run = [&](const std::vector<std::uint32_t> &ib, std::uint64_t base, bool reemit,
++                         indirect_check::Stats &st) {
++        std::vector<std::size_t> refs;
++        return indirect_check::apply(ib, base, kMax, kDrawMax, refs, st, false, nullptr, false, false, false,
++                                     indirect_check::ArgsWb::off, 0, indirect_check::ArgsFlush::off, false, reemit);
++    };
++    { // no SET_BASE in the buffer: the carried base is set once, both dispatches are checked against it
++        const std::vector<std::uint32_t> ib = {kDispatchIndirect, 0x40u, 0x41u, kDispatchIndirect, 0x80u, 0x41u};
++        indirect_check::Stats st;
++        const auto out = run(ib, carried, true, st);
++        CHECK(st.checked == 2);
++        CHECK(st.unbased == 0);
++        CHECK(st.base_reemitted == 1);
++        REQUIRE(out.size() == ib.size() + 4 + 2 * indirect_check::kCheckDwords);
++        CHECK(out[0] == 0xC0021100u); // SET_BASE
++        CHECK(out[1] == 1u);
++        CHECK(out[2] == 0x34567000u);
++        CHECK(out[3] == 0x12u);
++        CHECK(out[4] == 0xC0033700u); // the check's first WRITE_DATA follows
++        CHECK(st.inserted_dwords == 4 + 2 * indirect_check::kCheckDwords);
++    }
++    { // the buffer's own SET_BASE first: nothing is added in front, its base is the one checked
++        const std::vector<std::uint32_t> ib = {0xC0021100u, 1u, 0x00002000u, 0x11u, kDispatchIndirect, 0x40u, 0x41u};
++        indirect_check::Stats st;
++        const auto out = run(ib, carried, true, st);
++        CHECK(st.checked == 1);
++        CHECK(st.base_reemitted == 0);
++        REQUIRE(out.size() == ib.size() + indirect_check::kCheckDwords);
++        CHECK(out[0] == 0xC0021100u);
++        CHECK(out[2] == 0x00002000u);
++        CHECK(out[4] == 0xC0033700u);
++    }
++    { // the buffer's own SET_BASE to address 0: left as it is (PFP_SYNC_ME only), counted apart
++        const std::vector<std::uint32_t> ib = {0xC0021100u, 1u, 0u, 0u, kDispatchIndirect, 0x40u, 0x41u};
++        indirect_check::Stats st;
++        const auto out = run(ib, carried, true, st);
++        CHECK(st.checked == 0);
++        CHECK(st.unbased == 1);
++        CHECK(st.unbased_zero == 1);
++        CHECK(st.base_reemitted == 0);
++        CHECK(out.size() == ib.size() + 2);
++    }
++    { // no carried base, or the switch off with no base given: as before
++        const std::vector<std::uint32_t> ib = {kDispatchIndirect, 0x40u, 0x41u};
++        indirect_check::Stats st;
++        const auto out = run(ib, 0, true, st);
++        CHECK(st.unbased == 1);
++        CHECK(st.unbased_zero == 0);
++        CHECK(st.base_reemitted == 0);
++        CHECK(out.size() == ib.size() + 2);
++        indirect_check::Stats st2;
++        const auto out2 = run(ib, 0, false, st2);
++        CHECK(out2 == out);
++    }
++    { // a caller's base without reemit_base (the compute-form rewrite's base): checked, no SET_BASE added
++        const std::vector<std::uint32_t> ib = {kDispatchIndirect, 0x40u, 0x41u};
++        indirect_check::Stats st;
++        const auto out = run(ib, carried, false, st);
++        CHECK(st.checked == 1);
++        CHECK(st.base_reemitted == 0);
++        CHECK(out.size() == ib.size() + indirect_check::kCheckDwords);
++    }
++}
+diff --git a/tools/scripts/backend-kinds-check.sh b/tools/scripts/backend-kinds-check.sh
+new file mode 100755
+index 00000000..e9d40c47
+--- /dev/null
++++ b/tools/scripts/backend-kinds-check.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# SPDX-License-Identifier: GPL-2.0-only
++# Compares the two backend archives object by object (experiment 0448): the normal one and the lean one
++# (-DBC5_LEAN=ON). Reads only; prints the objects that differ and, as its last line, the count.
++#   backend-kinds-check.sh <normal build dir> <lean build dir>
++# While nothing in the backend is under the lean guard, exactly one object may differ: backend_kind.cpp.o,
++# the unit that names the archive's kind. That is the proof that the second archive is plumbing only. Once
++# diagnostics are guarded, the list is the list of units the guard reaches.
++# Exit 0 when the comparison could be made (also when objects differ), 2 when it could not.
++set -u
++A=${1:?the normal build directory}
++B=${2:?the lean build directory}
++for d in "$A" "$B"; do
++  [ -f "$d/libbc5_backend.a" ] || { echo "backend-kinds-check: no libbc5_backend.a in $d" >&2; exit 2; }
++done
++la=$(ar t "$A/libbc5_backend.a" | sort)
++lb=$(ar t "$B/libbc5_backend.a" | sort)
++[ "$la" = "$lb" ] || { echo "backend-kinds-check: the two archives do not hold the same members" >&2; exit 2; }
++ta=$(mktemp -d) && tb=$(mktemp -d) || exit 2
++trap 'rm -rf "$ta" "$tb"' EXIT
++(cd "$ta" && ar x "$A/libbc5_backend.a") && (cd "$tb" && ar x "$B/libbc5_backend.a") || exit 2
++n=0; same=0; names=
++for o in $la; do
++  if cmp -s "$ta/$o" "$tb/$o"; then same=$((same + 1)); else n=$((n + 1)); names="$names $o"; echo "differs: $o"; fi
++done
++for k in normal lean; do
++  if [ "$k" = normal ]; then d=$A; else d=$B; fi
++  nm --defined-only "$d/libbc5_backend.a" 2>/dev/null | grep -q " bc5_backend_kind_$k\$" \
++    || echo "backend-kinds-check: $d does not define bc5_backend_kind_$k" >&2
++done
++echo "$n of $((n + same)) objects differ:${names:- none}"
+diff --git a/tools/scripts/bc5-build.sh b/tools/scripts/bc5-build.sh
+index 3a2ddb5c..0f0399c4 100755
+--- a/tools/scripts/bc5-build.sh
++++ b/tools/scripts/bc5-build.sh
+@@ -41,6 +41,9 @@ LOG=$WORK/bc5-build.log
+ TS=$(date +%Y%m%d-%H%M%S)
+ SERIES_REL=backend/kytyplus-patches/series  # the patches, in order; TREE-DIFF beside it holds the resulting tree diff
+ BACKEND_BUILD=$WORK/backend-ubuntu
++# Experiment 0448: the lean emulator links its own archive, built with -DBC5_LEAN=ON. The archive names its kind in
++# a symbol (backend/include/bc5/backend_kind.hpp), so a lean emulator against the normal archive fails at link time.
++BACKEND_BUILD_LEAN=$WORK/backend-ubuntu-lean
+ EMU_BUILD=$WORK/kytyplus-build
+ EMU=$EMU_BUILD/src/kyty_emulator
+ LEAN_BUILD=$WORK/kytyplus-build-lean
+@@ -175,7 +178,7 @@ fi
+ step build
+ [ -r "$T/env.sh" ] || BC5_TOOLCHAIN=$T bash "$BC5_SRC/tools/scripts/bc5-toolchain.sh" || fail "the host toolchain could not be made (tools/scripts/bc5-toolchain.sh)"
+ # A build directory another compiler configured (the old ubuntu container's /usr/bin/clang++) is not reused.
+-for d in "$BACKEND_BUILD" "$EMU_BUILD" "$LEAN_BUILD"; do
++for d in "$BACKEND_BUILD" "$BACKEND_BUILD_LEAN" "$EMU_BUILD" "$LEAN_BUILD"; do
+   c=$(sed -n 's/^CMAKE_CXX_COMPILER:[A-Z]*=//p' "$d/CMakeCache.txt" 2>/dev/null)
+   [ -z "$c" ] || [ "$c" = "$(. "$T/env.sh"; command -v clang++)" ] || fail "$d was configured with $c, not the host toolchain: move it aside yourself (it may be a shared build) and re-run"
+ done
+@@ -187,19 +190,25 @@ t0=$(date +%s)
+ (
+   . "$T/env.sh"
+   for t in cmake ninja clang clang++ ld.lld cargo; do command -v $t >/dev/null || fail "$t missing in $T"; done
+-  say "backend: cmake configure"
+-  cmake -S "$BC5_SRC/backend" -B "$BACKEND_BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+-    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DBC5_WITH_AMDGPU=ON -DBC5_BUILD_TESTS=OFF > "$WORK/bc5-build-backend-configure.log" 2>&1 \
+-    || { tail -30 "$WORK/bc5-build-backend-configure.log"; fail "backend configure failed"; }
+-  say "backend: build"
+-  cmake --build "$BACKEND_BUILD" -j$JOBS
+   for v in normal lean; do
+-    if [ "$v" = normal ]; then [ "$BC5_BUILD_NORMAL" = 1 ] || continue; dir=$EMU_BUILD; lean=OFF
+-    else [ "$BC5_BUILD_LEAN" = 1 ] || continue; dir=$LEAN_BUILD; lean=ON; fi  # lean: experiment 0177
++    if [ "$v" = normal ]; then [ "$BC5_BUILD_NORMAL" = 1 ] || continue; bdir=$BACKEND_BUILD; lean=OFF; blog=$WORK/bc5-build-backend-configure.log
++    else [ "$BC5_BUILD_LEAN" = 1 ] || continue; bdir=$BACKEND_BUILD_LEAN; lean=ON; blog=$WORK/bc5-build-backend-lean-configure.log; fi
++    tb=$(date +%s)
++    say "$v backend: cmake configure (BC5_LEAN=$lean)"
++    cmake -S "$BC5_SRC/backend" -B "$bdir" -G Ninja -DCMAKE_BUILD_TYPE=Release \
++      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DBC5_WITH_AMDGPU=ON -DBC5_BUILD_TESTS=OFF -DBC5_LEAN=$lean > "$blog" 2>&1 \
++      || { tail -30 "$blog"; fail "$v backend configure failed"; }
++    say "$v backend: build"
++    cmake --build "$bdir" -j$JOBS
++    say "$v backend: $(( $(date +%s) - tb )) s"
++  done
++  for v in normal lean; do
++    if [ "$v" = normal ]; then [ "$BC5_BUILD_NORMAL" = 1 ] || continue; dir=$EMU_BUILD; lean=OFF; bdir=$BACKEND_BUILD
++    else [ "$BC5_BUILD_LEAN" = 1 ] || continue; dir=$LEAN_BUILD; lean=ON; bdir=$BACKEND_BUILD_LEAN; fi  # lean: experiment 0177
+     say "$v emulator: cmake configure (KYTY_BC5_LEAN=$lean)"
+     cmake -S "$KYTY_SRC" -B "$dir" -U "*PIPEWIRE*" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DKYTY_BUILD_LAUNCHER=OFF "${KYTY_HOST_FLAGS[@]}" \
+-      -DKYTY_BC5_BACKEND_SRC="$BC5_SRC/backend" -DKYTY_BC5_BACKEND_BUILD="$BACKEND_BUILD" -DKYTY_BC5_LEAN=$lean > "$WORK/bc5-build-$v-configure.log" 2>&1 \
++      -DKYTY_BC5_BACKEND_SRC="$BC5_SRC/backend" -DKYTY_BC5_BACKEND_BUILD="$bdir" -DKYTY_BC5_LEAN=$lean > "$WORK/bc5-build-$v-configure.log" 2>&1 \
+       || { tail -30 "$WORK/bc5-build-$v-configure.log"; fail "$v emulator configure failed"; }
+     say "$v emulator: build kyty_emulator -j$JOBS"
+     cmake --build "$dir" --target kyty_emulator -j$JOBS
+@@ -226,6 +235,12 @@ fi
+ say "  bc5:     $BC5_HEAD ($(git -C "$BC5_SRC" log -1 --format=%s | cut -c1-70))"
+ say "  kytyplus: $(git -C "$KYTY_SRC" rev-parse HEAD) + $(grep -v '^#' "$BC5_SRC/$SERIES_REL" | grep . | tr '\n' ' ')(sha256 $PATCH_SHA..., tree diff $(kt hash "$KYTY_SRC"))"
+ say "  backend: $BACKEND_BUILD   emulator build: $EMU_BUILD"
++if [ "$BC5_BUILD_LEAN" = 1 ]; then
++  say "  lean backend: $BACKEND_BUILD_LEAN"
++  if [ "$BC5_BUILD_NORMAL" = 1 ]; then
++    say "  the two archives, object by object: $(bash "$BC5_SRC/tools/scripts/backend-kinds-check.sh" "$BACKEND_BUILD" "$BACKEND_BUILD_LEAN" | tail -1)"
++  fi
++fi
+ if [ "$BC5_BUILD_LEAN" = 1 ]; then
+   [ -x "$LEAN_BUILD/src/kyty_emulator" ] || fail "$LEAN_BUILD/src/kyty_emulator was not produced"
+   say "  lean:    $LEAN_BUILD/src/kyty_emulator ($(stat -c %y "$LEAN_BUILD/src/kyty_emulator" | cut -c1-19))"

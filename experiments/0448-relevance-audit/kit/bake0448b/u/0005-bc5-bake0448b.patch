@@ -1,0 +1,62 @@
+diff --git a/src/bc5/switch_defaults.hpp b/src/bc5/switch_defaults.hpp
+--- a/src/bc5/switch_defaults.hpp
++++ b/src/bc5/switch_defaults.hpp
+@@ -155,6 +155,7 @@
+     {"BC5_DIRECT_CHAIN_WRITERS", "1"}, // exp 0439 (cw439, F899): label writers registered in chained and called pieces
+     {"KYTY_BC5_AT9_DMC", "1"}, // exp 0439 (dm439, F892): ATRAC9 DMC configs (sync 0x30) through vgmstream
+     {"BC5_DIRECT_DCC_PRESENT", "2"}, // exp 0439 (dc439, F891): a DCC display surface decompressed in place at its flip, every title (11-23, the top session; =0 turns it off)
++    {"BC5_DIRECT_EAGER_GPU_WRITE", "unnamed"}, // exp 0448: a GPU-writable view the title gave no name is imported at its map (=0 off; =1 every GPU-writable view)
+     {nullptr, nullptr}};
+ 
+ // exp 0442 (tag tg442; D26, F896): the generic rows of the former title table, for EVERY title, with their values
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -2386,19 +2386,30 @@
+ // TODO(verify) the bit's meaning against a public source, the evidence is exp 0439 run n4's map log) is imported whole, as
+ // the eager names are: the GPU writes it from the map call on, the CPU may never (the third title's 3.4 GB view at
+ // 0x5000000000, fault records 20261121-113617/-114357). A by-data name (bd412) still wins.
+-static bool mw439_on() {
+-	static const bool v = [] {
+-		const char* e  = std::getenv("BC5_DIRECT_EAGER_GPU_WRITE");
+-		const bool  on = e != nullptr && e[0] == '1' && e[1] == 0;
++// exp 0448 (tag un448): 0 off, 1 every GPU-writable view (as before), 2 "unnamed": only a GPU-writable view the title
++// gave no name AND that covers at least one whole import chunk (mkun448.py). A smaller view, and a view that holds no
++// whole chunk, stays with the by-data import.
++static int mw439_mode() {
++	static const int v = [] {
++		const char* e = std::getenv("BC5_DIRECT_EAGER_GPU_WRITE");
++		const int   m = e == nullptr ? 0 : ((e[0] == '1' && e[1] == 0) ? 1 : (std::strcmp(e, "unnamed") == 0 ? 2 : 0));
+ #ifndef BC5_LEAN
+-		std::fprintf(stderr, "[bc5] exp 0439 (tag mw439): BC5_DIRECT_EAGER_GPU_WRITE=%d (1: GPU-writable direct views eager)\n", on ? 1 : 0);
++		std::fprintf(stderr, "[bc5] exp 0439 (tag mw439): BC5_DIRECT_EAGER_GPU_WRITE=%d (1: GPU-writable direct views eager; 2, the value unnamed: only those the title gave no name that cover at least one whole import chunk of %llu bytes, exp 0448)\n", m, static_cast<unsigned long long>(kDChunk));
+ #endif
+-		return on;
++		return m;
+ 	}();
+ 	return v;
+ }
+-static bool mw439_eager(int prot, const char* name) {
+-	return mw439_on() && (prot & 0x20) != 0 && !bd412_name(name);
++static bool mw439_unnamed(const char* name) { // no name, an empty one, or the host's fill-in for a map without a name
++	return name == nullptr || name[0] == 0 || std::strcmp(name, "anon") == 0;
++}
++static bool mw439_chunk(uint64_t off, uint64_t size) { // [off, off + size) of the direct file holds one whole import chunk
++	const uint64_t first = (off + kDChunk - 1) & ~(kDChunk - 1); // the first chunk boundary at or after the view's start
++	return first >= off && size >= kDChunk && first - off <= size - kDChunk;
++}
++static bool mw439_eager(int prot, const char* name, uint64_t off, uint64_t size) {
++	const int m = mw439_mode();
++	return m != 0 && (prot & 0x20) != 0 && !bd412_name(name) && (m == 1 || (mw439_unnamed(name) && mw439_chunk(off, size)));
+ }
+ 
+ static std::vector<DView> direct_views_build(const DState& S) {
+@@ -2406,7 +2417,7 @@
+ 	if (S.kind == 0) {
+ 		Libs::LibKernel::Memory::Bc5ForEachMappedRange(nullptr, &v, [](uint64_t start, uint64_t size, uint64_t offset, int type, int prot, const char* name, void* p) {
+ 			if (type == 0 && size != 0) {
+-				const bool gw = mw439_eager(prot, name); // exp 0439 (tag mw439)
++				const bool gw = mw439_eager(prot, name, offset, size); // exp 0439 (tag mw439); exp 0448: the view and its place
+ 				static_cast<std::vector<DView>*>(p)->push_back({start, size, offset, name != nullptr ? name : "", ls415_name_class(name, false) && !gw, ls415_name_class(name, true) || gw});
+ 			}
+ 		});

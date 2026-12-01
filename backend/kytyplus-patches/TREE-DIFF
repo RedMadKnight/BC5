@@ -1,5 +1,10 @@
 # <KytyPlus base commit> <first 8 hex of md5 of `git diff --no-color <base>` in the patched tree>
+# The shared builds' tree since 2026-12-01 16:28 (bake 0448d, experiment 0448: the display surface's state kept per flip
+# request, flips not deferred by default): the series below through 0006; before it 13f18d6e (bake 0448c, 13:24).
+# The shared builds' tree since 2026-12-01 13:24 (bake 0448c, experiment 0448: no title-specific word): 0001 + 0002 + 0003
+# with bake 0448a folded in (424e40ba, since 2026-11-29), + 0004 (bake 0448b, the third title on the shared build,
+# 56a5a2d3, 2026-12-01 11:06) + 0005 (bake 0448c). Before that line's change the lines below describe the older trees.
 # The shared builds' tree since bake 0448a (experiment 0448): the series below, regenerated with the bake folded in;
 # before it 5440a94c. A bake that changes a patch updates this line in the same commit;
 # tools/scripts/kytyplus-tree.sh check fails on any other tree.
-f266548 a3013b0f
+f266548 cdf9a787

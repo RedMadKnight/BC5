@@ -1,0 +1,89 @@
+diff --git a/backend/include/bc5/backend_kind.hpp b/backend/include/bc5/backend_kind.hpp
+new file mode 100644
+index 00000000..6932b241
+--- /dev/null
++++ b/backend/include/bc5/backend_kind.hpp
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#pragma once
++
++// The kind of the backend archive (experiment 0448). The archive is built twice: as it is, and with the
++// CMake option BC5_LEAN (the compile definition BC5_LEAN=1), where its diagnostics are compiled out. Once a
++// structure of a public header differs between the two (a result struct without its timing fields in
++// lean), an emulator built one way and linked against the archive built the other way would misread it
++// silently. So the archive defines exactly one of the two symbols below, the one whose NAME carries its
++// kind, and a host that includes this header refers to the one of its own kind through BC5_BACKEND_KIND:
++// a mismatch is then an undefined symbol at link time, not a wrong read at run time.
++//
++// The host and the archive agree when both were compiled with BC5_LEAN defined, or both without.
++
++extern "C" {
++extern const int bc5_backend_kind_normal;
++extern const int bc5_backend_kind_lean;
++}
++
++#ifdef BC5_LEAN
++#define BC5_BACKEND_KIND bc5_backend_kind_lean
++#else
++#define BC5_BACKEND_KIND bc5_backend_kind_normal
++#endif
++
++namespace bc5 {
++
++// "lean" or "normal": what the archive itself was built as (for the build's report line and the tests).
++const char* backend_kind() noexcept;
++
++} // namespace bc5
+diff --git a/backend/src/backend_kind.cpp b/backend/src/backend_kind.cpp
+new file mode 100644
+index 00000000..99f287d0
+--- /dev/null
++++ b/backend/src/backend_kind.cpp
+@@ -0,0 +1,24 @@
++// SPDX-License-Identifier: GPL-2.0-only
++// The one unit of the archive whose object differs between the normal and the lean build while nothing
++// else is guarded (experiment 0448, step (a)): see bc5/backend_kind.hpp.
++#include "bc5/backend_kind.hpp"
++
++extern "C" {
++#ifdef BC5_LEAN
++const int bc5_backend_kind_lean = 1;
++#else
++const int bc5_backend_kind_normal = 1;
++#endif
++}
++
++namespace bc5 {
++
++const char* backend_kind() noexcept {
++#ifdef BC5_LEAN
++    return "lean";
++#else
++    return "normal";
++#endif
++}
++
++} // namespace bc5
+diff --git a/backend/tests/backend_kind_test.cpp b/backend/tests/backend_kind_test.cpp
+new file mode 100644
+index 00000000..c44a04d5
+--- /dev/null
++++ b/backend/tests/backend_kind_test.cpp
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <catch2/catch_test_macros.hpp>
++
++#include <string_view>
++
++#include "bc5/backend_kind.hpp"
++
++// The test binary gets BC5_LEAN from the archive's PUBLIC definitions, so it is always of the archive's
++// kind: the reference below links, and the name agrees with the definition this unit was compiled with.
++TEST_CASE("the archive names its own kind", "[backend_kind]") {
++    REQUIRE(BC5_BACKEND_KIND == 1);
++#ifdef BC5_LEAN
++    REQUIRE(std::string_view(bc5::backend_kind()) == "lean");
++#else
++    REQUIRE(std::string_view(bc5::backend_kind()) == "normal");
++#endif
++}

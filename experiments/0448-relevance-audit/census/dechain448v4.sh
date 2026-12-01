@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# VERSION 4 (2026-11-29): the census writes its lines to its own file per run (BC5_0448_OUT=raw-de/de-<title>.census)
+# and no longer to the play log: in v3 the second title's log held census lines only for the first 72 s of 480, and
+# the 120-s summary was missing on two titles. The summary now comes every 100 s on the census's own clock; every
+# map call keeps its line to the end of the run; a third word, BC5_0448_REFS=1, adds the buffers a stage names by
+# stage (the compute-evidence count of DECL-RESULTS.md, section 6). The play logs are searched only as a fallback.
+# VERSION 3 (2026-11-29): v2 stopped at the build: exp 0439's script had no directory for an extra unit outside its
+# standard ones (src/loader). The chain now changes one line of its own COPY of that script (fixbox448.py: a mkdir -p
+# before the copy) and checks, after the build, that each extra unit was compiled from the private tree.
+# BC5 exp 0448 (tags de448, wt448): VERSION 2 of dechain448.sh: the same unit with the waits census (mkwt448.py,
+# BC5_0448_WAITS=1) applied on top and switched on in the same runs; the second title runs 480 s on its usual route.
+# Each run also gets raw-de/wt-<title>.txt (wtsum448.py) and wt-<title>.lines.zst. The rest is version 1:
+# BC5 exp 0448 (tag de448): the start-declarations census as one box-side unit: a private normal build of the shared
+# tree with mkde448.py, one normal run per title with BC5_0448_DECL=1, each run summed by desum448.py.
+# Nothing shared is written; everything is under ~/bc5-work/exp0448 (de, d/privde448, raw-de) and the runners' own run
+# directories. The census is in the normal build only (every line of it is under #ifndef BC5_LEAN) and is off unless
+# the word is set; nothing in it is keyed to a title. Steps:
+#   1. the inputs: the files exp 0439's build script builds, from the tree (the unit must be b479b513, the live tree,
+#      or 6c191c41, the tree after bake 0448a's swap), plus memory.cpp and runtimeLinker.cpp; mkde448.py applied to the
+#      four files it changes; exp 0439's box439b3.sh as an unchanged copy
+#   2. the build into d/privde448 (the script builds normal and lean; lean is not run). The only word gained:
+#      BC5_0448_DECL, in the normal build. E448_REUSE=1: no rebuild when the private directory holds this unit.
+#   3. the runs, normal build only, on stock, one per title: the first title's route, the third title in Performance
+#      and in Ray Tracing with the kit's stock words (180 s each), the second title's route from its NAS package
+#      (480 s, RT on as its save copy has it). DE448_TITLES (default "first third-p third-r second") picks them.
+#   4. per run: the "[de448]" lines of its play log kept as raw-de/de-<title>.lines.zst and summed into
+#      raw-de/de-<title>.txt. What leaves the box in them: names of imported system functions, names the title gives
+#      its memory ranges, sizes, counts and flag words; no code bytes, no disassembly.
+# A GPU kernel line ends the unit (R55). No fps is read from this build. The 80 GB floor is checked once, at the
+# start, for the build; the second title's run from the NAS is last and is not held to it (DE448_NOFLOOR=1 skips the
+# check when the unit starts inside a NAS series).
+# Run: systemd-run --user --unit=x448de --collect -p RuntimeMaxSec=6000 --working-directory=$HOME/bc5-work/exp0448 \
+#        --setenv=BASE_PINS="<the shared state now, as the shared function of box439b3.sh prints it>" \
+#        bash $HOME/bc5-work/exp0448/dechain448v4.sh
+# Note for editing: no apostrophe inside a ${...} word.
+set -u
+export LC_ALL=C LANGUAGE=C
+X=$HOME/bc5-work/exp0448; D=$X/de; E=$X/d/privde448; R=$X/raw-de; X39=$HOME/bc5-work/exp0439; K=$X39/k439; B39=$X39/bake
+TREE=$HOME/src/KytyPlus; BT=$HOME/bc5-work/d19/export/backend; L=$HOME/bc5-work/BOX-LOCK; CAP=$HOME/bc5-data/captures; FAULTS=$CAP/faults
+REUSE=${E448_REUSE:-0}
+[ "$REUSE" = 1 ] || : "${BASE_PINS:?the shared state now (the shared function of box439b3.sh prints it)}"
+say() { echo "dechain448v4: $(date '+%F %T') $*"; }
+stop() { say "STOP: $*"; exit 1; }
+m8() { md5sum < "$1" | cut -c1-8; }
+gk() { journalctl -k -b --no-pager | grep -ciE "amdgpu.*(ring .* timeout|GPU reset|page fault|PROTECTION_FAULT)"; }
+nf() { ls -1 "$FAULTS" 2> /dev/null | wc -l; }
+declare -F say stop m8 gk nf > /dev/null || { echo "dechain448v4.sh: its own functions are not defined: refused"; exit 1; }
+mkdir -p "$R" "$D" || exit 1
+cd "$X" || exit 1
+exec 9> "$X/unit-de.lock" || exit 1
+flock -n 9 || stop "another copy holds $X/unit-de.lock"
+trap 'grep -qE "za114|zs114" "$L" 2> /dev/null && : > "$L"' EXIT
+trap 'exit 1' TERM INT
+# ---- refusals ----
+for f in mkde448.py desum448.py mkwt448.py wtsum448.py fixbox448.py; do [ -f "$X/$f" ] || stop "$f is not in $X"; done
+[ "$(cat /sys/module/amdgpu/parameters/compute_pin 2> /dev/null)" = 1 ] && stop "the pinned module is loaded: this unit is for stock"
+[ "$(gk)" = 0 ] || stop "GPU kernel lines on this boot already (R55)"
+[ -s "$L" ] && stop "the box lock is held: $(head -c 160 "$L")"
+OTHERS=$(systemctl --user list-units --no-legend --plain --state=active "x448*" "x439*" "bc5-za-*" "bc5-zs-*" 2> /dev/null | awk '{print $1}' | grep -v "^x448de\." | tr "\n" " ")
+[ -z "${OTHERS// /}" ] || stop "other units are active: $OTHERS"
+pgrep -x kyty_emulator > /dev/null && stop "an emulator runs"
+FREE=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc 0-9)
+[ "${DE448_NOFLOOR:-0}" = 1 ] || [ "${FREE:-0}" -ge 80 ] || stop "$FREE GB free, under 80 (DE448_NOFLOOR=1 inside a NAS series)"
+TITLES=${DE448_TITLES:-first third-p third-r second}
+T3DIR=$(cat "$X39/t3-game-dir.txt" 2> /dev/null)
+case " $TITLES " in *" third-"*) [ -d "$T3DIR" ] || stop "no third-title directory" ;; esac
+T3W=${E448_T3W-$(sed -n 's/^T3W="\(.*\)"$/\1/p' "$B39/cknb439.sh" 2> /dev/null)}
+say "start: boot $(journalctl --list-boots --no-pager | tail -1 | awk '{print $2}' | cut -c1-8), stock, reuse $REUSE, $FREE GB free, titles: $TITLES"
+# ---- 1. the inputs ----
+[ -f "$TREE/src/bc5/replay_rule.hpp" ] && stop "the tree has replay_rule.hpp: not the shared tree"
+U0=$(m8 "$TREE/src/libs/bc5LleAgc.cpp")
+[ "$U0" = b479b513 ] || [ "$U0" = 6c191c41 ] || stop "the tree unit is $U0: neither b479b513 nor 6c191c41"
+[ -f "$X39/d2/box439b3.sh" ] && [ -f "$X39/d2/build0438.py" ] || stop "box439b3.sh or build0438.py of exp 0439 is not in $X39/d2"
+rm -rf "$D/new" "$D/be"; mkdir -p "$D/new" "$D/be/src" "$D/be/include/bc5" || stop mkdir
+for f in src/libs/bc5LleAgc.cpp src/libs/ajm.cpp src/libs/ajm/atrac9_decoder.h src/graphics/presentation/videoOut.cpp src/graphics/presentation/window/window.cpp \
+         src/main.cpp src/kernel/pthread.cpp src/libs/libAmpr.cpp src/bc5/switch_defaults.hpp src/bc5/dc0439.hpp src/bc5/cw0439.hpp src/bc5/fp0439.hpp src/bc5/dm0439.hpp \
+         src/kernel/memory.cpp src/loader/runtimeLinker.cpp; do
+    cp "$TREE/$f" "$D/new/" || stop "copy $f"
+done
+for f in src/direct.cpp src/full_state.cpp src/policy.cpp src/state_stack.cpp include/bc5/ib_chain.hpp include/bc5/ds0439.hpp include/bc5/direct.hpp include/bc5/post_rule.hpp; do
+    [ -f "$BT/$f" ] && { mkdir -p "$D/be/$(dirname "$f")"; cp "$BT/$f" "$D/be/$f" || stop "copy $f"; }
+done
+M0="$(m8 "$D/new/memory.cpp") $(m8 "$D/new/runtimeLinker.cpp") $(m8 "$D/new/videoOut.cpp")"
+python3 -I "$X/mkde448.py" "$D/new" > "$R/de-prep.out" 2>&1 || { cat "$R/de-prep.out"; stop "mkde448.py"; }
+[ "$(grep -c '^mkde448: ' "$R/de-prep.out")" = 4 ] || { cat "$R/de-prep.out"; stop "mkde448.py did not report its four files"; }
+UDE=$(m8 "$D/new/bc5LleAgc.cpp")
+python3 -I "$X/mkwt448.py" "$D/new" >> "$R/de-prep.out" 2>&1 || { cat "$R/de-prep.out"; stop "mkwt448.py"; }
+[ "$(grep -c '^mkwt448: ' "$R/de-prep.out")" = 1 ] || { cat "$R/de-prep.out"; stop "mkwt448.py did not report"; }
+cp "$X39/d2/box439b3.sh" "$D/boxde448.sh" && cp "$X39/d2/build0438.py" "$D/" || stop "copy the build script"
+python3 -I "$X/fixbox448.py" "$D/boxde448.sh" >> "$R/de-prep.out" 2>&1 || { tail -3 "$R/de-prep.out"; stop "fixbox448.py"; }
+[ "$(diff "$X39/d2/box439b3.sh" "$D/boxde448.sh" | grep -c "^>")" = 1 ] && bash -n "$D/boxde448.sh" || stop "the copy of the build script differs from the original in more than one line"
+say "prep: unit $U0 -> $UDE (expected 58e4b44d from b479b513, 825cf426 from 6c191c41) -> $(m8 "$D/new/bc5LleAgc.cpp") with the waits census (expected 08e5009e, 06c44a77); memory, linker, video out $M0 -> $(m8 "$D/new/memory.cpp") $(m8 "$D/new/runtimeLinker.cpp") $(m8 "$D/new/videoOut.cpp") (expected d0bec1ed e7041a57 af34bd83 from the live tree)"
+NEW_PINS=$(cd "$D/new" && for f in *; do printf '%s=%s ' "$f" "$(m8 "$f")"; done)
+BE_PINS=$(cd "$D/be" && find . -type f | sed 's#^\./##' | sort | while read -r f; do printf '%s=%s ' "$f" "$(m8 "$f")"; done)
+PN=$E/normal/kyty_emulator; PL=$E/lean/kyty_emulator
+# ---- 2. the build, or an existing build of the same unit ----
+if [ "$REUSE" = 1 ] && [ -x "$PN" ] && [ "$(m8 "$E/src/kyty/src/libs/bc5LleAgc.cpp")" = "$(m8 "$D/new/bc5LleAgc.cpp")" ] \
+    && [ "$(m8 "$E/src/kyty/src/kernel/memory.cpp")" = "$(m8 "$D/new/memory.cpp")" ]; then
+    say "build: reused (normal $(m8 "$PN"))"
+else
+    : "${BASE_PINS:?the shared state now (the shared function of box439b3.sh prints it)}"
+    ( cd "$D" && BASE_PINS="$BASE_PINS" NEW_PINS="$NEW_PINS" BE_PINS="$BE_PINS" B2_HOST=1 EXTRA_GAINED="BC5_0448_DECL BC5_0448_WAITS BC5_0448_REFS BC5_0448_OUT" \
+        EXTRA_KY="src/kernel/memory.cpp src/loader/runtimeLinker.cpp" \
+        UNITS_BE="src/direct.cpp src/full_state.cpp src/policy.cpp src/state_stack.cpp" E_DIR="$E" bash "$D/boxde448.sh" ) > "$R/de-build.out" 2>&1 \
+        || { grep -a 'STOP\|error:' "$R/de-build.out" | head -12; stop "build: $R/de-build.out"; }
+    grep -a 'words \|^private\|shared after' "$R/de-build.out" | cut -c1-400
+    grep -aq 'shared after: .*unchanged' "$R/de-build.out" || stop "the shared state changed during the build"
+    [ -x "$PN" ] || stop "no private normal binary in $E"
+    for u in src/kernel/memory.cpp src/loader/runtimeLinker.cpp; do # each extra unit: in the private tree as patched, and compiled from there
+        [ "$(m8 "$E/src/kyty/$u")" = "$(m8 "$D/new/$(basename "$u")")" ] || stop "$u in the private tree is not the patched file"
+        for v in normal lean; do [ -s "$E/$v/obj/$(echo "$u" | sed "s#/#__#g").o" ] || stop "$u: no private object in the $v build (build0438.py names it obj/<path with __>.o)"; done
+    done
+fi
+say "build: normal $(m8 "$PN"), lean $(m8 "$PL" 2> /dev/null) (not run; it must hold no census word: $(strings -a "$PL" 2> /dev/null | grep -cF -e BC5_0448_DECL -e BC5_0448_WAITS -e '[de448]' -e '[wt448]') found; the words and the line prefixes only: the private directory's name is in the debug paths)"
+[ "$(strings -a "$PN" | grep -c 'BC5_0448_DECL')" -ge 1 ] && [ "$(strings -a "$PN" | grep -c 'BC5_0448_WAITS')" -ge 1 ] || stop "the normal binary does not hold both census words"
+# ---- 3 and 4. the runs and their sums ----
+LASTMIN=""
+own_minute() { while [ "$(date +%H%M)" = "$LASTMIN" ]; do sleep 2; done; LASTMIN=$(date +%H%M); } # the runners name a run by the minute
+STAMP=$D/run.stamp
+run() { # <title> <command ...>
+    local t=$1 f0 g0 out p c; shift
+    out=$R/de-run-$t.out
+    own_minute; f0=$(nf); g0=$(gk); : > "$STAMP"; rm -f "$R/de-$t.census"; sleep 1
+    "$@" > "$out" 2>&1
+    say "run $t: $(grep -a "^== " "$out" | head -1 | cut -c1-140); faults $f0 -> $(nf); GPU lines $g0 -> $(gk)"
+    p=""
+    [ -s "$R/de-$t.census" ] && p=$R/de-$t.census # the census's own file; the logs below only if it is not there
+    [ -n "$p" ] || say "run $t: NO CENSUS FILE $R/de-$t.census: looking in the play logs (v3's way)"
+    [ -n "$p" ] || for c in "$HOME/bc5-work/play-last.log" $(ls -t "$X39"/zs114/runs/zs-*/play-pkg.log 2> /dev/null | head -1) $(ls -t "$X39"/runs/*/play.log 2> /dev/null | head -1) "$out"; do
+        [ -f "$c" ] && [ "$c" -nt "$STAMP" ] && grep -aq -m1 '\[de448\]' "$c" && { p=$c; break; }
+    done
+    if [ -z "$p" ]; then echo "== de448 $t: NO LOG WITH CENSUS LINES newer than the run start" | tee "$R/de-$t.txt"
+    else
+        grep -a '\[wt448\]' "$p" | zstd -q -f -o "$R/wt-$t.lines.zst"
+        zstdcat "$R/wt-$t.lines.zst" | python3 -I "$X/wtsum448.py" "$t (normal $(m8 "$PN"))" > "$R/wt-$t.txt" 2>&1
+        say "waits $t: $(head -1 "$R/wt-$t.txt" | cut -c1-120); $(grep -c 'GIVEN UP\|CYCLE\|NO writer' "$R/wt-$t.txt") lines naming a give-up, a cycle or a missing writer"
+        grep -a '\[de448\]' "$p" | zstd -q -f -o "$R/de-$t.lines.zst"
+        zstdcat "$R/de-$t.lines.zst" | python3 -I "$X/desum448.py" "$t (normal $(m8 "$PN"), $(basename "$(dirname "$p")")/$(basename "$p"))" > "$R/de-$t.txt" 2>&1
+        say "sum $t: $(head -1 "$R/de-$t.txt" | cut -c1-160); $(grep -c . "$R/de-$t.txt") lines in $R/de-$t.txt"
+        grep -a 'declared GPU-writable\|ABSENT\|the cap of' "$R/de-$t.txt" | cut -c1-300
+    fi
+    grep -a "^== " "$out" | grep -qv "exit 0" && echo "   NOTE: a run line without exit 0: $(grep -a "^== " "$out" | grep -v "exit 0" | head -1 | cut -c1-100)" | tee -a "$R/de-$t.txt"
+    [ "$(gk)" = 0 ] || stop "a GPU kernel line after $t (R55)"
+}
+w="BC5_0448_DECL=1 BC5_0448_WAITS=1 BC5_0448_REFS=1"
+for t in $TITLES; do
+    case $t in
+        first) run "$t" env ZA_EXTRA="$w BC5_0448_OUT=$R/de-$t.census" ZA_SL_SRC="$PL" ZA_SN_SRC="$PN" ZA_PL_SRC="$PL" ZA_PN_SRC="$PN" ZA_ON_WORDS="" bash "$K/za114.sh" de448 "NW" ;;
+        second) run "$t" env ZS_EXTRA="$w BC5_0448_OUT=$R/de-$t.census" ZS_SL_SRC="$PL" ZS_SN_SRC="$PN" ZS_PL_SRC="$PL" ZS_PN_SRC="$PN" ZS_ON_WORDS="" ZS_SECS=480 ZS_KEY_AT=70 ZS_LIST_WAIT=50000 ZS_N=4 ZS_FROM=260 \
+                    bash "$K/zs114.sh" de448 NW ;;
+        third-p | third-q | third-r) m=${t#third-}
+            run "$t" env ZA_EXTRA="$w BC5_0448_OUT=$R/de-$t.census" ZA_NOKEYS=1 ZA_SECS=180 ZA_GAME_DIR="$T3DIR" ZA_SAVE_SRC="$HOME/bc5-data/saves/fn439-mode-$m/$(basename "$T3DIR")" \
+                    ZA_SL_SRC="$PL" ZA_SN_SRC="$PN" ZA_PL_SRC="$PL" ZA_PN_SRC="$PN" ZA_ON_WORDS="$T3W" bash "$K/za114.sh" de448 "NW" ;;
+        *) stop "unknown title $t" ;;
+    esac
+done
+say "end; GPU lines $(gk); the sums are $R/de-<title>.txt and $R/wt-<title>.txt, the raw census lines $R/de-<title>.lines.zst and wt-<title>.lines.zst"

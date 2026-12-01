@@ -1,0 +1,15 @@
+diff --git a/backend/src/direct.cpp b/backend/src/direct.cpp
+index c9fb0a4..146e4fc 100644
+--- a/backend/src/direct.cpp
++++ b/backend/src/direct.cpp
+@@ -671,10 +671,6 @@ std::unique_ptr<Device> Device::open(const std::string &node, const OpenOptions
+     if (const char *e = std::getenv("BC5_DIRECT_0442_SNAP_GROW"); e != nullptr && std::strcmp(e, "0") == 0)
+         d->impl_->snap_grow = false; // experiment 0442 bake 1c (D28)
+     d->impl_->env_product = indirect_check::parse_product(std::getenv("BC5_DIRECT_GPU_CHECK_PRODUCT"), d->impl_->product);
+-    if (const char *e = std::getenv("BC5_DIRECT_IB_MAX_DW"); e != nullptr && *e != 0) { // experiment 0349
+-        const std::size_t v = static_cast<std::size_t>(std::strtoull(e, nullptr, 0));
+-        if (v >= 64 && v <= ib_split::kKernelMaxDwords) d->impl_->ib_max_dw = v;
+-    }
+     std::fprintf(stderr, "bc5-direct: experiment 0349: a job's IB over %zu dwords is cut at aligned packet boundaries outside COND_EXEC ranges into up to %zu IBs of one submit (the kernel takes at most 0xfffff dwords per IB)\n",
+                  d->impl_->ib_max_dw, ib_split::kMaxPieces);
+     if (d->impl_->env_shadow || d->impl_->env_product)
