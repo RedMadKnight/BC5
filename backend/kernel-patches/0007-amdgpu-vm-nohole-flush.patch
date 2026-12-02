@@ -1,0 +1,215 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: bc5_vm_nohole=2 flushes the VM's VMIDs after a covered REPLACE (BC5 0007)
+
+On top of 0006. bc5_vm_nohole=2 behaves as 1, and in addition, once the page-
+table update that overwrote a REPLACE's covered PTEs has signalled, a work item
+(system_unbound_wq) invalidates the GFX hub TLB of every VMID the VM holds at
+that moment, through amdgpu_gmc_flush_gpu_tlb by VMID (a PASID flush does not
+reach a graphics VM's VMIDs on GFX10: BC5 0005). For a graphics VM the stock
+update only raises tlb_seq, which a later job's preamble flushes; a job already
+running would keep the old translation of the replaced range. The work waits
+only for that update's fence (a page-table job whose dependencies are the new
+BO's moves) and for the KIQ register write and its ack; flushes are coalesced
+(one pending fence per VM, the newest). 1 is unchanged from 0006, 0 is stock.
+Two read-only counters: bc5_vm_nohole_holds (old BOs held now) and
+bc5_vm_nohole_flushes. BC5 exp 0443 section 33.15.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 1c2ad75..81fca38 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -981,8 +981,15 @@ module_param_named(compute_pin, amdgpu_compute_pin, int, 0444);
+  * it. Unmaps, CLEAR and BO frees keep the stock path. 0 (default) is stock.
+  * Writable at run time: it is read once per REPLACE ioctl, and nothing it sets
+  * outlives that ioctl.
+- */
+-MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on)");
++ * BC5 0007: 2 = as 1, and after the update that overwrote the covered PTEs has
++ * landed, a work item invalidates the GFX hub TLB of every VMID the VM holds at
++ * that moment (amdgpu_gmc_flush_gpu_tlb, by VMID: a PASID flush does not reach a
++ * graphics VM's VMIDs on GFX10). Without it a job already running keeps the old
++ * translation of the replaced range until a later job of the VM flushes its VMID.
++ * Read-only counters: bc5_vm_nohole_holds (old BOs held now), bc5_vm_nohole_flushes
++ * (TLB flushes done by 2).
++ */
++MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006/0007: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on, 2 = on + immediate TLB flush of the VM's VMIDs)");
+ module_param_named(bc5_vm_nohole, amdgpu_bc5_vm_nohole, int, 0644);
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index 655c51a..f73f95e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -1004,9 +1004,15 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 		break;
+ 	case AMDGPU_VA_OP_REPLACE:
+ 		/* BC5 0006: only where the update below runs in this ioctl */
+-		fpriv->vm.bc5_nohole_armed = amdgpu_bc5_vm_nohole == 1 &&
+-			!fpriv->vm.is_compute_context && !adev->debug_vm &&
+-			!(args->flags & AMDGPU_VM_DELAY_UPDATE);
++		{
++			const int mode = READ_ONCE(amdgpu_bc5_vm_nohole);
++
++			fpriv->vm.bc5_nohole_armed = (mode == 1 || mode == 2) &&
++				!fpriv->vm.is_compute_context && !adev->debug_vm &&
++				!(args->flags & AMDGPU_VM_DELAY_UPDATE);
++			/* BC5 0007: kept until the update below ran */
++			fpriv->vm.bc5_flush_armed = fpriv->vm.bc5_nohole_armed && mode == 2;
++		}
+ 		r = amdgpu_vm_bo_replace_map(adev, bo_va, args->va_address,
+ 					     args->offset_in_bo, args->map_size,
+ 					     args->flags);
+@@ -1046,6 +1052,7 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 	}
+ 	/* BC5 0006: nothing may stay covered once the ioctl ends */
+ 	amdgpu_vm_bc5_covered_abort(adev, &fpriv->vm);
++	fpriv->vm.bc5_flush_armed = false;
+ 
+ error:
+ 	dma_fence_chain_free(timeline_chain);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 0609f28..27d0554 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -29,6 +29,8 @@
+ #include <linux/dma-fence-array.h>
+ #include <linux/dma-fence-unwrap.h>
+ #include <linux/workqueue.h>
++#include <linux/moduleparam.h>
++#include <linux/sysfs.h>
+ #include <linux/interval_tree_generic.h>
+ #include <linux/idr.h>
+ #include <linux/dma-buf.h>
+@@ -2076,13 +2078,77 @@ struct amdgpu_vm_bc5_hold {
+ 	struct amdgpu_bo	*bo;
+ };
+ 
++/* BC5 0007: read-only counters */
++static atomic_long_t amdgpu_bc5_holds = ATOMIC_LONG_INIT(0);
++static atomic_long_t amdgpu_bc5_flushes = ATOMIC_LONG_INIT(0);
++
++static int amdgpu_bc5_counter_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%ld\n", atomic_long_read((atomic_long_t *)kp->arg));
++}
++
++static const struct kernel_param_ops amdgpu_bc5_counter_ops = {
++	.get = amdgpu_bc5_counter_get,
++};
++module_param_cb(bc5_vm_nohole_holds, &amdgpu_bc5_counter_ops, &amdgpu_bc5_holds, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_holds, "BC5 0007: old BOs held by covered REPLACEs now (read-only)");
++module_param_cb(bc5_vm_nohole_flushes, &amdgpu_bc5_counter_ops, &amdgpu_bc5_flushes, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_flushes, "BC5 0007: TLB flushes done for bc5_vm_nohole=2 (read-only)");
++
+ static void amdgpu_vm_bc5_hold_free(struct amdgpu_vm_bc5_hold *h)
+ {
++	if (h->fence)
++		atomic_long_dec(&amdgpu_bc5_holds);
+ 	amdgpu_bo_unref(&h->bo);
+ 	dma_fence_put(h->fence);
+ 	kfree(h);
+ }
+ 
++/*
++ * BC5 0007: flush the GFX hub TLB of every VMID the VM holds, once the newest
++ * covering update has landed. Waits only for that page-table job (its own
++ * dependencies are the new BO's moves) and for the KIQ's register write + ack.
++ */
++static void amdgpu_vm_bc5_flush_work(struct work_struct *work)
++{
++	struct amdgpu_vm *vm = container_of(work, struct amdgpu_vm, bc5_flush_work);
++	struct amdgpu_device *adev = amdgpu_ttm_adev(vm->root.bo->tbo.bdev);
++	struct amdgpu_vmid_mgr *id_mgr = &adev->vm_manager.id_mgr[AMDGPU_GFXHUB(0)];
++	struct dma_fence *f;
++	unsigned int j;
++
++	spin_lock(&vm->bc5_flush_lock);
++	f = vm->bc5_flush_fence;
++	vm->bc5_flush_fence = NULL;
++	spin_unlock(&vm->bc5_flush_lock);
++	if (!f)
++		return;
++	dma_fence_wait(f, false);
++	dma_fence_put(f);
++
++	mutex_lock(&id_mgr->lock);
++	for (j = 1; j < id_mgr->num_ids; ++j) {
++		if (id_mgr->ids[j].owner != vm->immediate.fence_context)
++			continue;
++		amdgpu_gmc_flush_gpu_tlb(adev, j, AMDGPU_GFXHUB(0), 0);
++		atomic_long_inc(&amdgpu_bc5_flushes);
++	}
++	mutex_unlock(&id_mgr->lock);
++}
++
++static void amdgpu_vm_bc5_flush_after(struct amdgpu_vm *vm, struct dma_fence *update)
++{
++	struct dma_fence *old;
++
++	spin_lock(&vm->bc5_flush_lock);
++	old = vm->bc5_flush_fence;
++	vm->bc5_flush_fence = dma_fence_get(update);
++	spin_unlock(&vm->bc5_flush_lock);
++	/* page-table updates land in order (one entity): the newest covers the older */
++	dma_fence_put(old);
++	queue_work(system_unbound_wq, &vm->bc5_flush_work);
++}
++
+ static void amdgpu_vm_bc5_hold_work(struct work_struct *work)
+ {
+ 	amdgpu_vm_bc5_hold_free(container_of(work, struct amdgpu_vm_bc5_hold, work));
+@@ -2144,6 +2210,7 @@ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+ 		list_del(&mapping->list);
+ 		mapping->bc5_hold = NULL;
+ 		h->fence = dma_fence_get(keep);
++		atomic_long_inc(&amdgpu_bc5_holds);
+ 		INIT_WORK(&h->work, amdgpu_vm_bc5_hold_work);
+ 		if (dma_fence_add_callback(h->fence, &h->cb,
+ 					   amdgpu_vm_bc5_hold_cb))
+@@ -2151,6 +2218,9 @@ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+ 		amdgpu_vm_free_mapping(adev, vm, mapping, keep);
+ 	}
+ 	dma_fence_put(keep);
++
++	if (vm->bc5_flush_armed)
++		amdgpu_vm_bc5_flush_after(vm, update);
+ }
+ 
+ /**
+@@ -2758,6 +2828,9 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	amdgpu_vm_bo_status_init(&vm->individual);
+ 	INIT_LIST_HEAD(&vm->freed);
+ 	INIT_LIST_HEAD(&vm->bc5_covered);
++	spin_lock_init(&vm->bc5_flush_lock);
++	vm->bc5_flush_fence = NULL;
++	INIT_WORK(&vm->bc5_flush_work, amdgpu_vm_bc5_flush_work);
+ 	INIT_KFIFO(vm->faults);
+ 	spin_lock_init(&vm->stats_lock);
+ 
+@@ -2938,6 +3011,9 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+ 
+ 	WARN_ON(!list_empty(&vm->bc5_covered));
+ 	amdgpu_vm_bc5_covered_abort(adev, vm);
++	cancel_work_sync(&vm->bc5_flush_work);
++	dma_fence_put(vm->bc5_flush_fence);
++	vm->bc5_flush_fence = NULL;
+ 
+ 	list_for_each_entry_safe(mapping, tmp, &vm->freed, list) {
+ 		if (mapping->flags & AMDGPU_VM_PAGE_PRT && prt_fini_needed) {
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index 0ca0021..b0e3c02 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -397,6 +397,12 @@ struct amdgpu_vm {
+ 	struct list_head	bc5_covered;
+ 	/* BC5 0006: set by the VA ioctl around a REPLACE that may use bc5_covered */
+ 	bool			bc5_nohole_armed;
++	/* BC5 0007: set by the VA ioctl for bc5_vm_nohole=2, until its update ran */
++	bool			bc5_flush_armed;
++	/* BC5 0007: the newest covering update to flush after; work flushes it */
++	spinlock_t		bc5_flush_lock;
++	struct dma_fence	*bc5_flush_fence;
++	struct work_struct	bc5_flush_work;
+ 
+ 	/* contains the page directory */
+ 	struct amdgpu_vm_bo_base     root;

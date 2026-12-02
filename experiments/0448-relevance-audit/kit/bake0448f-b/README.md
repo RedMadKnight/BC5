@@ -1,0 +1,86 @@
+# bake 0448f (b): the faithful form, built part by part on 0448f (a) (kit/PLAN-0448F-FAITHFUL.md)
+
+- `mkf12.py <unit>`: parts 1 (tag uf448, one path for lean and normal) and 2 (tag wd448, no watchdog). Base: the (a) unit
+  `2d2e28cb` (patch `7b5cf4df`); result unit `64d490a6`.
+- `check/`: the checks every step passes, for BOTH builds:
+  - `pp.py <unit> <out> KYTY_BC5_DIRECT [BC5_LEAN]`: keeps only the lines that build sees;
+  - `depth.py <out>`: brace depth 0 at the end, no definition at column 0 inside a body (it finds the 0448f (a) lean
+    bug of 00:00 at its two lines);
+  - `dups2.py <out>`: no name defined twice.
+
+Parts 1 and 2 pass all three for normal and lean.
+- `mkf34.py <unit>` (after mkf12.py): parts 3 (tag ex448, the exit: the gate, every submit and every job completes, no
+  bound of ours, a job the GPU does not finish is the fault record; `BC5_0448_EXIT_LADDER=1` the stand-in for one A/B) and 4
+  (tag pr448, the present waits for the decompress job's completion behind its fence, no 2 s bound;
+  `BC5_0448_PRESENT_POLL=1` the stand-in for one A/B). Result unit `fbdfc215`; both builds pass the three checks.
+  Not changed here: a failed decompress still presents the surface compressed with a line (the audit asks for a fault
+  record; a failed GPU job already ends in one through the completion thread when its fence times out).
+- `PART7-CLASSES.md`: the 57 code tags the new lean build compiles and the shared one does not, classed B (behaviour),
+  M (behaviour with diagnostics inside), S (a stand-in a later part rewrites), R (a refuted or off-by-default switch), D
+  (diagnostic), with unit line ranges (a sub-agent's reading, 2026-12-02; `check/leantags.py` makes the list).
+- `mkf7a.py <unit>` (after mkf34.py): part 7, slice a (tag ln448): out of lean with their code: the acb record a109 (a global
+  mutex per acb submit, fence, doorbell move and replay), the CPU-write ring cw107 (its call stays, empty in lean),
+  ro112's address lists and their mutex, ts113's kind, the backend counter declarations, the refuted SOFT_HOLD arm.
+  The normal build is unchanged (its preprocessed text identical); both builds pass the checks. Result unit `6d4a26b5`.
+  Left for slice b: the dt439 cluster (dead in lean: its words are read through `BC5_DIAG_ENV`, which is null in lean),
+  fo439, sr439b/c, bl439, the R switches (with the four kept lines they touch), and the one-line start messages.
+- Part 6 (the EOP flip's completion off the title's thread), read 2026-12-02 on the (a) unit: with the ten-ring module's
+  defaults (`BC5_0439_EOP_FLIP=1`, `BC5_DIRECT_FLIP_DEFER=1`) that is already so. `ef_run_due` on the title's thread
+  flushes the chain, submits the decompress job without waiting for it (part 4 waits behind its fence) and posts the
+  flip; the drain is skipped under the deferral, `VideoOutSubmitFlip` runs on the posting thread and the copy wait,
+  which clears the pending and marker counts, is its own thread. No code change, no switch; the 07:16 FL_CATCH run is
+  the evidence that no served wait waited for work still due on its own thread (every bound hit had the flip pending
+  elsewhere). On the stock module (no EOP flip) the old flip path stays as it is.
+- `mkf5a.py <unit>` (after mkf7a.py): part 5a (tag fl448). A CPU-served flip-label wait (top level and in pieces) for a
+  buffer whose flip marker is in the stream waits until that flip is done, with no 100 ms bound; the 07:16 run's 25
+  forced clears were all this case. A flip requested whose marker is not yet in the stream keeps the bounded wait, and
+  so does the stock module. `BC5_0448_FLIP_LABEL_BOUND=1` is the stand-in (the bound everywhere) for one A/B; it leaves
+  after acceptance. Result unit `f91c2db4`; both builds pass the three checks.
+- `mkf7b.py <unit>` (after mkf5a.py): part 7, slice b (tag ln448), text-anchored. Out of BOTH builds (R switches):
+  `BC5_0439_PROMOTE` (pm439), `BC5_0439_LABEL_UC` (uc439), `BC5_0439_DT_DEPTH`/`DT_IMAGES`/`DT_STRICT` (dt412's level-2
+  walk back to its baseline form, `take(a2, bytes2, 2, k)`), `BC5_0439_REL_MEM` (rm439, the top's yes of 12-02: off in
+  what he saw, off everywhere; its pair in the pinned table goes) with `BC5_0439_REL_POL` (rp107) in the same block,
+  `BC5_0439_NO_MERGE` (nm439, whose line printed in lean), `BC5_0439_REPLAY_OBSERVE` (ro110). Out of LEAN with their
+  code: the whole host part of dt412 and exp 0439's extras on it (compiled and unreachable in lean; an empty
+  `dt412_pass` is left), the fo439 flip-order record and its calls (with the diagnosis-only resubmit of the decompress),
+  sr439b/sr439c's calls and stubs, bl439's `ncomp` count and `SOFT_LINES` word (lean keeps the constant 2000). Kept in
+  lean: `bc5_sr439b_pad`, an empty function, because `src/libs/controller.cpp` calls it in every build. Result unit
+  `c347dfc1`; both builds pass the three checks, and no lean static is left unused that was not before (three fewer).
+  Lean lines that are not blank after preprocessing: 19,103 before, 17,911 after; normal 23,562 before, 23,176 after.
+  Left for slice c: xh439/xi439/xc439 (XQ_HOST, about 600 lines and two calls in the flip), ph439 and pw439 (the
+  backend's mode-3 hook to check first), k6439, uc439's backend half (`Device::uc_counts`), xw439's marks, fl439/ew439's
+  diagnostic lines, the start-up lines of kept behaviour.
+- `mkf7c.py <unit>` (after mkf7b.py): part 7, slice c (tag ln448). Out of BOTH builds: `BC5_0439_XQ_HOST` (xh439 with
+  xi439's counting and xc439's `XH_CALLS`; the flip's and `SubmitEopFlip`'s calls go with it), the host half of
+  `PIECE_WAITS=3` (pw439's `extern "C"` hook, which the backend declares weak, and ph439's dcb hold), `BC5_0439_K1R_FORCED`
+  (k6439's split; its fault-record line stays), `BC5_0439_PL_FORCE` (pl439's stock proof). Out of LEAN: fl439's catcher
+  (`FL_CATCH`: ring, counters, notes; its two words stay, silent), the new tags' counters (ro112, ts111, xq439, pl439,
+  xw439, dca439, dp113) and start-up lines, the unused xq439 helpers, ew439/ew2439 declarations. Kept in lean: error and
+  fault lines, tr448f's one start line naming the module and layout, the fault record's contents (run only at a
+  fault), the exit ladder's lines (an A/B stand-in). Result unit `d4aef734` (`8cc9c6db` before the B1 round-1 fix); both builds pass the checks and `check/undecl.py`; the
+  lean has two unused statics (both from before the bake), the normal five (as before). Lean lines not blank after
+  preprocessing: 17,911 before the slice, 17,347 after; normal 23,176 before, 22,408 after. `stderr` lines left in lean:
+  27, every one either an error, a fault, the module line or older than exp 0439.
+- `mkf6b.py <unit>` (after mkf7c.py; the top's decisions of 12-02 08:05 after B2's first F run, two compute ring
+  timeouts at about 70 s and exit 137 with no fault record; reading in the notes, B2-reading.txt):
+  - **The cycle** (part 6's note above was wrong where it mattered): the title thread waited, unbounded since 5a, for its
+    flip; the flip's post sat in the title thread's completion queue behind a compute job; that job waited on the GPU for
+    a label a later dcb of the title writes. A no-marks dcb's host replay, which writes the flip label, sat in the same
+    queue. The 100 ms bound had broken this cycle (FL_CATCH's 25 bound hits).
+  - **cs448 (part 6 for real):** with the ten-ring layout (pinned and XQ_ACB: compute jobs keep their waits on the GPU) a
+    thread's completion queue is split into graphics and compute. A fence goes to its job's ring's queue, a post to the
+    queue of the thread's last fence, and the EOP flip's post always to the graphics queue, behind the marker dcb, its
+    replay and the decompress only. `BC5_0448_CQ_ONE=1` is the stand-in for the A/B. The stock path keeps one queue.
+  - **ep448:** 5a's unbounded wait is for a flip whose post is queued (`g_ep448_queued`, from the post to the presenter's
+    copy) and ends at the exit flag. A flip requested whose post is not queued yet keeps the bounded wait.
+  - **ex448b (part 3):** served CPU waits end at the exit flag; a submit that has not returned within the kernel's own
+    lockup timeout after the flag is named (thread id and name) in a fault record (exit 86); a fence that comes back with
+    an error (the kernel reset its ring: -ECANCELED, -ETIME, -ENODEV, -EIO) ends the run through the fault record; the
+    exit line prints in lean too.
+  Result unit `06b21bad`, patch `e5ee0f48`. Checks: depth, dups, `check/undecl.py` (0), `check/declorder.py` (a name used
+  before its column-0 declaration, new against the unit before: it found `g_ex448_tid` used in `pl439_gate` before its
+  declaration in the first draft, fixed). Lean lines not blank: 17,418; normal 22,476.
+  Listed for the next bake (the backend's lean form): the backend's diagnostic words are in the one archive that normal
+  and lean link: `BC5_0439_FN_RECORD`, `VA_LOG`, `CC_CENSUS`, `CS_COUNT`, `REGTAB_DUMP`/`REGTAB_AT`/`REGTAB_MIN_DW`
+  (cs0439.hpp), and uc439's backend half, refuted (`LABEL_UC`, `MTYPE`, `REL_DST_MEM`). Behind `BC5_0448_BE_PROBES` they
+  leave the normal build too (one archive), unless a second archive is built for lean.

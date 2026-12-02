@@ -1,0 +1,380 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: up to 32 kernel compute rings on gfx10 (num_kcq)
+
+On top of 0001-amdgpu-compute-pin.patch. Let num_kcq go up to 32 on gfx10,
+all HQDs of MEC1 (4 pipes x 8 queues); num_kcq unset stays 8, so one
+module serves 8 rings (route 2) and 32 (route 3). With compute_pin=1 a
+context then names 31 fixed normal-priority rings (comp_1.0.0 stays the
+high-priority one).
+
+- num_kcq clamp 8 -> AMDGPU_BC5_MAX_KCQ (32); other generations still
+  clamp to AMDGPU_MAX_COMPUTE_RINGS (8). gfx10 is single-XCC, so its rings
+  fit the existing 64-entry compute_ring[] and mqd_backup[] arrays.
+- Doorbells: rings 8-31 take 0x00D.. of the user-queue range (inside the
+  MEC doorbell range, unused by the kernel on gfx10); each doorbell is
+  checked against the range, the KIQ and every earlier ring, and refused
+  loudly. A refused ring above 7 keeps the rings made so far.
+- A ring above 7 that fails its ring test stays unused instead of failing
+  hw_init. With more than 8 rings a boot-time doorbell self-test rings each
+  ring and checks that only that ring's read pointer moved; on a failure
+  rings 8-31 are taken out of use.
+- Compute entities per context and AMDGPU_MAX_ENTITY_NUM 8 -> 32;
+  available_rings no longer shifts an int by 32.
+- KFD: with no MEC1 HQD left it is not initialised (init_complete false,
+  the state of a device kgd2kfd_device_init refuses).
+
+Against Linux v7.3.5-ogc2 (e330c7ba) with 0001. License: GPL-2.0, as the
+kernel. Not applied by any BC5 build; see backend/kernel-patches/README.md.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+index ca5860e..22e5367 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd.c
+@@ -227,8 +227,24 @@ void amdgpu_amdkfd_device_init(struct amdgpu_device *adev)
+ 					adev->doorbell_index.last_non_cp;
+ 		}
+ 
+-		adev->kfd.init_complete = kgd2kfd_device_init(adev->kfd.dev,
+-							&gpu_resources);
++		/*
++		 * BC5 0003: with num_kcq=32 amdgpu owns every MEC1 HQD and KFD
++		 * has none. KFD is then not initialised, the state upstream
++		 * leaves a device in when kgd2kfd_device_init refuses it
++		 * (e.g. "PCI rejects atomics"): init_complete stays false and
++		 * every KFD entry point returns early.
++		 */
++		if (bitmap_empty(gpu_resources.cp_queue_bitmap,
++				 AMDGPU_MAX_QUEUES)) {
++			dev_warn(adev->dev,
++				 "BC5 0003: no compute queue left for KFD (num_kcq=%d); KFD not initialised\n",
++				 adev->gfx.num_compute_rings);
++			adev->kfd.init_complete = false;
++		} else {
++			adev->kfd.init_complete =
++				kgd2kfd_device_init(adev->kfd.dev,
++						    &gpu_resources);
++		}
+ 
+ 		amdgpu_amdkfd_total_mem_size += adev->gmc.real_vram_size;
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+index 0dcf933..9a6b857 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+@@ -34,7 +34,7 @@
+ 
+ const unsigned int amdgpu_ctx_num_entities[AMDGPU_HW_IP_NUM] = {
+ 	[AMDGPU_HW_IP_GFX]	=	1,
+-	[AMDGPU_HW_IP_COMPUTE]	=	8,
++	[AMDGPU_HW_IP_COMPUTE]	=	32,
+ 	[AMDGPU_HW_IP_DMA]	=	2,
+ 	[AMDGPU_HW_IP_UVD]	=	1,
+ 	[AMDGPU_HW_IP_VCE]	=	1,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+index 83cfff1..791df55 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+@@ -34,7 +34,7 @@ struct drm_file;
+ struct amdgpu_fpriv;
+ struct amdgpu_ctx_mgr;
+ 
+-#define AMDGPU_MAX_ENTITY_NUM 8
++#define AMDGPU_MAX_ENTITY_NUM 32
+ 
+ struct amdgpu_ctx_entity {
+ 	uint32_t		hw_ip;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
+index a6f95ff..f3357b9 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c
+@@ -1469,10 +1469,14 @@ int amdgpu_gfx_get_num_kcq(struct amdgpu_device *adev)
+ {
+ 	if (amdgpu_num_kcq == -1) {
+ 		return 8;
+-	} else if (amdgpu_num_kcq > 8 || amdgpu_num_kcq < 0) {
++	} else if (amdgpu_num_kcq > AMDGPU_BC5_MAX_KCQ || amdgpu_num_kcq < 0) {
+ 		dev_warn(adev->dev, "set kernel compute queue number to 8 due to invalid parameter provided by user\n");
+ 		return 8;
+ 	}
++	/*
++	 * BC5 0003: above 8 only gfx10 takes more (gfx_v10_0_early_init);
++	 * every other generation still clamps to AMDGPU_MAX_COMPUTE_RINGS.
++	 */
+ 	return amdgpu_num_kcq;
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+index 1023719..6bf35b1 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+@@ -46,6 +46,13 @@ struct amdgpu_usermode_queue;
+ #define AMDGPU_GFX_LBPW_DISABLED_MODE		0x00000008L
+ 
+ #define AMDGPU_MAX_GC_INSTANCES		8
++/*
++ * BC5 0003: the most kernel compute rings num_kcq may ask for: all 32 HQDs
++ * of MEC1 (4 pipes x 8 queues). Only gfx10 uses more than
++ * AMDGPU_MAX_COMPUTE_RINGS; it is single-XCC, so its rings fit the
++ * AMDGPU_MAX_COMPUTE_RINGS * AMDGPU_MAX_GC_INSTANCES (64) arrays.
++ */
++#define AMDGPU_BC5_MAX_KCQ		32
+ #define AMDGPU_MAX_QUEUES		128
+ 
+ #define AMDGPU_MAX_GFX_QUEUES AMDGPU_MAX_QUEUES
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
+index 7c081b3..0226119 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_kms.c
+@@ -629,7 +629,9 @@ static int amdgpu_hw_ip_info(struct amdgpu_device *adev,
+ 		result->ip_discovery_version = 0;
+ 	}
+ 	result->capabilities_flags = 0;
+-	result->available_rings = (1 << num_rings) - 1;
++	/* BC5 0003: 32 compute rings would shift a 32-bit int by 32 */
++	result->available_rings = num_rings >= 32 ? 0xffffffffu :
++				  (1u << num_rings) - 1;
+ 	result->userq_num_slots = num_slots;
+ 	result->ib_start_alignment = ib_start_alignment;
+ 	result->ib_size_alignment = ib_size_alignment;
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+index 00798d8..bab525c 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -4678,12 +4678,58 @@ static int gfx_v10_0_gfx_ring_init(struct amdgpu_device *adev, int ring_id,
+ 				hw_prio, NULL);
+ }
+ 
++/*
++ * BC5 0003: the doorbell of kernel compute ring ring_id (64-bit doorbell
++ * index, as dword offset << 1). Rings 0-7 keep MEC_RING0..7 (0x003-0x00A).
++ * Rings 8-31 take 0x00D.. of the user-queue range: on gfx10 nothing in the
++ * kernel doorbell page uses it (KFD and user queues ring doorbells in their
++ * own pages; the HQD compares the full DOORBELL_OFFSET), MES's 0x00B-0x00C
++ * are skipped, and it lies inside the MEC doorbell range [kiq,
++ * userqueue_end] that gfx_v10_0_kcq_init_queue programs. Any index outside
++ * that, or equal to the KIQ's or an earlier compute ring's, is refused
++ * loudly (-ERANGE): a doorbell two HQDs answer fails silently later.
++ */
++static int gfx_v10_0_bc5_compute_doorbell(struct amdgpu_device *adev,
++					  int ring_id, u32 *doorbell)
++{
++	u32 idx, lo, hi;
++	int i;
++
++	if (ring_id < 8) {
++		idx = adev->doorbell_index.mec_ring0 + ring_id;
++		lo = adev->doorbell_index.mec_ring0;
++		hi = adev->doorbell_index.mec_ring7;
++	} else {
++		idx = adev->doorbell_index.userqueue_start + (ring_id - 8);
++		lo = max(adev->doorbell_index.userqueue_start,
++			 adev->doorbell_index.mes_ring1 + 1);
++		hi = adev->doorbell_index.userqueue_end;
++	}
++	if (idx < lo || idx > hi || idx == adev->doorbell_index.kiq) {
++		dev_err(adev->dev,
++			"BC5 0003: compute ring %d: doorbell 0x%x outside 0x%x-0x%x\n",
++			ring_id, idx, lo, hi);
++		return -ERANGE;
++	}
++	for (i = 0; i < ring_id; i++) {
++		if (adev->gfx.compute_ring[i].doorbell_index == (idx << 1)) {
++			dev_err(adev->dev,
++				"BC5 0003: compute ring %d: doorbell 0x%x already rung by %s\n",
++				ring_id, idx, adev->gfx.compute_ring[i].name);
++			return -ERANGE;
++		}
++	}
++	*doorbell = idx << 1;
++	return 0;
++}
++
+ static int gfx_v10_0_compute_ring_init(struct amdgpu_device *adev, int ring_id,
+ 				       int mec, int pipe, int queue)
+ {
+ 	unsigned int irq_type;
+ 	struct amdgpu_ring *ring;
+ 	unsigned int hw_prio;
++	int r;
+ 
+ 	ring = &adev->gfx.compute_ring[ring_id];
+ 
+@@ -4694,7 +4740,9 @@ static int gfx_v10_0_compute_ring_init(struct amdgpu_device *adev, int ring_id,
+ 
+ 	ring->ring_obj = NULL;
+ 	ring->use_doorbell = true;
+-	ring->doorbell_index = (adev->doorbell_index.mec_ring0 + ring_id) << 1;
++	r = gfx_v10_0_bc5_compute_doorbell(adev, ring_id, &ring->doorbell_index);
++	if (r)
++		return r;
+ 	ring->eop_gpu_addr = adev->gfx.mec.hpd_eop_gpu_addr
+ 				+ (ring_id * GFX10_MEC_HPD_SIZE);
+ 	ring->vm_hub = AMDGPU_GFXHUB(0);
+@@ -4757,6 +4805,7 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 	int xcc_id = 0;
+ 	struct amdgpu_device *adev = ip_block->adev;
+ 	int num_queue_per_pipe = 1; /* we only enable 1 KGQ per pipe */
++	bool bc5_stop;
+ 
+ 	INIT_DELAYED_WORK(&adev->gfx.idle_work, amdgpu_gfx_profile_idle_work_handler);
+ 
+@@ -4936,6 +4985,7 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 	}
+ 
+ 	ring_id = 0;
++	bc5_stop = false;
+ 	/* set up the compute queues - allocate horizontally across pipes */
+ 	for (i = 0; i < adev->gfx.mec.num_mec; ++i) {
+ 		for (j = 0; j < adev->gfx.mec.num_queue_per_pipe; j++) {
+@@ -4944,8 +4994,20 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 								     k, j))
+ 					continue;
+ 
+-				r = gfx_v10_0_compute_ring_init(adev, ring_id,
+-								i, k, j);
++				r = bc5_stop ? -ERANGE :
++					gfx_v10_0_compute_ring_init(adev, ring_id,
++								    i, k, j);
++				/*
++				 * BC5 0003: a refused doorbell above ring 7
++				 * keeps the rings made so far; the queue goes
++				 * back (to KFD).
++				 */
++				if (r == -ERANGE && ring_id >= 8) {
++					bc5_stop = true;
++					clear_bit(amdgpu_gfx_mec_queue_to_bit(adev, i, k, j),
++						  adev->gfx.mec_bitmap[0].queue_bitmap);
++					continue;
++				}
+ 				if (r)
+ 					return r;
+ 
+@@ -4953,6 +5015,12 @@ static int gfx_v10_0_sw_init(struct amdgpu_ip_block *ip_block)
+ 			}
+ 		}
+ 	}
++	if (bc5_stop) {
++		dev_err(adev->dev,
++			"BC5 0003: %d of %d compute rings made, the rest refused\n",
++			ring_id, adev->gfx.num_compute_rings);
++		adev->gfx.num_compute_rings = ring_id;
++	}
+ 
+ 	adev->gfx.gfx_supported_reset =
+ 		amdgpu_get_soft_full_reset_mask(&adev->gfx.gfx_ring[0]);
+@@ -7234,6 +7302,77 @@ static int gfx_v10_0_kcq_resume(struct amdgpu_device *adev)
+ 	return amdgpu_gfx_enable_kcq(adev, 0);
+ }
+ 
++/*
++ * BC5 0003: with more than 8 kernel compute rings, ring each ready ring's
++ * doorbell once more (its ring test) and read every compute ring's read
++ * pointer before and after. The ring itself must have advanced, and no
++ * other ring may have moved: an HQD that answers another ring's doorbell
++ * fetches up to that ring's write pointer from its own buffer. On any
++ * failure every ring above the first 8 is taken out of use (not ready), so
++ * the pinned indices that name them fail with -ENODEV instead of running.
++ */
++static void gfx_v10_0_bc5_doorbell_selftest(struct amdgpu_device *adev)
++{
++	u32 before[AMDGPU_BC5_MAX_KCQ];
++	int n = adev->gfx.num_compute_rings;
++	int i, j, t, r, bad = 0;
++
++	for (i = 0; i < n; i++) {
++		struct amdgpu_ring *ring = &adev->gfx.compute_ring[i];
++
++		if (!ring->sched.ready)
++			continue;
++		for (j = 0; j < n; j++)
++			before[j] = amdgpu_ring_get_rptr(&adev->gfx.compute_ring[j]);
++		r = amdgpu_ring_test_ring(ring);
++		if (r) {
++			dev_err(adev->dev,
++				"BC5 0003: doorbell self-test: %s ring test failed (%d)\n",
++				ring->name, r);
++			bad++;
++			continue;
++		}
++		/* the CP reports the read pointer after the fetch: allow 1 ms */
++		for (t = 0; t < 1000; t++) {
++			if ((amdgpu_ring_get_rptr(ring) & ring->buf_mask) ==
++			    (ring->wptr & ring->buf_mask))
++				break;
++			udelay(1);
++		}
++		if ((amdgpu_ring_get_rptr(ring) & ring->buf_mask) !=
++		    (ring->wptr & ring->buf_mask)) {
++			dev_err(adev->dev,
++				"BC5 0003: doorbell self-test: %s read pointer 0x%x, write pointer 0x%x\n",
++				ring->name,
++				(u32)(amdgpu_ring_get_rptr(ring) & ring->buf_mask),
++				(u32)(ring->wptr & ring->buf_mask));
++			bad++;
++		}
++		for (j = 0; j < n; j++) {
++			struct amdgpu_ring *other = &adev->gfx.compute_ring[j];
++
++			if (j != i && amdgpu_ring_get_rptr(other) != before[j]) {
++				dev_err(adev->dev,
++					"BC5 0003: doorbell self-test: a write to %s moved %s\n",
++					ring->name, other->name);
++				bad++;
++			}
++		}
++	}
++
++	if (bad) {
++		for (i = 8; i < n; i++)
++			adev->gfx.compute_ring[i].sched.ready = false;
++		dev_err(adev->dev,
++			"BC5 0003: doorbell self-test FAILED (%d); compute rings 8-%d not used\n",
++			bad, n - 1);
++	} else {
++		dev_info(adev->dev,
++			 "BC5 0003: doorbell self-test passed: %d compute rings, each moved only itself\n",
++			 n);
++	}
++}
++
+ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
+ {
+ 	int r, i;
+@@ -7281,10 +7420,20 @@ static int gfx_v10_0_cp_resume(struct amdgpu_device *adev)
+ 	for (i = 0; i < adev->gfx.num_compute_rings; i++) {
+ 		ring = &adev->gfx.compute_ring[i];
+ 		r = amdgpu_ring_test_helper(ring);
++		/* BC5 0003: a ring above 7 that fails stays unused (not ready) */
++		if (r && i >= 8) {
++			dev_err(adev->dev,
++				"BC5 0003: %s failed its ring test; not used\n",
++				ring->name);
++			continue;
++		}
+ 		if (r)
+ 			return r;
+ 	}
+ 
++	if (adev->gfx.num_compute_rings > 8)
++		gfx_v10_0_bc5_doorbell_selftest(adev);
++
+ 	return 0;
+ }
+ 
+@@ -7849,8 +7998,15 @@ static int gfx_v10_0_early_init(struct amdgpu_ip_block *ip_block)
+ 		break;
+ 	}
+ 
++	/*
++	 * BC5 0003: up to all 32 HQDs of MEC1 (num_kcq=32). gfx10 has one XCC,
++	 * so compute_ring[] and mqd_backup[] (AMDGPU_MAX_COMPUTE_RINGS *
++	 * AMDGPU_MAX_GC_INSTANCES entries) hold them. num_kcq unset stays 8.
++	 */
++	BUILD_BUG_ON(AMDGPU_BC5_MAX_KCQ >
++		     AMDGPU_MAX_COMPUTE_RINGS * AMDGPU_MAX_GC_INSTANCES);
+ 	adev->gfx.num_compute_rings = min(amdgpu_gfx_get_num_kcq(adev),
+-					  AMDGPU_MAX_COMPUTE_RINGS);
++					  AMDGPU_BC5_MAX_KCQ);
+ 
+ 	gfx_v10_0_set_kiq_pm4_funcs(adev);
+ 	gfx_v10_0_set_ring_funcs(adev);

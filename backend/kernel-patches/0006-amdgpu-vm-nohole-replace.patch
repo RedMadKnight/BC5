@@ -1,0 +1,405 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: a VA REPLACE overwrites covered PTEs without a clearing job (BC5 0006)
+
+One module parameter, bc5_vm_nohole, default 0 (stock), writable at run time
+(read once per REPLACE ioctl; nothing it sets outlives that ioctl). With 1, a
+GEM VA REPLACE on a graphics VM, without AMDGPU_VM_DELAY_UPDATE, does not put
+the old mappings it covers on vm->freed. Stock clears them with a page-table
+job that syncs to every command submission of the VM in flight (EQ_OWNER on
+the root PD), in the same scheduler entity as the new mapping's update, so
+every later submission of the VM waits for those jobs. With 1 the new
+mapping's update overwrites the old valid PTEs, with a forced TLB flush; each
+old BO is kept referenced until that update and the root PD's fences (up to
+READ, a superset of what the stock clear waits for) have signalled, so its
+memory lives as long as on the stock path. UNMAP, CLEAR and BO frees keep the
+stock path (phase 1). BC5 exp 0443 sections 31 and 33. On top of 0001.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index 99918c3..906288b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -251,6 +251,7 @@ extern int amdgpu_cik_support;
+ #endif
+ extern int amdgpu_num_kcq;
+ extern int amdgpu_compute_pin;
++extern int amdgpu_bc5_vm_nohole;
+ 
+ #define AMDGPU_VCNFW_LOG_SIZE (32 * 1024)
+ #define AMDGPU_UMSCHFW_LOG_SIZE (32 * 1024)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 6a5375e..1c2ad75 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -232,6 +232,7 @@ uint amdgpu_freesync_vid_mode;
+ int amdgpu_reset_method = -1; /* auto */
+ int amdgpu_num_kcq = -1;
+ int amdgpu_compute_pin;
++int amdgpu_bc5_vm_nohole;
+ int amdgpu_smartshift_bias;
+ int amdgpu_use_xgmi_p2p = 1;
+ int amdgpu_vcnfw_log;
+@@ -970,6 +971,20 @@ module_param_named(num_kcq, amdgpu_num_kcq, int, 0444);
+ MODULE_PARM_DESC(compute_pin, "Pin compute ring index i to the i-th kernel compute ring of the context's priority (0 = load balance (default), 1 = pin)");
+ module_param_named(compute_pin, amdgpu_compute_pin, int, 0444);
+ 
++/**
++ * DOC: bc5_vm_nohole (int)
++ * BC5 patch 0006. With 1, a GEM VA REPLACE (without AMDGPU_VM_DELAY_UPDATE, on a
++ * graphics VM) does not clear the PTEs of the old mappings it covers: the new
++ * mapping's update overwrites them, with a TLB flush, and no page-table job waits
++ * for the VM's command submissions in flight. Each old BO is kept alive until those
++ * submissions and the new update have finished, as the stock clear's wait would keep
++ * it. Unmaps, CLEAR and BO frees keep the stock path. 0 (default) is stock.
++ * Writable at run time: it is read once per REPLACE ioctl, and nothing it sets
++ * outlives that ioctl.
++ */
++MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on)");
++module_param_named(bc5_vm_nohole, amdgpu_bc5_vm_nohole, int, 0644);
++
+ /**
+  * DOC: vcnfw_log (int)
+  * Enable vcnfw log output for debugging, the default is disabled.
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index cd05921..655c51a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -776,8 +776,10 @@ amdgpu_gem_va_update_vm(struct amdgpu_device *adev,
+ 	int r = 0;
+ 
+ 	/* If the VM is not ready return only a stub. */
+-	if (!amdgpu_vm_ready(vm))
++	if (!amdgpu_vm_ready(vm)) {
++		amdgpu_vm_bc5_covered_abort(adev, vm);
+ 		return dma_fence_get_stub();
++	}
+ 
+ 
+ 	/*
+@@ -788,15 +790,33 @@ amdgpu_gem_va_update_vm(struct amdgpu_device *adev,
+ 	 * the original vm->last_update.
+ 	 */
+ 	r = amdgpu_vm_clear_freed(adev, vm, &vm->last_update);
+-	if (r)
++	if (r) {
++		amdgpu_vm_bc5_covered_abort(adev, vm);
+ 		goto error;
++	}
+ 
+ 	/* For MAP/REPLACE we also need to update the BO mappings. */
+ 	if (operation == AMDGPU_VA_OP_MAP ||
+ 	    operation == AMDGPU_VA_OP_REPLACE) {
+ 		r = amdgpu_vm_bo_update(adev, bo_va, false);
+-		if (r)
++		if (r) {
++			amdgpu_vm_bc5_covered_abort(adev, vm);
+ 			goto error;
++		}
++	}
++
++	/* BC5 0006: the new PTEs now cover what the REPLACE did not clear */
++	if (!list_empty(&vm->bc5_covered)) {
++		struct dma_fence *upd = dma_fence_unwrap_merge(vm->last_update,
++							       bo_va->last_pt_update);
++
++		if (!upd) {
++			dma_fence_wait(vm->last_update, false);
++			dma_fence_wait(bo_va->last_pt_update, false);
++			upd = dma_fence_get_stub();
++		}
++		amdgpu_vm_bc5_covered_done(adev, vm, upd);
++		dma_fence_put(upd);
+ 	}
+ 
+ 	/* Always update PDEs after we touched the mappings. */
+@@ -983,9 +1003,14 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 						args->map_size);
+ 		break;
+ 	case AMDGPU_VA_OP_REPLACE:
++		/* BC5 0006: only where the update below runs in this ioctl */
++		fpriv->vm.bc5_nohole_armed = amdgpu_bc5_vm_nohole == 1 &&
++			!fpriv->vm.is_compute_context && !adev->debug_vm &&
++			!(args->flags & AMDGPU_VM_DELAY_UPDATE);
+ 		r = amdgpu_vm_bo_replace_map(adev, bo_va, args->va_address,
+ 					     args->offset_in_bo, args->map_size,
+ 					     args->flags);
++		fpriv->vm.bc5_nohole_armed = false;
+ 		break;
+ 	default:
+ 		break;
+@@ -1019,6 +1044,8 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 		dma_fence_put(fence);
+ 
+ 	}
++	/* BC5 0006: nothing may stay covered once the ioctl ends */
++	amdgpu_vm_bc5_covered_abort(adev, &fpriv->vm);
+ 
+ error:
+ 	dma_fence_chain_free(timeline_chain);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+index ff11a09..d5e302c 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+@@ -70,6 +70,8 @@ struct amdgpu_bo_va_mapping {
+ 	uint64_t			__subtree_last;
+ 	uint64_t			offset;
+ 	uint32_t			flags;
++	/* BC5 0006: the old BO's keep-alive, only while on vm->bc5_covered */
++	struct amdgpu_vm_bc5_hold	*bc5_hold;
+ };
+ 
+ /* User space allocated BO in a VM */
+@@ -89,6 +91,9 @@ struct amdgpu_bo_va {
+ 	/* If the mappings are cleared or filled */
+ 	bool				cleared;
+ 
++	/* BC5 0006: the next update overwrites another BO's valid PTEs: flush */
++	bool				bc5_needs_flush;
++
+ 	bool				is_xgmi;
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index c07f111..0609f28 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -27,6 +27,8 @@
+  */
+ 
+ #include <linux/dma-fence-array.h>
++#include <linux/dma-fence-unwrap.h>
++#include <linux/workqueue.h>
+ #include <linux/interval_tree_generic.h>
+ #include <linux/idr.h>
+ #include <linux/dma-buf.h>
+@@ -1380,6 +1382,13 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+ 		list_splice_init(&bo_va->valids, &bo_va->invalids);
+ 	}
+ 
++	/* BC5 0006: a REPLACE left another BO's valid PTEs under this mapping */
++	if (bo_va->bc5_needs_flush) {
++		flush_tlb = true;
++		if (!clear)
++			bo_va->bc5_needs_flush = false;
++	}
++
+ 	list_for_each_entry(mapping, &bo_va->invalids, list) {
+ 		uint64_t update_flags = flags;
+ 
+@@ -1920,6 +1929,11 @@ int amdgpu_vm_bo_map(struct amdgpu_device *adev,
+ 	return 0;
+ }
+ 
++static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
++					 struct amdgpu_vm *vm,
++					 uint64_t saddr, uint64_t size,
++					 bool bc5_cover);
++
+ /**
+  * amdgpu_vm_bo_replace_map - map bo inside a vm, replacing existing mappings
+  *
+@@ -1957,11 +1971,15 @@ int amdgpu_vm_bo_replace_map(struct amdgpu_device *adev,
+ 	if (!mapping)
+ 		return -ENOMEM;
+ 
+-	r = amdgpu_vm_bo_clear_mappings(adev, bo_va->base.vm, saddr, size);
++	r = __amdgpu_vm_bo_clear_mappings(adev, bo_va->base.vm, saddr, size,
++					  bo_va->base.vm->bc5_nohole_armed);
+ 	if (r) {
+ 		kfree(mapping);
+ 		return r;
+ 	}
++	mapping->bc5_hold = NULL;
++	if (!list_empty(&bo_va->base.vm->bc5_covered))
++		bo_va->bc5_needs_flush = true;
+ 
+ 	saddr /= AMDGPU_GPU_PAGE_SIZE;
+ 	eaddr = saddr + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
+@@ -2051,9 +2069,118 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
+  * Returns:
+  * 0 for success, error for failure.
+  */
++struct amdgpu_vm_bc5_hold {
++	struct dma_fence_cb	cb;
++	struct work_struct	work;
++	struct dma_fence	*fence;
++	struct amdgpu_bo	*bo;
++};
++
++static void amdgpu_vm_bc5_hold_free(struct amdgpu_vm_bc5_hold *h)
++{
++	amdgpu_bo_unref(&h->bo);
++	dma_fence_put(h->fence);
++	kfree(h);
++}
++
++static void amdgpu_vm_bc5_hold_work(struct work_struct *work)
++{
++	amdgpu_vm_bc5_hold_free(container_of(work, struct amdgpu_vm_bc5_hold, work));
++}
++
++static void amdgpu_vm_bc5_hold_cb(struct dma_fence *f, struct dma_fence_cb *cb)
++{
++	struct amdgpu_vm_bc5_hold *h = container_of(cb, struct amdgpu_vm_bc5_hold, cb);
++
++	schedule_work(&h->work);
++}
++
+ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 				struct amdgpu_vm *vm,
+ 				uint64_t saddr, uint64_t size)
++{
++	return __amdgpu_vm_bo_clear_mappings(adev, vm, saddr, size, false);
++}
++
++/**
++ * amdgpu_vm_bc5_covered_done - release the mappings a REPLACE covered (BC5 0006)
++ *
++ * @adev: amdgpu_device pointer
++ * @vm: the VM
++ * @update: fence of the PTE update that overwrote the covered ranges
++ *
++ * The covered ranges were never cleared: @update wrote the new PTEs over them.
++ * Each old BO is kept referenced until @update and every fence the stock clear
++ * would have waited for (the root PD's fences up to READ, a superset of the
++ * EQ_OWNER set) have signalled, so its memory lives as long as on the stock path.
++ * PD reserved, VM mutex held, as for amdgpu_vm_clear_freed().
++ */
++void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
++				struct amdgpu_vm *vm, struct dma_fence *update)
++{
++	struct amdgpu_bo_va_mapping *mapping, *next;
++	struct dma_fence *snap = NULL, *keep = NULL;
++
++	if (list_empty(&vm->bc5_covered))
++		return;
++
++	if (!dma_resv_get_singleton(vm->root.bo->tbo.base.resv,
++				    DMA_RESV_USAGE_READ, &snap))
++		keep = snap ? dma_fence_unwrap_merge(snap, update) :
++			      dma_fence_get(update);
++	dma_fence_put(snap);
++	if (!keep) {
++		/* OOM: block for the fences rather than drop the old BOs early */
++		dma_resv_wait_timeout(vm->root.bo->tbo.base.resv,
++				      DMA_RESV_USAGE_READ, false,
++				      MAX_SCHEDULE_TIMEOUT);
++		dma_fence_wait(update, false);
++		keep = dma_fence_get_stub();
++	}
++
++	list_for_each_entry_safe(mapping, next, &vm->bc5_covered, list) {
++		struct amdgpu_vm_bc5_hold *h = mapping->bc5_hold;
++
++		list_del(&mapping->list);
++		mapping->bc5_hold = NULL;
++		h->fence = dma_fence_get(keep);
++		INIT_WORK(&h->work, amdgpu_vm_bc5_hold_work);
++		if (dma_fence_add_callback(h->fence, &h->cb,
++					   amdgpu_vm_bc5_hold_cb))
++			amdgpu_vm_bc5_hold_free(h);
++		amdgpu_vm_free_mapping(adev, vm, mapping, keep);
++	}
++	dma_fence_put(keep);
++}
++
++/**
++ * amdgpu_vm_bc5_covered_abort - give covered mappings back to the stock path
++ *
++ * @adev: amdgpu_device pointer
++ * @vm: the VM
++ *
++ * Only before any PTE of the new mapping was written: the covered ranges then go
++ * to vm->freed and are cleared as on the stock path.
++ */
++void amdgpu_vm_bc5_covered_abort(struct amdgpu_device *adev,
++				 struct amdgpu_vm *vm)
++{
++	struct amdgpu_bo_va_mapping *mapping, *next;
++
++	list_for_each_entry_safe(mapping, next, &vm->bc5_covered, list) {
++		struct amdgpu_vm_bc5_hold *h = mapping->bc5_hold;
++
++		mapping->bc5_hold = NULL;
++		h->fence = NULL;
++		amdgpu_vm_bc5_hold_free(h);
++		list_move(&mapping->list, &vm->freed);
++	}
++}
++
++static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
++					 struct amdgpu_vm *vm,
++					 uint64_t saddr, uint64_t size,
++					 bool bc5_cover)
+ {
+ 	struct amdgpu_bo_va_mapping *before, *after, *tmp, *next;
+ 	LIST_HEAD(removed);
+@@ -2120,8 +2247,23 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 		if (tmp->last > eaddr)
+ 		    tmp->last = eaddr;
+ 
++		/* BC5 0006: the new mapping covers [saddr, eaddr] whole; keep
++		 * the old BO alive instead of clearing (stock path on OOM)
++		 */
++		tmp->bc5_hold = NULL;
++		if (bc5_cover) {
++			struct amdgpu_vm_bc5_hold *h = kzalloc(sizeof(*h), GFP_KERNEL);
++
++			if (h) {
++				struct amdgpu_bo *obo = tmp->bo_va ?
++					tmp->bo_va->base.bo : NULL;
++
++				h->bo = obo ? amdgpu_bo_ref(obo) : NULL;
++				tmp->bc5_hold = h;
++			}
++		}
+ 		tmp->bo_va = NULL;
+-		list_add(&tmp->list, &vm->freed);
++		list_add(&tmp->list, tmp->bc5_hold ? &vm->bc5_covered : &vm->freed);
+ 		trace_amdgpu_vm_bo_unmap(NULL, tmp);
+ 	}
+ 
+@@ -2615,6 +2757,7 @@ int amdgpu_vm_init(struct amdgpu_device *adev, struct amdgpu_vm *vm,
+ 	spin_lock_init(&vm->individual_lock);
+ 	amdgpu_vm_bo_status_init(&vm->individual);
+ 	INIT_LIST_HEAD(&vm->freed);
++	INIT_LIST_HEAD(&vm->bc5_covered);
+ 	INIT_KFIFO(vm->faults);
+ 	spin_lock_init(&vm->stats_lock);
+ 
+@@ -2793,6 +2936,9 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+ 	dma_fence_unlock_irqrestore(vm->last_tlb_flush, flags);
+ 	dma_fence_put(vm->last_tlb_flush);
+ 
++	WARN_ON(!list_empty(&vm->bc5_covered));
++	amdgpu_vm_bc5_covered_abort(adev, vm);
++
+ 	list_for_each_entry_safe(mapping, tmp, &vm->freed, list) {
+ 		if (mapping->flags & AMDGPU_VM_PAGE_PRT && prt_fini_needed) {
+ 			amdgpu_vm_prt_fini(adev, vm);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index d32183c..0ca0021 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -393,6 +393,11 @@ struct amdgpu_vm {
+ 	 */
+ 	struct list_head	freed;
+ 
++	/* BC5 0006: mappings a REPLACE covered, never cleared; protected like freed */
++	struct list_head	bc5_covered;
++	/* BC5 0006: set by the VA ioctl around a REPLACE that may use bc5_covered */
++	bool			bc5_nohole_armed;
++
+ 	/* contains the page directory */
+ 	struct amdgpu_vm_bo_base     root;
+ 	struct dma_fence	*last_update;
+@@ -565,6 +570,10 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
+ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 				struct amdgpu_vm *vm,
+ 				uint64_t saddr, uint64_t size);
++void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
++				struct amdgpu_vm *vm, struct dma_fence *update);
++void amdgpu_vm_bc5_covered_abort(struct amdgpu_device *adev,
++				 struct amdgpu_vm *vm);
+ struct amdgpu_bo_va_mapping *amdgpu_vm_bo_lookup_mapping(struct amdgpu_vm *vm,
+ 							 uint64_t addr);
+ void amdgpu_vm_bo_trace_cs(struct amdgpu_vm *vm, struct ww_acquire_ctx *ticket);

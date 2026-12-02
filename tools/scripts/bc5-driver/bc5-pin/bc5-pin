@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# Origin: BC5 exp 0448 notes, pinperm/bc5-pin (md5 132d7e80eb68cefdd17ca2c9a82d186b), copied unchanged except this line on 2026-12-02.
+# bc5-pin v1 (2026-12-01): the patched amdgpu (exp 0443 pin build, ten compute rings) on EVERY boot, with a fall-back to
+# stock that STAYS stock until root runs `bc5-pin enable` again. Built from pin-once v3.4 (exp 0443 README 8.10, 11.1,
+# 13, 14, 21): the same zzz-named BLS entry (blscfg lists it first, so it is GRUB's default 0), the same greenboot GRUB
+# counter as the safety net (counter 0 + boot_success 0 -> GRUB default=1 = the booted ostree entry, stock), the same
+# SELinux label, the same insmod path. pin-once.sh itself is reused unchanged for the enable checks and the blscfg order.
+#
+# What is different from pin-once: the entry zzz-bc5-pin.conf is PERMANENT. Each pinned boot sets boot_counter=0 and
+# writes an attempt marker (/var/lib/bc5-pin/attempt) before insmod; only a boot that proved healthy (module loaded,
+# self-test line, no GPU kernel line, a desktop session, the runtime parameters set) removes the marker and puts
+# boot_counter=1 back. Two nets: GRUB's counter (a hang before greenboot's healthcheck -> GRUB boots stock), and the
+# marker (greenboot's healthcheck CLEARS the counter on its own success, ~15 s after insmod, before our verdict: a hang
+# after that boots the pinned entry again, and `boot` finds the marker and turns pinned mode off instead of looping).
+# Any failure calls disable(): the entry goes, and every later boot is stock until a person enables it again.
+#
+#   bash bc5-pin install DIR     root: copy DIR's amdgpu-pin.ko, PIN, pin-once.sh, pin-once-boot.sh and this script to
+#                                /var/lib/bc5-pin, label the module, install + enable the two units. Pinned mode stays off.
+#   bash bc5-pin enable          root: pin-once.sh's checks, then the entry and boot_counter=1: the next boot is pinned
+#   bash bc5-pin disable [WHY]   root: off for good (flag, counter, entry, in a power-cut-safe order); no reboot
+#   bash bc5-pin status          state, this boot, grubenv (as a user: what root alone can read is shown as '?')
+#   bash bc5-pin uninstall       root: disable, remove both units and /var/lib/bc5-pin (logs in /var/log/bc5-pin kept)
+#   boot | health | stop         the units' modes (bc5-pin.service ExecStart/ExecStop, bc5-pin-health.service)
+#
+# Per boot (bc5-pin.service `boot`, early, before the display manager and greenboot's healthcheck):
+#   stock boot + flag + entry      -> the pinned boot before it did not finish (GRUB fell back): disable
+#   stock boot + flag, no entry    -> ostree rewrote /boot/loader (update/kargs/rollback): disable, kernel vs vermagic noted
+#   stock boot, no flag            -> journal warning "pinned mode OFF since ...: reason" (every boot)
+#   pinned boot, no flag           -> a disable cut short: load the stock amdgpu, finish the disable
+#   pinned boot + flag + marker    -> the pinned boot before it never reached its verdict: disable, stock amdgpu now
+#   pinned boot + flag             -> boot_counter=0, marker; checks; insmod; self-test line; no GPU line -> /run/bc5-pin/loaded
+# bc5-pin-health.service `health` (pinned boots, after graphical.target and greenboot): desktop on seat0 within
+#   HEALTH_S, runtime parameters (bc5_vm_nohole=3) written and read back, no GPU line -> marker removed, boot_counter=1.
+#   Failure -> disable, one warm reboot into stock.
+# bc5-pin.service `stop` (every shutdown, before ostree-finalize-staged and greenboot's rollback trigger):
+#   a staged deployment -> disable (finalize rewrites the entries; greenboot's own counter must be the only one)
+#   healthy -> boot_counter=1 again (greenboot's healthcheck clears it on success)
+#   no verdict yet, clean so far, fewer than 16 threads (the 8-core helper's warm reboot) -> marker removed, boot_counter=1:
+#     one more pinned boot, which must reach the verdict itself (the helper reboots at most once per 15 min)
+#   no verdict otherwise -> disable
+set -u
+export LC_ALL=C
+R=${BC5PIN_ROOT:-} # a stand-in root for the laptop test; empty on the box
+HERE=$(cd "$(dirname "$0")" && pwd)
+CMD=${1:-status}
+DD=/var/lib/bc5-pin # the path the units name
+D=$R$DD
+L=$R/var/log/bc5-pin
+RUN=$R/run/bc5-pin
+ENTRY=zzz-bc5-pin # sorts before ostree-N by blscfg's file-name rule (pin-once README 13); not zzz-bc5-pin-once
+EF=$R/boot/loader/entries/$ENTRY.conf
+GENV=$R/boot/grub2/grubenv
+UDIR=$R/etc/systemd/system
+UNITS="bc5-pin.service bc5-pin-health.service"
+KO=$D/amdgpu-pin.ko
+ATT=$D/attempt # a pinned boot in progress without a verdict yet
+PAR=$R/sys/module/amdgpu/parameters
+CMDLINE=${BC5PIN_CMDLINE:-$R/proc/cmdline}
+ADD="rd.driver.blacklist=amdgpu modprobe.blacklist=amdgpu bc5.pin=1"
+HEALTH_S=${BC5PIN_HEALTH_S:-180}
+SELFTEST_S=${BC5PIN_SELFTEST_S:-30}
+INSMOD_S=${BC5PIN_INSMOD_S:-120}
+# "a GPU kernel line": a reset, a ring timeout, a page fault, a failed ring/IB test or IP init. Not *ERROR*/WARNING:
+# the box's stock init prints dal_irq_service_dummy_* and "Failed to clear hpd(rx)" every boot (journal, 4 boots read).
+GPUPAT=${BC5PIN_GPUPAT:-'amdgpu.*(GPU reset|[Rr]ing [^ ]+ (timeout|reset)|page fault|PROTECTION_FAULT|GPU fault detected|IB test failed|ring test failed|hw_init of IP block|Fatal error during GPU init|GPU recovery)'}
+
+unitmode() { [ -n "${INVOCATION_ID:-}" ]; }
+pr() { # journal priority prefix in the units (<3> err, <4> warning); logger in the CLI
+    local p=$1; shift
+    if unitmode; then echo "<$p>bc5-pin $CMD $(date +%T): $*"; else
+        echo "bc5-pin $CMD: $*"
+        case $p in 3) logger -t bc5-pin -p user.err -- "$CMD: $*" ;; 4) logger -t bc5-pin -p user.warning -- "$CMD: $*" ;; esac 2> /dev/null
+    fi
+    sync 2> /dev/null; return 0 # never fails: callers use it in || lists
+}
+say() { pr 6 "$@"; }
+warn() { pr 4 "$@"; }
+err() { pr 3 "$@"; }
+refuse() { say "REFUSED: $*"; exit 1; }
+ge() { grub2-editenv "$GENV" "$@"; }
+genv() { ge list 2> /dev/null | tr '\n' ' '; }
+pinboot() { grep -qw 'bc5.pin=1' "$CMDLINE"; }
+needroot() { [ "$(id -u)" = 0 ] || [ -n "$R" ] || { echo "bc5-pin: run as root"; exit 1; }; }
+flag() { sed -n "s/^$1=//p" "$D/enabled" 2> /dev/null | head -1; }
+ostree_of() { sed -n 's/^options //p' "$1" 2> /dev/null | tr ' ' '\n' | grep '^ostree=' | head -1; }
+order() { PIN_ONCE_ROOT="$R" bash "$D/pin-once.sh" order "$@" 2> /dev/null | grep -v '^DROPPED'; } # blscfg's order, entry 0 first
+klines() { journalctl -k -b 0 -o cat --no-pager 2> /dev/null; }
+gpu_lines() { klines | grep -E "$GPUPAT" | grep -v 'bc5-gpu-watch\|watching the kernel log'; }
+label_of() { if [ -n "$R" ]; then cat "$1.selabel" 2> /dev/null; else stat -c %C "$1" 2> /dev/null; fi; }
+selinux_on() { [ "$(cat "$R/sys/fs/selinux/enforce" 2> /dev/null)" = 1 ]; }
+staged() { [ -e "$R/run/ostree/staged-deployment" ] || { [ -z "$R" ] && ostree admin status 2> /dev/null | grep -q staged; }; }
+threads() { echo "${BC5PIN_THREADS:-$(nproc --all)}"; }
+selftest() { cat "$D/selftest" 2> /dev/null; }
+
+finish_drop() { # counter, then entry; each synced. Only called once the flag is gone.
+    if [ -e "$EF" ] && ge list 2> /dev/null | grep -q '^boot_counter='; then ge unset boot_counter || warn "boot_counter could not be unset"; fi
+    sync
+    rm -f "$EF" "$EF.tmp"; sync
+    [ -e "$EF" ] && { err "entry $EF could NOT be removed"; return 1; }
+    return 0
+}
+disable() { # $1 = the reason. Power-cut safe in this order (as pin-once-boot's drop, README 11.1): reason, flag, counter, entry.
+    #   cut after the flag: an entry + counter 0/-1 -> GRUB default=1 = stock; counter 1 -> the pinned entry boots,
+    #     finds no flag, loads the stock amdgpu and finishes the drop. Cut after the counter: the entry boots, same.
+    #   (Removing the entry first would leave counter 0 with the entry gone: default=1 would be the OLDER deployment.)
+    local why=$1
+    mkdir -p "$D"
+    { echo "since=$(date '+%F %T')"; echo "reason=$why"; echo "kernel=$(uname -r)"; } > "$D/disabled.tmp" && mv -f "$D/disabled.tmp" "$D/disabled"
+    rm -f "$D/enabled"; sync
+    [ -e "$D/enabled" ] && { err "the flag $D/enabled could NOT be removed"; return 1; }
+    finish_drop || return 1
+    rm -f "$ATT"; sync
+    warn "pinned mode OFF: $why. Every boot is stock until root runs: bash $DD/bc5-pin enable   (grubenv: $(genv))"
+}
+stock_now() { # load the stock amdgpu in this pinned-entry boot (the kernel line blacklists it); pin-once-boot's stock()
+    say "loading the STOCK amdgpu: $1"
+    modprobe amdgpu 2>&1
+    if [ ! -d "$R/sys/module/amdgpu" ]; then
+        local s m; s=$(modinfo -n amdgpu)
+        say "modprobe did not load it; insmod $s with the kernel line's amdgpu.* values"
+        for m in $(modinfo -F depends amdgpu | tr ',' ' '); do modprobe "$m"; done
+        insmod "$s" $(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^amdgpu\.//p') 2>&1
+    fi
+    [ -d "$R/sys/module/amdgpu" ] && say "stock amdgpu loaded" || err "NO amdgpu loaded; reboot for a stock boot"
+}
+fail_stock() { disable "$1"; stock_now "pinned mode turned off in this boot"; exit 0; } # before insmod: stock in this boot
+fail_reboot() { # the pinned module is (or may be) running: off for good, then one warm reboot into stock
+    disable "$1"; mkdir -p "$RUN"; : > "$RUN/failed"
+    err "rebooting once into stock (the entry is gone, so it cannot loop)"; sync
+    systemctl reboot --no-block
+    exit 0
+}
+ours_loaded() { # the pin build's own parameters are present (the module has no srcversion in sysfs)
+    local a
+    [ -d "$PAR" ] || return 1
+    for a in $(cat "$D/params" "$D/runtime" 2> /dev/null); do [ -e "$PAR/${a%%=*}" ] || return 1; done
+    return 0
+}
+desktop_ok() { # display-manager active and a graphical user session on seat0
+    local s info
+    [ "$(systemctl is-active display-manager.service 2> /dev/null)" = active ] || return 1
+    for s in $(loginctl list-sessions --no-legend 2> /dev/null | awk '{print $1}'); do
+        info="$(loginctl show-session "$s" -p Seat -p Type -p Class -p State 2> /dev/null | tr '\n' ' ') "
+        case "$info" in *"Seat=seat0 "*) ;; *) continue ;; esac
+        case "$info" in *"Type=wayland "* | *"Type=x11 "*) ;; *) continue ;; esac
+        case "$info" in *"Class=user "*) ;; *) continue ;; esac
+        case "$info" in *"State=active "* | *"State=online "*) return 0 ;; esac
+    done
+    return 1
+}
+unit_log() { mkdir -p "$L" "$RUN"; LOG=$L/$CMD-$(date +%Y%m%d-%H%M%S).log; exec > >(tee -a "$LOG") 2>&1; }
+
+case "$CMD" in
+install)
+    needroot
+    SRC=${2:?usage: bc5-pin install DIR (the pin build: amdgpu-pin.ko, PIN, pin-once.sh, pin-once-boot.sh)}
+    [ -e "$D/enabled" ] && refuse "pinned mode is enabled; run disable first (a new module goes in while it is off)"
+    for f in amdgpu-pin.ko PIN pin-once.sh pin-once-boot.sh; do [ -f "$SRC/$f" ] || refuse "no $SRC/$f"; done
+    for f in bc5-pin bc5-pin.service bc5-pin-health.service; do [ -f "$HERE/$f" ] || refuse "no $HERE/$f"; done
+    WANT=$(cat "$SRC/PIN"); GOT=$(md5sum < "$SRC/amdgpu-pin.ko" | cut -c1-32)
+    [ -n "$WANT" ] && [ "$GOT" = "$WANT" ] || refuse "amdgpu-pin.ko md5 $GOT is not PIN ($WANT)"
+    set -e
+    install -d -m 700 "$D"; install -d -m 755 "$L"
+    install -m 600 "$SRC/amdgpu-pin.ko" "$SRC/PIN" "$D/"
+    install -m 700 "$SRC/pin-once.sh" "$SRC/pin-once-boot.sh" "$HERE/bc5-pin" "$D/" # pin-once-boot.sh: pin-once.sh check wants it beside the module
+    echo "${PIN_PARAMS:-compute_pin=1 num_kcq=11 bc5_vm_nohole=0}" > "$D/params" # insmod, as the trials (bc5_vm_nohole=0 at load)
+    echo "${PIN_RUNTIME:-bc5_vm_nohole=3}" > "$D/runtime"                       # written once the desktop is up
+    echo "${PIN_SELFTEST:-BC5 0003: doorbell self-test passed: 11 compute rings}" > "$D/selftest"
+    [ "$(md5sum < "$KO" | cut -c1-32)" = "$WANT" ]
+    if selinux_on; then # pin-once v3.3 (README 14): module_load only from modules_object_t
+        chcon --reference="$(modinfo -n amdgpu)" "$KO"
+        case "$(label_of "$KO")" in *:modules_object_t:*) ;; *) set +e; refuse "the module copy did not take modules_object_t: $(label_of "$KO")" ;; esac
+    fi
+    install -d "$UDIR"
+    install -m 644 "$HERE/bc5-pin.service" "$HERE/bc5-pin-health.service" "$UDIR/"
+    systemctl daemon-reload
+    systemctl enable $UNITS
+    set +e
+    say "installed: PIN $WANT, params '$(cat "$D/params")', runtime '$(cat "$D/runtime")', label '$(label_of "$KO")'. Pinned mode is OFF; next: bash $DD/bc5-pin enable"
+    ;;
+enable)
+    needroot
+    [ -f "$KO" ] && [ -f "$D/pin-once.sh" ] || refuse "not installed (bash bc5-pin install DIR first)"
+    for u in $UNITS; do systemctl is-enabled -q "$u" 2> /dev/null || refuse "$u is not enabled"; done
+    [ -e "$D/enabled" ] && refuse "already enabled ($(flag since)); disable first to re-create the entry"
+    [ -e "$EF" ] && refuse "$EF exists without the flag (a disable cut short): run disable"
+    for f in "$UDIR/bc5-pin-once.service" "$UDIR/bc5-pin-once-cleanup.service" "$R/boot/loader/entries/zzz-bc5-pin-once.conf"; do
+        [ -e "$f" ] && refuse "pin-once is armed ($f): sudo bash pin-once.sh disarm first"
+    done
+    # pin-once v3.4's own checks, unchanged: ostree boot, no emulator, no staged deployment, /boot ext4, grub.cfg's greenboot
+    # block, grubenv free of greenboot state (boot_counter, fallback, ...), the booted entry first and unique, blscfg's
+    # order with a zzz entry added, md5 = PIN, vermagic = uname -r, every insmod word a module parameter, no lockdown,
+    # the SELinux label, at least 16 threads (enable from a running 8-core boot)
+    OUT=$(TRIAL_PARAMS="$(cat "$D/params")" PIN_ONCE_ROOT="$R" bash "$D/pin-once.sh" check "$D" 2>&1); RC=$?
+    echo "$OUT" | grep -v '^\[stub' | sed 's/^/    /'
+    [ $RC = 0 ] || refuse "pin-once.sh check did not pass (rc $RC)"
+    MP=" $(modinfo -F parm "$KO" 2> /dev/null | cut -d: -f1 | tr '\n' ' ') "
+    for a in $(cat "$D/runtime"); do case "$MP" in *" ${a%%=*} "*) ;; *) refuse "runtime '${a%%=*}' is not a parameter of $KO" ;; esac; done
+    grep -aqF "doorbell self-test passed" "$KO" || refuse "$KO has no 'doorbell self-test passed' string: not the 0003 build the health check waits for"
+    BE=$(order | head -1) # the check passed: the booted entry is first now and unique
+    OST=$(ostree_of "$BE")
+    [ -n "$OST" ] && grep -qwF -- "$OST" "$CMDLINE" || refuse "the first entry $BE is not this boot's ($OST)"
+    WOULD=$(order "$ENTRY.conf" | head -2 | tr '\n' ' ')
+    [ "$WOULD" = "$EF $BE " ] || refuse "with $ENTRY added, blscfg's order would start '$WOULD', not '$EF $BE'"
+    { echo "base=$BE"; echo "ostree=$OST"; echo "kernel=$(uname -r)"; echo "pin=$(cat "$D/PIN")"; echo "since=$(date '+%F %T')"; } > "$D/enabled.tmp"
+    mv -f "$D/enabled.tmp" "$D/enabled"; rm -f "$D/disabled" "$ATT"; sync
+    sed -e "s/^title .*/title BC5 pinned amdgpu (bc5-pin; falls back to stock)/" -e "s/^version .*/version 999/" \
+        -e "s|^options \(.*\)|options \1 $ADD|" "$BE" > "$EF.tmp"
+    grep -q '^version ' "$EF.tmp" || sed -i '1a version 999' "$EF.tmp"
+    mv -f "$EF.tmp" "$EF"; sync
+    if [ "$(grep -c '^options' "$EF")" != 1 ] || ! grep -qw 'bc5.pin=1' "$EF" || [ "$(order | head -2 | tr '\n' ' ')" != "$EF $BE " ]; then
+        disable "enable could not verify the entry it wrote"; exit 1
+    fi
+    ge set boot_success=0 boot_counter=1
+    say "enabled. Entry $EF (entry 0, the default; entry 1 = $BE, the fall-back):"; sed 's/^/    /' "$EF"
+    say "grubenv: $(genv). The next boot is pinned (a warm 'systemctl reboot' from this 8-core boot, or any later boot)"
+    ;;
+disable)
+    needroot
+    if [ -e "$D/enabled" ] || [ -e "$EF" ]; then disable "${2:-turned off by root (bc5-pin disable)}"; else say "already off ($(sed -n 's/^reason=//p' "$D/disabled" 2> /dev/null))"; fi
+    say "the running module is not touched; the next boot is stock"
+    ;;
+uninstall)
+    needroot
+    if [ -e "$D/enabled" ] || [ -e "$EF" ]; then disable "uninstalled"; fi
+    for u in $UNITS; do systemctl disable "$u" 2> /dev/null; rm -f "$UDIR/$u"; done
+    systemctl daemon-reload
+    rm -rf "$D"
+    say "units and $DD removed; logs kept in /var/log/bc5-pin"
+    ;;
+status)
+    st=off; [ -e "$D/enabled" ] && st="ENABLED since $(flag since) (base $(flag base), kernel $(flag kernel), PIN $(flag pin))"
+    [ -r "$D" ] || st="? (run as root)"
+    say "pinned mode: $st"
+    [ -e "$D/disabled" ] && say "last turned off: $(sed -n 's/^since=//p' "$D/disabled"): $(sed -n 's/^reason=//p' "$D/disabled")"
+    say "units: $(for u in $UNITS; do printf '%s=%s ' "$u" "$(systemctl is-enabled "$u" 2> /dev/null || true)"; done)"
+    say "entry $EF: $([ -e "$EF" ] && echo present || echo none); grubenv: $(genv || true)"
+    [ -f "$KO" ] && say "module: $(md5sum < "$KO" | cut -c1-32) vermagic $(modinfo -F vermagic "$KO" 2> /dev/null | cut -d' ' -f1), this kernel $(uname -r), label $(label_of "$KO")"
+    say "this boot: $(pinboot && echo PINNED-entry || echo stock-entry); pin module loaded: $(ours_loaded && echo yes || echo no); bc5_vm_nohole=$(cat "$PAR/bc5_vm_nohole" 2> /dev/null || echo -); self-test lines: $(klines | grep -cF "$(selftest)")"
+    say "run flags: $(ls "$RUN" 2> /dev/null | tr '\n' ' '); attempt marker: $(cat "$ATT" 2> /dev/null || echo none)"
+    ls -t "$L"/*.log 2> /dev/null | head -3 | while read -r f; do say "log $f:"; sed 's/^/    /' "$f"; done
+    ;;
+boot)
+    unit_log
+    say "cmdline: $(cat "$CMDLINE")"
+    if ! pinboot; then
+        if [ -e "$D/enabled" ]; then
+            if [ -e "$EF" ]; then
+                disable "the pinned boot before this one did not finish (GRUB fell back to stock: boot counter ran out; or the stock entry was picked by hand)"
+            else
+                VM=$(modinfo -F vermagic "$KO" 2> /dev/null | cut -d' ' -f1)
+                K="the kernel is $(uname -r), the module is for ${VM:-?}"; [ "$VM" = "$(uname -r)" ] || K="$K: a NEW KERNEL, the module must be rebuilt for it"
+                disable "ostree rewrote the boot entries (update, kargs, rollback or cleanup; enabled base was $(flag ostree)); $K"
+            fi
+        elif [ -e "$EF" ]; then
+            say "the entry is there without the flag (a disable cut short): finishing it"; finish_drop
+        elif [ -e "$D/disabled" ]; then
+            warn "pinned mode is OFF since $(sed -n 's/^since=//p' "$D/disabled"): $(sed -n 's/^reason=//p' "$D/disabled"). On: bash $DD/bc5-pin enable"
+        fi
+        VM=$(modinfo -F vermagic "$KO" 2> /dev/null | cut -d' ' -f1)
+        [ -f "$KO" ] && [ "$VM" != "$(uname -r)" ] && warn "the installed pin module is for $VM, this kernel is $(uname -r): pinned mode cannot run on this kernel until a module built for it is installed (bc5-pin install DIR)"
+        exit 0
+    fi
+    # a pinned-entry boot
+    if [ ! -e "$D/enabled" ]; then finish_drop; stock_now "the pinned entry booted without the flag (a disable cut short)"; exit 0; fi
+    ge set boot_success=0 boot_counter=0 && sync # the risky window: a hang or power cut from here on falls back to stock
+    say "boot_counter=0 for the risky window ($(genv)); threads $(threads)"
+    [ -e "$ATT" ] && fail_stock "the pinned boot before this one ($(cat "$ATT" 2> /dev/null)) never reached its health verdict (a hang or a power cut after greenboot had cleared the GRUB counter)"
+    echo "$(date '+%F %T') threads $(threads)" > "$ATT"; sync
+    [ -d "$R/sys/module/amdgpu" ] && fail_stock "amdgpu was already loaded at the pinned boot (the blacklist did not hold)"
+    [ -f "$KO" ] || fail_stock "no $KO"
+    WANT=$(cat "$D/PIN" 2> /dev/null); GOT=$(md5sum < "$KO" | cut -c1-32)
+    [ -n "$WANT" ] && [ "$GOT" = "$WANT" ] && [ "$GOT" = "$(flag pin)" ] || fail_stock "md5 $GOT is not PIN ($WANT, enabled with $(flag pin))"
+    case "$(cat "$R/sys/kernel/security/lockdown" 2> /dev/null)" in *"[integrity]"* | *"[confidentiality]"*) fail_stock "kernel lockdown is on" ;; esac
+    if selinux_on; then
+        LBL=$(label_of "$KO"); say "SELinux enforcing; module label ${LBL:-unknown}"
+        case "$LBL" in *:modules_object_t:*) ;; *) fail_stock "the module copy is labelled '${LBL:-unknown}', not modules_object_t (a relabel?): insmod would be denied. Fix: bash $DD/bc5-pin install DIR" ;; esac
+    fi
+    VM=$(modinfo -F vermagic "$KO" | cut -d' ' -f1)
+    [ "$VM" = "$(uname -r)" ] || fail_stock "the kernel is $(uname -r), the module is for $VM: a NEW KERNEL, the module must be rebuilt"
+    grep -qwF -- "$(flag ostree)" "$CMDLINE" || fail_stock "this boot's ostree= is not the enabled base's ($(flag ostree))"
+    [ "$(order | head -2 | tr '\n' ' ')" = "$EF $(flag base) " ] || fail_stock "blscfg's order is no longer '$ENTRY, $(flag base)': the fall-back would not be this deployment"
+    declare -A P; ORDER=() # the kernel line's amdgpu.* (insmod does not read it), then params overriding by name
+    add() { local k=${1%%=*}; [ -z "${P[$k]+x}" ] && ORDER+=("$k"); P[$k]=${1#*=}; }
+    for a in $(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^amdgpu\.//p'); do add "$a"; done
+    for a in $(cat "$D/params"); do add "$a"; done
+    ARGS=(); for k in "${ORDER[@]}"; do ARGS+=("$k=${P[$k]}"); done
+    for m in $(modinfo -F depends "$KO" | tr ',' ' '); do modprobe "$m" || fail_stock "modprobe $m failed"; done
+    say "insmod $KO ${ARGS[*]}"; sync
+    insmod "$KO" "${ARGS[@]}" &
+    IP=$!
+    for ((i = 0; i < INSMOD_S; i++)); do kill -0 $IP 2> /dev/null || break; sleep 1; done
+    if kill -0 $IP 2> /dev/null; then
+        disable "insmod did not return in $INSMOD_S s"
+        err "kernel lines:"; klines | tail -40
+        err "rebooting with sysrq b: the next boot is stock"; sync; sleep 1
+        echo b > "$R/proc/sysrq-trigger"; sleep 30
+    fi
+    wait $IP; RC=$?
+    if [ $RC != 0 ] || [ ! -d "$R/sys/module/amdgpu" ]; then
+        klines | grep amdgpu | tail -20
+        fail_stock "insmod failed (rc $RC)"
+    fi
+    ours_loaded || fail_reboot "an amdgpu without the pin build's parameters ($(cat "$D/params" "$D/runtime" | tr '\n' ' ')) is loaded"
+    ST=$(selftest)
+    for ((i = 0; i < SELFTEST_S; i++)); do klines | grep -qF "$ST" && break; sleep 1; done
+    klines | grep -qF "$ST" || fail_reboot "the kernel line '$ST' is missing $SELFTEST_S s after insmod"
+    G=$(gpu_lines); [ -z "$G" ] || fail_reboot "GPU kernel line(s) at start: $(echo "$G" | head -3 | tr '\n' '|')"
+    : > "$RUN/loaded"
+    say "pin build loaded, self-test seen: $(klines | grep -F "$ST" | tail -1)"
+    say "$(for p in compute_pin bc5_vm_nohole lockup_timeout; do [ -e "$PAR/$p" ] && printf '%s=%s ' $p "$(cat "$PAR/$p")"; done); the display manager and the GPU units start after this unit"
+    ;;
+health)
+    unit_log
+    pinboot || exit 0
+    [ -e "$RUN/loaded" ] || { say "no pinned module was loaded in this boot (bc5-pin.service decided); nothing to check"; exit 0; }
+    [ -e "$D/enabled" ] || { say "pinned mode was turned off in this boot; nothing to check"; exit 0; }
+    for ((i = 0; i < HEALTH_S; i++)); do
+        G=$(gpu_lines); [ -z "$G" ] || fail_reboot "GPU kernel line(s) during start: $(echo "$G" | head -3 | tr '\n' '|')"
+        desktop_ok && break
+        sleep 1
+    done
+    desktop_ok || fail_reboot "no desktop (display-manager active + a graphical session on seat0) within $HEALTH_S s"
+    for a in $(cat "$D/runtime"); do
+        echo "${a#*=}" > "$PAR/${a%%=*}" 2> /dev/null
+        [ "$(cat "$PAR/${a%%=*}" 2> /dev/null)" = "${a#*=}" ] || fail_reboot "could not set ${a%%=*}=${a#*=} (reads '$(cat "$PAR/${a%%=*}" 2> /dev/null)')"
+        say "set ${a%%=*}=${a#*=}"
+    done
+    G=$(gpu_lines); [ -z "$G" ] || fail_reboot "GPU kernel line(s) during start: $(echo "$G" | head -3 | tr '\n' '|')"
+    rm -f "$ATT"; sync
+    ge set boot_success=0 boot_counter=1 && sync # after greenboot's healthcheck, which clears the counter on success
+    : > "$RUN/healthy"
+    say "healthy after ${i} s: desktop up, $(cat "$D/runtime"), no GPU kernel line. The next boot is pinned again ($(genv))"
+    ;;
+stop)
+    [ -e "$D/enabled" ] || exit 0
+    unit_log
+    if staged; then
+        disable "an ostree deployment is staged (update, kargs or rebase): its finalize at this shutdown rewrites the boot entries; the next boot is the new deployment, stock"
+        exit 0
+    fi
+    if ! pinboot; then # enabled during this stock boot: keep the counter armed for the first pinned boot
+        ge set boot_success=0 boot_counter=1 && sync; say "stock boot with pinned mode enabled: boot_counter=1 for the first pinned boot ($(genv))"; exit 0
+    fi
+    [ -e "$EF" ] || { disable "the pinned entry vanished while this boot ran (ostree rewrote /boot/loader)"; exit 0; }
+    [ -e "$RUN/failed" ] && exit 0
+    T=$(threads)
+    if [ -e "$RUN/healthy" ]; then
+        ge set boot_success=0 boot_counter=1 && sync; say "healthy boot: boot_counter=1 again ($(genv))"
+    elif [ -e "$RUN/loaded" ] && [ -z "$(gpu_lines)" ] && [ "$T" -lt 16 ]; then
+        rm -f "$ATT"; sync; ge set boot_success=0 boot_counter=1 && sync
+        warn "a $T-thread boot ended before its health verdict (the 8-core helper's warm reboot); clean so far: the next boot is pinned and checked ($(genv))"
+    else
+        disable "this pinned boot shut down before its health verdict (loaded: $([ -e "$RUN/loaded" ] && echo yes || echo no), threads $T, GPU lines: $(gpu_lines | wc -l))"
+    fi
+    ;;
+*) echo "usage: bash bc5-pin install DIR|enable|disable [WHY]|status|uninstall"; exit 1 ;;
+esac

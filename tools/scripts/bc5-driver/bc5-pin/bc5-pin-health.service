@@ -1,0 +1,20 @@
+# Origin: BC5 exp 0448 notes, pinperm/bc5-pin-health.service (md5 52329c77c98d0c38071847762aec1bb8), copied unchanged except this line on 2026-12-02.
+[Unit]
+Description=BC5 bc5-pin: health verdict of a pinned boot (desktop, bc5_vm_nohole=3, no GPU kernel line), then boot_counter=1
+ConditionKernelCommandLine=bc5.pin=1
+# DefaultDependencies=no: otherwise multi-user.target would be ordered after this unit, and this unit after
+# graphical.target (itself after multi-user.target) would be a cycle; it would also hold back the 8-core helper.
+DefaultDependencies=no
+After=basic.target bc5-pin.service graphical.target greenboot-healthcheck.service systemd-user-sessions.service
+Conflicts=shutdown.target
+Before=shutdown.target
+RequiresMountsFor=/boot /var/lib /var/log
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=400
+ExecStart=/bin/bash /var/lib/bc5-pin/bc5-pin health
+
+[Install]
+WantedBy=multi-user.target

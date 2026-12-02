@@ -488,3 +488,47 @@ title), and the third title presents with flips not deferred because each flip c
 judged for it. What it leaves: the deferred path, its 100 ms give-up and the word itself (a later cut); the first
 title at the memory wall (about 13.0 GiB of GPU memory in use against the 13.0 GiB limit and 0.15 to 0.19 GiB of
 RAM available; about 16 s of each run stalled on memory).
+
+## The third title's whole-box freeze, reproduced (2026-12-01 17:19)
+
+One run of `kit/freeze/fr448.sh` on the normal build of bake 0448d, with a copy of the maintainer's save: the box
+stopped within about 2 s of a scripted hold of the touchpad button (pad state only), with 3.7 GiB of RAM available
+and no kernel line; the hardware watchdog did not reset it. The record, the next capture's design and the watchdog
+reading: `kit/freeze/FR448-RESULT-AND-NEXT.md`. HANDOFF F940.
+
+**Run 2 of the freeze reproduction** (18:18, a fresh boot): no freeze; the title's scene reload maps about 2,800
+new views in 1.5 s, imports 330 MiB in 108 objects and makes and drops about 7,600 GPU mappings while the rings run.
+Readings and the next run: `kit/freeze/FR448-RESULT-AND-NEXT.md` sections 4 to 6.
+
+**Run 3** (18:38, the same boot as run 2, without run 2's diagnostics) froze 0.86 s or a little more after the hold,
+at the start of the reload; three freezes in four starts, the survivor the run with the 100 ms fence-info reader.
+The one test build and its arms: `kit/freeze/FR448-RESULT-AND-NEXT.md` section 8.
+
+**The arms (18:57 to 20:06):** arm 1 (`BC5_DIRECT_UNMAP_NOWAIT=0`) froze; arm D (the 100 ms fence-info reader alone)
+survived twice in a row. Tally: without the reader 5 of 5 froze, with it 3 of 3 survived. Upstream v7.3 source: the
+read only signals completed fences on every ring (no register, no lock, no power call), so the reader stands in for a
+late or lost fence interrupt, or its CPU activity does; arm E separates the two. Section 9 of
+`kit/freeze/FR448-RESULT-AND-NEXT.md`.
+
+**Arm E (20:15) froze:** the same root loop on a file that calls nothing in amdgpu does not help; without the fence
+processing 6 of 6 froze, with it 3 of 3 survived. The stop comes before the reload's work reaches the backend; VRAM is
+full before every reload. Section 11 of `kit/freeze/FR448-RESULT-AND-NEXT.md` (the 7.3 source, candidates ranked).
+
+**VRAM holders (21:33):** the presenter (RADV) holds 332 MiB of the 512 MiB carve-out, the direct path 20 MiB; TTM copies
+run on sdma0 and are pipelined into later GPU work. Section 12 of `kit/freeze/FR448-RESULT-AND-NEXT.md`.
+
+**21:40:** `amdgpu.vm_update_mode=1` froze before the hold (out). The test build fz448b adds `BC5_0448_VULKAN_GTT` (the Vulkan
+side out of the carve-out) and VMA statistics: section 13 of `kit/freeze/FR448-RESULT-AND-NEXT.md`.
+
+**Correction (21:55):** fr-201415 (arm E) and fr-213541 (`vm_update_mode=1`) had the maintainer's own touchpad hold
+(mixed input); section 14 of `kit/freeze/FR448-RESULT-AND-NEXT.md`.
+
+**The picture (21:50):** his old test shortcut against bake 0448d, ranked, and the comparison kit `kit/freeze/gl448.sh`:
+`kit/GL448-PICTURE-DIFF.md`. The shared tree lacks arm c (`SERIAL=c`, F917), `REPLAY_HOST_ONLY` and the video decoder sizes fix (vd439).
+
+**Bake 0448e (candidate, 22:10):** the old shortcut's lean build had arm c compiled out; the bake ports what it did run
+(host-only replays and kept GPU timestamps after a good submission, the film fixes vd439 and vf439, the piece filter
+without the root's offsets), each on by default with a word to turn it off: `kit/BAKE-0448E.md`, kit `kit/bake0448e/`.
+
+**Bake 0448f (candidate, 23:50):** the ten-ring layout of the old shortcut's build (priv113 lean) merged into the shared tree,
+chosen at start by the module (compute_pin); arm c out. `kit/BAKE-0448F.md`, kit `kit/bake0448f/`. Not compiled yet.

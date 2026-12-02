@@ -1,0 +1,20 @@
+# Origin: BC5 exp 0448 notes, pinperm/bc5-pin.service (md5 28bb07af599e09b361273d0b0467282e), copied unchanged except this line on 2026-12-02.
+[Unit]
+Description=BC5 bc5-pin: the pinned amdgpu on every boot (load on a pinned boot, fall-back bookkeeping on a stock boot)
+After=systemd-modules-load.service systemd-udev-trigger.service local-fs.target
+# shutdown order: our ExecStop runs BEFORE ostree's finalize and greenboot's rollback trigger (units stop in reverse)
+After=ostree-finalize-staged.service greenboot-set-rollback-trigger.service
+RequiresMountsFor=/boot /var/lib /var/log
+# pin-once v3.4's list of the GPU users and consoles, plus greenboot (it must see our counter work, not race it)
+Before=display-manager.service plasmalogin.service systemd-user-sessions.service kmsconvt@tty1.service autovt@tty1.service getty@tty1.service cyan-skillfish-governor-smu.service bc250-cu-live-manager.service bc5-gpu-watch.service bc5-gpu-stall-sampler.service bc5-display-redetect.service greenboot-healthcheck.service bc5-pin-health.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=300
+TimeoutStopSec=60
+ExecStart=/bin/bash /var/lib/bc5-pin/bc5-pin boot
+ExecStop=/bin/bash /var/lib/bc5-pin/bc5-pin stop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+# The patches of the ten-ring amdgpu module, applied in this order by
+# tools/scripts/bc5-driver/bc5-driver.sh build (through experiments/0443-gpu-decides-waits/kit/build-pin.sh)
+# on OpenGamingCollective/linux at the tag of the running kernel. Each line: file, md5 (checked before a build).
+# The module built from them on 7.3.5-ogc3.1.fc45 is PIN 45644fd523cdc20214c3b7b37f2dd4ae (exp 0443, k11-0008).
+# Source of these files: branch exp/0443-gpu-decides-waits, backend/kernel-patches/ (commit 32027eae);
+# its README there describes 0001 to 0009 (0002, 0004, 0005 and 0009 are not part of this module).
+0001-amdgpu-compute-pin.patch c4e7133cb38ce9a0ff3fb3aa0a6c7ef4
+0003-amdgpu-32-compute-rings.patch 4fa2fd99b85b5a883c165ad44205bb35
+0006-amdgpu-vm-nohole-replace.patch 7e8e304ebb5d0280f67cbf53a04baa08
+0007-amdgpu-vm-nohole-flush.patch e817d5b555be4baacf37696be6d33d7d
+0008-amdgpu-vm-nohole-defer.patch a88d73d56a418821ee384588d37a7410

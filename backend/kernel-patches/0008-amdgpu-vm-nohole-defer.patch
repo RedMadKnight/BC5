@@ -1,0 +1,491 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: bc5_vm_nohole=3 keeps the old PTEs while the new BO is not resident (BC5 0008)
+
+On top of 0007; 0, 1 and 2 behave as before. A covered REPLACE (0006) whose new
+BO is not resident (no resource, or TTM_PL_SYSTEM, e.g. a dma-buf import before
+its first CS) would write PTEs without AMDGPU_PTE_VALID over valid ones under
+jobs in flight. With bc5_vm_nohole=3 (= 2 otherwise) amdgpu_vm_bo_update skips
+that write: the new mapping stays on its bo_va's invalids, the old valid PTEs
+and the held old BOs stay, and the covered pieces move to the bo_va's
+bc5_pending list. The bo_va's first update that is not skipped (a VALID one
+after its CS validation, or a clear) releases them with its fence plus the
+root PD's fences, and queues 0007's TLB flush. A BO freed before that sends its
+held pieces to vm->freed: the stock clear (which waits for the VM's jobs),
+released with that clear's fence. Every inserted mapping now starts with no
+hold (read on vm->freed). A skipped update still places the bo_va on its
+state list as a written one does (idle, or evicted for a per-VM BO not in its
+preferred domain) and resets base.moved, so amdgpu_vm_handle_moved's loop over
+needs_update cannot spin on it and the BO's next move queues it again.
+The deferral is armed only when every old BO in the range is a dma-buf import
+or pinned (amdgpu_vm_bc5_defer_safe): the held PTEs live outside the old BO's
+bo_va, and nothing would rewrite them if TTM swapped a native old BO out;
+otherwise the REPLACE takes the stock path (bc5_vm_nohole_native). When a
+deferred mapping leaves the VA tree (covered by a later REPLACE, or unmapped),
+the held pieces under it follow it (to the covered list or to vm->freed), so no
+later release or deletion clears a range that belongs to another mapping (a
+piece only partly inside goes to the stock clear). At 3 a covered_abort keeps
+each hold on its mapping in vm->freed until the stock clear's fence, and a
+REPLACE that cuts an old mapping takes the stock path for its whole range
+(bc5_vm_nohole_remainder): the cut mapping's head or tail would stay unwritten,
+and invalid under a new page table if its PTEs were a PDE-as-PTE.
+Read-only counters bc5_vm_nohole_pending, _skipped, _released. BC5 exp 0443 section 33.24.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 81fca38..1dd6c7f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -988,8 +988,12 @@ module_param_named(compute_pin, amdgpu_compute_pin, int, 0444);
+  * translation of the replaced range until a later job of the VM flushes its VMID.
+  * Read-only counters: bc5_vm_nohole_holds (old BOs held now), bc5_vm_nohole_flushes
+  * (TLB flushes done by 2).
++ * BC5 0008: 3 = 2, and when the new BO of a covered REPLACE is not resident (its
++ * PTEs would lack VALID) its update is skipped: the old valid PTEs and BOs stay
++ * until that BO's first update that writes VALID (or the stock clear if the BO
++ * goes first). Counters: bc5_vm_nohole_pending, _skipped, _released.
+  */
+-MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006/0007: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on, 2 = on + immediate TLB flush of the VM's VMIDs)");
++MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006/0007: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on, 2 = on + immediate TLB flush of the VM's VMIDs, 3 = 2 + old PTEs kept while the new BO is not resident)");
+ module_param_named(bc5_vm_nohole, amdgpu_bc5_vm_nohole, int, 0644);
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index f73f95e..c7d0ee8 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -815,7 +815,7 @@ amdgpu_gem_va_update_vm(struct amdgpu_device *adev,
+ 			dma_fence_wait(bo_va->last_pt_update, false);
+ 			upd = dma_fence_get_stub();
+ 		}
+-		amdgpu_vm_bc5_covered_done(adev, vm, upd);
++		amdgpu_vm_bc5_covered_done(adev, vm, bo_va, upd);
+ 		dma_fence_put(upd);
+ 	}
+ 
+@@ -1007,11 +1007,19 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 		{
+ 			const int mode = READ_ONCE(amdgpu_bc5_vm_nohole);
+ 
+-			fpriv->vm.bc5_nohole_armed = (mode == 1 || mode == 2) &&
++			fpriv->vm.bc5_nohole_armed = (mode == 1 || mode == 2 || mode == 3) &&
+ 				!fpriv->vm.is_compute_context && !adev->debug_vm &&
+ 				!(args->flags & AMDGPU_VM_DELAY_UPDATE);
+ 			/* BC5 0007: kept until the update below ran */
+-			fpriv->vm.bc5_flush_armed = fpriv->vm.bc5_nohole_armed && mode == 2;
++			fpriv->vm.bc5_flush_armed = fpriv->vm.bc5_nohole_armed && mode >= 2;
++			/* BC5 0008: 3 = 2, and a non-resident new BO keeps the old PTEs */
++			fpriv->vm.bc5_defer_armed = fpriv->vm.bc5_nohole_armed && mode == 3;
++			/* ... unless an old BO there could be swapped: stock path */
++			if (fpriv->vm.bc5_defer_armed &&
++			    !amdgpu_vm_bc5_defer_safe(&fpriv->vm, abo, args->va_address,
++						      args->map_size))
++				fpriv->vm.bc5_nohole_armed = fpriv->vm.bc5_flush_armed =
++					fpriv->vm.bc5_defer_armed = false;
+ 		}
+ 		r = amdgpu_vm_bo_replace_map(adev, bo_va, args->va_address,
+ 					     args->offset_in_bo, args->map_size,
+@@ -1053,6 +1061,7 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 	/* BC5 0006: nothing may stay covered once the ioctl ends */
+ 	amdgpu_vm_bc5_covered_abort(adev, &fpriv->vm);
+ 	fpriv->vm.bc5_flush_armed = false;
++	fpriv->vm.bc5_defer_armed = false;
+ 
+ error:
+ 	dma_fence_chain_free(timeline_chain);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+index d5e302c..b6c52f3 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_object.h
+@@ -94,6 +94,13 @@ struct amdgpu_bo_va {
+ 	/* BC5 0006: the next update overwrites another BO's valid PTEs: flush */
+ 	bool				bc5_needs_flush;
+ 
++	/* BC5 0008: covered pieces whose old PTEs stay until this bo_va's first
++	 * update that writes VALID PTEs (bc5_vm_nohole=3); its last update skipped
++	 */
++	struct list_head		bc5_pending;
++	bool				bc5_pending_flush;
++	bool				bc5_skipped;
++
+ 	bool				is_xgmi;
+ 
+ 	/*
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 27d0554..091fb6f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -1281,6 +1281,43 @@ void amdgpu_vm_get_memory(struct amdgpu_vm *vm,
+ 	spin_unlock(&vm->stats_lock);
+ }
+ 
++/* BC5 0008: counters (registered with 0007's below) and the release of held pieces */
++static atomic_long_t amdgpu_bc5_pending = ATOMIC_LONG_INIT(0);
++static atomic_long_t amdgpu_bc5_skipped = ATOMIC_LONG_INIT(0);
++static atomic_long_t amdgpu_bc5_released = ATOMIC_LONG_INIT(0);
++static void amdgpu_vm_bc5_release(struct amdgpu_device *adev, struct amdgpu_vm *vm,
++				  struct list_head *list, struct dma_fence *update,
++				  bool flush);
++static void amdgpu_vm_bc5_hold_put(struct amdgpu_bo_va_mapping *mapping,
++				   struct dma_fence *fence);
++
++/*
++ * BC5 0008: a deferred mapping keeps another BO's entries under it, held on its
++ * bo_va's bc5_pending. When that mapping leaves the VA tree (covered by a later
++ * REPLACE, or unmapped), the held pieces inside its range must go with it: to
++ * @dest (vm->bc5_covered, released with the covering update or deferred again,
++ * or vm->freed, the stock clear). Left on the bo_va, a later release or the
++ * bo_va's deletion would clear a range that by then belongs to another mapping.
++ */
++static void amdgpu_vm_bc5_pending_follow(struct amdgpu_bo_va *bo_va, uint64_t start,
++					 uint64_t last, struct list_head *dest)
++{
++	struct amdgpu_bo_va_mapping *pc, *pn;
++
++	if (!bo_va || list_empty(&bo_va->bc5_pending))
++		return;
++	list_for_each_entry_safe(pc, pn, &bo_va->bc5_pending, list) {
++		if (pc->last < start || pc->start > last)
++			continue;	/* outside the range */
++		/* a piece only partly inside goes to the stock clear: its range
++		 * is no longer one mapping's
++		 */
++		list_move_tail(&pc->list, (pc->start < start || pc->last > last) ?
++			       &bo_va->base.vm->freed : dest);
++		atomic_long_dec(&amdgpu_bc5_pending);
++	}
++}
++
+ /**
+  * amdgpu_vm_bo_update - update all BO mappings in the vm page table
+  *
+@@ -1384,6 +1421,28 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+ 		list_splice_init(&bo_va->valids, &bo_va->invalids);
+ 	}
+ 
++	/*
++	 * BC5 0008 (bc5_vm_nohole=3): PTEs without VALID (the BO not resident)
++	 * must not overwrite the valid PTEs a covered REPLACE kept: leave them,
++	 * keep the mappings on invalids, and wait for the BO's first update that
++	 * writes VALID (its CS validation marks this bo_va moved).
++	 */
++	if (!clear && bo && !(flags & AMDGPU_PTE_VALID) &&
++	    ((vm->bc5_defer_armed && !list_empty(&vm->bc5_covered)) ||
++	     !list_empty(&bo_va->bc5_pending))) {
++		/*
++		 * Leave through the list placement below (as a written update
++		 * does), so that amdgpu_vm_handle_moved's loop over
++		 * individual.needs_update, which relies on this call taking the
++		 * bo_va off that list, cannot spin on it; base.moved is reset, so
++		 * the BO's next move (its validation) puts it back on needs_update.
++		 */
++		bo_va->bc5_skipped = true;
++		atomic_long_inc(&amdgpu_bc5_skipped);
++		goto bc5_place;
++	}
++	bo_va->bc5_skipped = false;
++
+ 	/* BC5 0006: a REPLACE left another BO's valid PTEs under this mapping */
+ 	if (bo_va->bc5_needs_flush) {
+ 		flush_tlb = true;
+@@ -1417,6 +1476,15 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+ 			goto error_free;
+ 	}
+ 
++	/* BC5 0008: the PTEs of the held pieces are written now: release them */
++	if (!list_empty(&bo_va->bc5_pending)) {
++		amdgpu_vm_bc5_release(adev, vm, &bo_va->bc5_pending, *last_update,
++				      bo_va->bc5_pending_flush);
++		bo_va->bc5_pending_flush = false;
++		atomic_long_inc(&amdgpu_bc5_released);
++	}
++
++bc5_place:
+ 	/* If the BO is not in its preferred location add it back to
+ 	 * the evicted list so that it gets validated again on the
+ 	 * next command submission.
+@@ -1438,6 +1506,13 @@ int amdgpu_vm_bo_update(struct amdgpu_device *adev, struct amdgpu_bo_va *bo_va,
+ 		amdgpu_vm_bo_idle(&bo_va->base);
+ 	}
+ 
++	/* BC5 0008: a skipped update keeps its mappings on invalids */
++	if (bo_va->bc5_skipped) {
++		bo_va->base.moved = false;
++		r = 0;
++		goto error_free;
++	}
++
+ 	list_splice_init(&bo_va->invalids, &bo_va->valids);
+ 	bo_va->cleared = clear;
+ 	bo_va->base.moved = false;
+@@ -1622,6 +1697,8 @@ int amdgpu_vm_clear_freed(struct amdgpu_device *adev,
+ 		r = amdgpu_vm_update_range(adev, vm, false, false, true, false,
+ 					   &sync, mapping->start, mapping->last,
+ 					   0, 0, 0, NULL, NULL, &f);
++		if (mapping->bc5_hold)	/* BC5 0008 */
++			amdgpu_vm_bc5_hold_put(mapping, r ? NULL : f);
+ 		amdgpu_vm_free_mapping(adev, vm, mapping, f);
+ 		if (r) {
+ 			dma_fence_put(f);
+@@ -1798,6 +1875,7 @@ struct amdgpu_bo_va *amdgpu_vm_bo_add(struct amdgpu_device *adev,
+ 	bo_va->last_pt_update = dma_fence_get_stub();
+ 	INIT_LIST_HEAD(&bo_va->valids);
+ 	INIT_LIST_HEAD(&bo_va->invalids);
++	INIT_LIST_HEAD(&bo_va->bc5_pending);
+ 
+ 	if (!bo)
+ 		return bo_va;
+@@ -1830,6 +1908,7 @@ static void amdgpu_vm_bo_insert_map(struct amdgpu_device *adev,
+ 	struct amdgpu_bo *bo = bo_va->base.bo;
+ 
+ 	mapping->bo_va = bo_va;
++	mapping->bc5_hold = NULL;	/* BC5 0008: read on vm->freed */
+ 	list_add(&mapping->list, &bo_va->invalids);
+ 	amdgpu_vm_it_insert(mapping, &vm->va);
+ 
+@@ -2046,6 +2125,7 @@ int amdgpu_vm_bo_unmap(struct amdgpu_device *adev,
+ 
+ 	list_del(&mapping->list);
+ 	amdgpu_vm_it_remove(mapping, &vm->va);
++	amdgpu_vm_bc5_pending_follow(bo_va, mapping->start, mapping->last, &vm->freed);
+ 	mapping->bo_va = NULL;
+ 	trace_amdgpu_vm_bo_unmap(bo_va, mapping);
+ 
+@@ -2094,6 +2174,57 @@ module_param_cb(bc5_vm_nohole_holds, &amdgpu_bc5_counter_ops, &amdgpu_bc5_holds,
+ MODULE_PARM_DESC(bc5_vm_nohole_holds, "BC5 0007: old BOs held by covered REPLACEs now (read-only)");
+ module_param_cb(bc5_vm_nohole_flushes, &amdgpu_bc5_counter_ops, &amdgpu_bc5_flushes, 0444);
+ MODULE_PARM_DESC(bc5_vm_nohole_flushes, "BC5 0007: TLB flushes done for bc5_vm_nohole=2 (read-only)");
++module_param_cb(bc5_vm_nohole_pending, &amdgpu_bc5_counter_ops, &amdgpu_bc5_pending, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_pending, "BC5 0008: covered pieces held now until their new BO's first VALID update (read-only)");
++module_param_cb(bc5_vm_nohole_skipped, &amdgpu_bc5_counter_ops, &amdgpu_bc5_skipped, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_skipped, "BC5 0008: PTE updates skipped because the new BO was not resident (read-only)");
++module_param_cb(bc5_vm_nohole_released, &amdgpu_bc5_counter_ops, &amdgpu_bc5_released, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_released, "BC5 0008: held pieces released by a VALID update (read-only)");
++static atomic_long_t amdgpu_bc5_native = ATOMIC_LONG_INIT(0);
++static atomic_long_t amdgpu_bc5_remainder = ATOMIC_LONG_INIT(0);
++module_param_cb(bc5_vm_nohole_remainder, &amdgpu_bc5_counter_ops, &amdgpu_bc5_remainder, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_remainder, "BC5 0008: REPLACEs at 3 sent to the stock path because they cut an old mapping (read-only)");
++module_param_cb(bc5_vm_nohole_native, &amdgpu_bc5_counter_ops, &amdgpu_bc5_native, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_native, "BC5 0008: REPLACEs at 3 sent to the stock path: new BO not resident over an old BO whose pages TTM may swap (read-only)");
++
++/**
++ * amdgpu_vm_bc5_defer_safe - may a REPLACE at bc5_vm_nohole=3 defer (BC5 0008)
++ *
++ * @vm: the VM, its root PD reserved
++ * @bo: the new BO, reserved (NULL for PRT)
++ * @saddr: start of the range in bytes
++ * @size: size of the range in bytes
++ *
++ * A deferred REPLACE leaves the old BOs' PTEs in place, outside their own
++ * bo_va. If TTM swapped such an old BO out meanwhile, nothing would rewrite
++ * those PTEs. That is impossible for a dma-buf import (its pages are the
++ * exporter's) or a pinned BO; for any other old BO under a new BO that is not
++ * resident (which is when the deferral happens) the REPLACE takes the stock path.
++ */
++bool amdgpu_vm_bc5_defer_safe(struct amdgpu_vm *vm, struct amdgpu_bo *bo,
++			      uint64_t saddr, uint64_t size)
++{
++	struct amdgpu_bo_va_mapping *m;
++	uint64_t s, e;
++
++	if (!bo || (bo->tbo.resource && bo->tbo.resource->mem_type != TTM_PL_SYSTEM))
++		return true;	/* no deferral: the new PTEs are VALID */
++	if (!size)
++		return true;
++	s = saddr / AMDGPU_GPU_PAGE_SIZE;
++	e = s + (size - 1) / AMDGPU_GPU_PAGE_SIZE;
++	for (m = amdgpu_vm_it_iter_first(&vm->va, s, e); m;
++	     m = amdgpu_vm_it_iter_next(m, s, e)) {
++		struct amdgpu_bo *o = m->bo_va ? m->bo_va->base.bo : NULL;
++
++		if (!o || o->tbo.pin_count ||
++		    (drm_gem_is_imported(&o->tbo.base) && o->tbo.type == ttm_bo_type_sg))
++			continue;
++		atomic_long_inc(&amdgpu_bc5_native);
++		return false;
++	}
++	return true;
++}
+ 
+ static void amdgpu_vm_bc5_hold_free(struct amdgpu_vm_bc5_hold *h)
+ {
+@@ -2181,13 +2312,53 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+  * EQ_OWNER set) have signalled, so its memory lives as long as on the stock path.
+  * PD reserved, VM mutex held, as for amdgpu_vm_clear_freed().
+  */
++static void amdgpu_vm_bc5_hold_put(struct amdgpu_bo_va_mapping *mapping,
++				   struct dma_fence *fence)
++{
++	struct amdgpu_vm_bc5_hold *h = mapping->bc5_hold;
++
++	mapping->bc5_hold = NULL;
++	if (!fence) {
++		h->fence = NULL;
++		amdgpu_vm_bc5_hold_free(h);
++		return;
++	}
++	h->fence = dma_fence_get(fence);
++	atomic_long_inc(&amdgpu_bc5_holds);
++	INIT_WORK(&h->work, amdgpu_vm_bc5_hold_work);
++	if (dma_fence_add_callback(h->fence, &h->cb, amdgpu_vm_bc5_hold_cb))
++		amdgpu_vm_bc5_hold_free(h);
++}
++
+ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+-				struct amdgpu_vm *vm, struct dma_fence *update)
++				struct amdgpu_vm *vm, struct amdgpu_bo_va *bo_va,
++				struct dma_fence *update)
++{
++	struct amdgpu_bo_va_mapping *mapping;
++
++	if (list_empty(&vm->bc5_covered))
++		return;
++
++	/* BC5 0008: the bo_update skipped: keep the old PTEs and holds */
++	if (bo_va && bo_va->bc5_skipped) {
++		list_for_each_entry(mapping, &vm->bc5_covered, list)
++			atomic_long_inc(&amdgpu_bc5_pending);
++		list_splice_tail_init(&vm->bc5_covered, &bo_va->bc5_pending);
++		bo_va->bc5_pending_flush |= vm->bc5_flush_armed;
++		return;
++	}
++	amdgpu_vm_bc5_release(adev, vm, &vm->bc5_covered, update, vm->bc5_flush_armed);
++}
++
++static void amdgpu_vm_bc5_release(struct amdgpu_device *adev, struct amdgpu_vm *vm,
++				  struct list_head *list, struct dma_fence *update,
++				  bool flush)
+ {
+ 	struct amdgpu_bo_va_mapping *mapping, *next;
+ 	struct dma_fence *snap = NULL, *keep = NULL;
++	const bool pending = list != &vm->bc5_covered;
+ 
+-	if (list_empty(&vm->bc5_covered))
++	if (list_empty(list))
+ 		return;
+ 
+ 	if (!dma_resv_get_singleton(vm->root.bo->tbo.base.resv,
+@@ -2204,22 +2375,16 @@ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+ 		keep = dma_fence_get_stub();
+ 	}
+ 
+-	list_for_each_entry_safe(mapping, next, &vm->bc5_covered, list) {
+-		struct amdgpu_vm_bc5_hold *h = mapping->bc5_hold;
+-
++	list_for_each_entry_safe(mapping, next, list, list) {
+ 		list_del(&mapping->list);
+-		mapping->bc5_hold = NULL;
+-		h->fence = dma_fence_get(keep);
+-		atomic_long_inc(&amdgpu_bc5_holds);
+-		INIT_WORK(&h->work, amdgpu_vm_bc5_hold_work);
+-		if (dma_fence_add_callback(h->fence, &h->cb,
+-					   amdgpu_vm_bc5_hold_cb))
+-			amdgpu_vm_bc5_hold_free(h);
++		if (pending)
++			atomic_long_dec(&amdgpu_bc5_pending);
++		amdgpu_vm_bc5_hold_put(mapping, keep);
+ 		amdgpu_vm_free_mapping(adev, vm, mapping, keep);
+ 	}
+ 	dma_fence_put(keep);
+ 
+-	if (vm->bc5_flush_armed)
++	if (flush)
+ 		amdgpu_vm_bc5_flush_after(vm, update);
+ }
+ 
+@@ -2240,9 +2405,16 @@ void amdgpu_vm_bc5_covered_abort(struct amdgpu_device *adev,
+ 	list_for_each_entry_safe(mapping, next, &vm->bc5_covered, list) {
+ 		struct amdgpu_vm_bc5_hold *h = mapping->bc5_hold;
+ 
+-		mapping->bc5_hold = NULL;
+-		h->fence = NULL;
+-		amdgpu_vm_bc5_hold_free(h);
++		/* BC5 0008: at 3 the hold stays with the mapping on vm->freed and
++		 * amdgpu_vm_clear_freed releases it with the clear's fence (a piece
++		 * from a pending list has its old BO's entries in the table until
++		 * then); at 1 and 2 as booted: dropped at once
++		 */
++		if (!vm->bc5_defer_armed) {
++			mapping->bc5_hold = NULL;
++			h->fence = NULL;
++			amdgpu_vm_bc5_hold_free(h);
++		}
+ 		list_move(&mapping->list, &vm->freed);
+ 	}
+ }
+@@ -2280,6 +2452,19 @@ static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 	/* Now gather all removed mappings */
+ 	tmp = amdgpu_vm_it_iter_first(&vm->va, saddr, eaddr);
+ 	while (tmp) {
++		/*
++		 * BC5 0008 (bc5_vm_nohole=3): a REPLACE that cuts an old mapping
++		 * takes the stock path for the whole range. The cut mapping's head
++		 * or tail stays on its bo_va's invalids, unwritten until that BO's
++		 * next update; if its PTEs were a PDE-as-PTE, the new update's page
++		 * table leaves them invalid under jobs in flight. 1 and 2: as booted.
++		 */
++		if (bc5_cover && vm->bc5_defer_armed &&
++		    (tmp->start < saddr || tmp->last > eaddr)) {
++			bc5_cover = false;
++			atomic_long_inc(&amdgpu_bc5_remainder);
++		}
++
+ 		/* Remember mapping split at the start */
+ 		if (tmp->start < saddr) {
+ 			before->start = tmp->start;
+@@ -2332,6 +2517,8 @@ static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 				tmp->bc5_hold = h;
+ 			}
+ 		}
++		amdgpu_vm_bc5_pending_follow(tmp->bo_va, tmp->start, tmp->last,
++					     tmp->bc5_hold ? &vm->bc5_covered : &vm->freed);
+ 		tmp->bo_va = NULL;
+ 		list_add(&tmp->list, tmp->bc5_hold ? &vm->bc5_covered : &vm->freed);
+ 		trace_amdgpu_vm_bo_unmap(NULL, tmp);
+@@ -2458,6 +2645,14 @@ void amdgpu_vm_bo_del(struct amdgpu_device *adev,
+ 	list_del(&bo_va->base.vm_status);
+ 	spin_unlock(&vm->individual_lock);
+ 
++	/* BC5 0008: the BO goes before any VALID update: its held pieces take the
++	 * stock clear (which waits for the VM's jobs) and are released with it
++	 */
++	list_for_each_entry_safe(mapping, next, &bo_va->bc5_pending, list) {
++		list_move(&mapping->list, &vm->freed);
++		atomic_long_dec(&amdgpu_bc5_pending);
++	}
++
+ 	list_for_each_entry_safe(mapping, next, &bo_va->valids, list) {
+ 		list_del(&mapping->list);
+ 		amdgpu_vm_it_remove(mapping, &vm->va);
+@@ -3022,6 +3217,8 @@ void amdgpu_vm_fini(struct amdgpu_device *adev, struct amdgpu_vm *vm)
+ 		}
+ 
+ 		list_del(&mapping->list);
++		if (mapping->bc5_hold)	/* BC5 0008 */
++			amdgpu_vm_bc5_hold_put(mapping, NULL);
+ 		amdgpu_vm_free_mapping(adev, vm, mapping, NULL);
+ 	}
+ 
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index b0e3c02..ee35b46 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -399,6 +399,8 @@ struct amdgpu_vm {
+ 	bool			bc5_nohole_armed;
+ 	/* BC5 0007: set by the VA ioctl for bc5_vm_nohole=2, until its update ran */
+ 	bool			bc5_flush_armed;
++	/* BC5 0008: set by the VA ioctl for bc5_vm_nohole=3, until its update ran */
++	bool			bc5_defer_armed;
+ 	/* BC5 0007: the newest covering update to flush after; work flushes it */
+ 	spinlock_t		bc5_flush_lock;
+ 	struct dma_fence	*bc5_flush_fence;
+@@ -577,7 +579,10 @@ int amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 				struct amdgpu_vm *vm,
+ 				uint64_t saddr, uint64_t size);
+ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+-				struct amdgpu_vm *vm, struct dma_fence *update);
++				struct amdgpu_vm *vm, struct amdgpu_bo_va *bo_va,
++				struct dma_fence *update);
++bool amdgpu_vm_bc5_defer_safe(struct amdgpu_vm *vm, struct amdgpu_bo *bo,
++			      uint64_t saddr, uint64_t size);
+ void amdgpu_vm_bc5_covered_abort(struct amdgpu_device *adev,
+ 				 struct amdgpu_vm *vm);
+ struct amdgpu_bo_va_mapping *amdgpu_vm_bo_lookup_mapping(struct amdgpu_vm *vm,

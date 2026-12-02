@@ -22,6 +22,15 @@
 # FR448_HOLD_AT (s after the emulator's start, default 50: he pressed 52 s in), FR448_HOLD_S (default 15),
 # FR448_SECS (default 120), FR448_LEAN=1 (the lean build, as his run was: it keeps no fps lines, so the hold comes at
 # FR448_HOLD_AT without the "is presenting" test).
+# For the freeze test build (kit/freeze/mkfz448.py, one arm per run; the arms in FR448-RESULT-AND-NEXT.md section 8):
+#   FR448_EMU=<binary>     the emulator binary for this run (default: the shared one the launcher picks); for the test
+#                          build its NORMAL binary from d/privfz448 (or its lean one with FR448_LEAN=1)
+#   FR448_WORDS="A=1 B=2"  words given to the emulator for this run only (the arm's switch); written in meta.txt
+#   FR448_READER=1         arm D: as in run 2, read amdgpu_fence_info every 100 ms as root (sudo -n) on the box for the
+#                          whole run, into fences.log beside the run (nothing else of run 2's diagnostics)
+#   FR448_READER_FILE=name arm E (with FR448_READER=1): the same root loop at 100 ms on DRM's "name" file in the same
+#                          debugfs directory, which calls nothing in amdgpu: the loop without the fence processing
+#                          (FR448-RESULT-AND-NEXT.md section 9)
 # ONE RUN PER BOOT: a second start on the same boot is refused (FR448_AGAIN=1 overrides, the top session's call).
 # Refuses on a GPU kernel line of this boot (R55), with an emulator or one of our units running, with the box lock held.
 set -u
@@ -47,9 +56,17 @@ if [ "$DRY" != 1 ]; then
     systemctl --user list-units --no-legend --plain --state=active 'bc5-za-*' 'bc5-zs-*' 'bc5-any-*' 'bc5-fr-*' 'x448*' 2> /dev/null | grep -v "^x448fr\." | grep -q . && stop "another unit of ours is active"
     [ -s "$L" ] && stop "the box lock is held: $(head -c 160 "$L")"
 fi
+EMUBIN=${FR448_EMU:-}; WORDS=${FR448_WORDS:-}; READER=${FR448_READER:-0}
+[ -z "$EMUBIN" ] || [ -x "$EMUBIN" ] || stop "FR448_EMU is not an executable: $EMUBIN"
+for w in $WORDS; do case "$w" in [A-Z]*=*) ;; *) stop "FR448_WORDS holds $w, not NAME=value" ;; esac; done
+[ "$READER" = 1 ] && { sudo -n true 2> /dev/null || stop "FR448_READER=1 needs sudo -n (the top session's)"; }
+RFILE=${FR448_READER_FILE:-amdgpu_fence_info}
+case "$RFILE" in amdgpu_fence_info | name) ;; *) stop "FR448_READER_FILE is amdgpu_fence_info or name, not $RFILE" ;; esac
+[ "$RFILE" = name ] && [ "$READER" != 1 ] && stop "FR448_READER_FILE=name needs FR448_READER=1"
 tag=fr-$(date +%H%M%S); D=$A/$tag; [ -e "$D" ] && stop "$D exists already"
 mkdir -p "$D/wd/_SaveData" || exit 1
-[ "$DRY" = 1 ] || echo "$BOOT" > "$D/boot.txt" # a dry check is not a run of this boot
+[ "$DRY" = 1 ] || echo "$BOOT" > "$D/boot.txt"
+echo "tag $tag emu ${EMUBIN:-(shared)} lean $LEAN words [$WORDS] reader $READER $RFILE hold_at $HOLD_AT hold_s $HOLD_S" > "$D/meta.txt" # a dry check is not a run of this boot
 # ---- what would keep a record of a hard freeze, as it is now ----
 say "the box before the run: boot $BOOT; sysrq $(cat /proc/sys/kernel/sysrq 2> /dev/null); panic_on_oops $(cat /proc/sys/kernel/panic_on_oops 2> /dev/null); pstore entries $(ls -1 /sys/fs/pstore 2> /dev/null | wc -l); runtime watchdog $(systemctl show -p RuntimeWatchdogUSec --value 2> /dev/null); bc5-gpu-watch $(systemctl is-active bc5-gpu-watch.service 2> /dev/null); the hang dump $(ls -1 /usr/local/bin/bc5-gpu-hang-dump 2> /dev/null | wc -l) (1: installed); MemAvailable $(awk '/^MemAvailable:/{printf "%.2f GiB", $2/1048576}' /proc/meminfo)"
 # ---- his save: a copy, and the original's checksum ----
@@ -72,8 +89,8 @@ if [ "$DRY" = 1 ]; then
 fi
 [ "${FR448_NOWAIT:-0}" = 1 ] || { say "starting in 20 s (time to start the two streams)"; sleep 20; }
 wl=$(ls -1 "/run/user/$(id -u)/" 2> /dev/null | grep -m1 -E '^wayland-[0-9]+$'); wl=${wl:-wayland-0}
-KP=""; SP=""
-trap '[ -n "$KP" ] && kill "$KP" 2> /dev/null; [ -n "$SP" ] && kill "$SP" 2> /dev/null; grep -q "fr448" "$L" 2> /dev/null && : > "$L"' EXIT
+KP=""; SP=""; RP=""
+trap '[ -n "$KP" ] && kill "$KP" 2> /dev/null; [ -n "$SP" ] && kill "$SP" 2> /dev/null; [ -n "$RP" ] && sudo -n kill "$RP" 2> /dev/null; grep -q "fr448" "$L" 2> /dev/null && : > "$L"' EXIT
 trap 'exit 1' TERM INT
 echo "exp0448 $(date '+%F %T') exp0448 fr448: the freeze reproduction, run $tag, until $(date -d "+$((SECS / 60 + 2)) min" +%H:%M)" > "$L"
 ev() { echo "$(date '+%T.%N' | cut -c1-12) $*" >> "$EV"; }
@@ -84,9 +101,21 @@ ev() { echo "$(date '+%T.%N' | cut -c1-12) $*" >> "$EV"; }
       sync -f "$D" 2> /dev/null || sync
       sleep 1
   done ) & SP=$!
+if [ "$READER" = 1 ]; then # arm D: run 2's fence-info reader, alone; arm E: the same loop on DRM's "name" file
+    FI=$(sudo -n sh -c 'ls -d /sys/kernel/debug/dri/*/amdgpu_fence_info 2> /dev/null | head -1')
+    [ -n "$FI" ] || stop "no amdgpu_fence_info in debugfs"
+    PAT="^--- ring|Last signaled|Last emitted"
+    if [ "$RFILE" = name ]; then # the same directory, a file of DRM's core that calls nothing in amdgpu
+        FI=${FI%/amdgpu_fence_info}/name; PAT=.
+        sudo -n test -r "$FI" || stop "no $FI"
+    fi
+    sudo -n sh -c 'while :; do printf "%s " "$(date +%T.%N | cut -c1-12)"; grep -E "$2" "$1" | tr -s " " | tr "\n" " "; echo; sleep 0.1; done' _ "$FI" "$PAT" >> "$D/fences.log" 2>&1 & RP=$!
+    ev "reader: $FI every 0.1 s as root"
+fi
 g0=$(gk); f0=$(ls -1 "$HOME/bc5-data/captures/faults" 2> /dev/null | wc -l)
-ev "start: lean $LEAN, hold at $HOLD_AT s for $HOLD_S s, $SECS s in all"
-env XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY="$wl" BC5_LEAN="$LEAN" BC5_LOGS=1 BC5_TITLE_SCRIPT="$LA" KYTY_BC5_SAVEDATA_DIR="$D/wd/_SaveData" KYTY_BC5_INPUT_CMD="$CMD" BC5_PLAY_LOG="$D/play.log" BC5_MOUNT_LOG="$D/mount.log" FR448_PATH="$GAME" systemd-run --user --scope --collect --unit="bc5-$tag" /usr/bin/bash -c 'ulimit -c 0; exec "$HOME/bc5-work/play-any.sh" "$FR448_PATH"' > /dev/null 2>&1 &
+ev "start: lean $LEAN, hold at $HOLD_AT s for $HOLD_S s, $SECS s in all; emu ${EMUBIN:-(shared)}; words [$WORDS]; reader $READER"
+# shellcheck disable=SC2086
+env $WORDS ${EMUBIN:+BC5_EMU=$EMUBIN} XDG_RUNTIME_DIR="/run/user/$(id -u)" WAYLAND_DISPLAY="$wl" BC5_LEAN="$LEAN" BC5_LOGS=1 BC5_TITLE_SCRIPT="$LA" KYTY_BC5_SAVEDATA_DIR="$D/wd/_SaveData" KYTY_BC5_INPUT_CMD="$CMD" BC5_PLAY_LOG="$D/play.log" BC5_MOUNT_LOG="$D/mount.log" FR448_PATH="$GAME" systemd-run --user --scope --collect --unit="bc5-$tag" /usr/bin/bash -c 'ulimit -c 0; exec "$HOME/bc5-work/play-any.sh" "$FR448_PATH"' > /dev/null 2>&1 &
 LP=$!
 for _ in $(seq 1 120); do emu && break; sleep 0.5; done
 emu || { ev "the emulator did not start"; stop "the emulator did not start (see $D/play.log)"; }

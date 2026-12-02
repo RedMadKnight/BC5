@@ -1,0 +1,103 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: optionally pin compute entities to one ring
+
+Add the module parameter compute_pin (default 0). With compute_pin=1 a
+context's compute ring index i is bound to the (i mod n)-th kernel
+compute ring of the context's priority for the entity's life, as
+amdgpu_ctx_init_entity already does for VCN/UVD with a load-picked ring.
+An emulated queue that waits on the GPU (WAIT_REG_MEM) for a label that
+another index writes then never shares a hardware queue with its writer.
+Also raise the compute entities per context (and AMDGPU_MAX_ENTITY_NUM)
+from 4 to 8, so all 7 normal-priority compute rings of gfx10 can be named.
+
+Against Linux v7.3.4 (8310b43a). License: GPL-2.0, as the kernel.
+Not applied by any BC5 build; see backend/kernel-patches/README.md.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+index a63404a..99918c3 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -250,6 +250,7 @@ extern int amdgpu_si_support;
+ extern int amdgpu_cik_support;
+ #endif
+ extern int amdgpu_num_kcq;
++extern int amdgpu_compute_pin;
+ 
+ #define AMDGPU_VCNFW_LOG_SIZE (32 * 1024)
+ #define AMDGPU_UMSCHFW_LOG_SIZE (32 * 1024)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+index d53259a..0dcf933 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.c
+@@ -34,7 +34,7 @@
+ 
+ const unsigned int amdgpu_ctx_num_entities[AMDGPU_HW_IP_NUM] = {
+ 	[AMDGPU_HW_IP_GFX]	=	1,
+-	[AMDGPU_HW_IP_COMPUTE]	=	4,
++	[AMDGPU_HW_IP_COMPUTE]	=	8,
+ 	[AMDGPU_HW_IP_DMA]	=	2,
+ 	[AMDGPU_HW_IP_UVD]	=	1,
+ 	[AMDGPU_HW_IP_VCE]	=	1,
+@@ -252,6 +252,19 @@ static int amdgpu_ctx_init_entity(struct amdgpu_ctx *ctx, u32 hw_ip,
+ 		sched = drm_sched_pick_best(scheds, num_scheds);
+ 		scheds = &sched;
+ 		num_scheds = 1;
++	} else if (hw_ip == AMDGPU_HW_IP_COMPUTE && amdgpu_compute_pin) {
++		/*
++		 * Pinned: a user queue that waits on the GPU (WAIT_REG_MEM) for
++		 * a label written by another index must never share a ring with
++		 * that writer, so the index names the ring and never moves.
++		 */
++		sched = scheds[ring % num_scheds];
++		if (!sched->ready) {
++			r = -ENODEV;
++			goto error_free_entity;
++		}
++		scheds = &sched;
++		num_scheds = 1;
+ 	}
+ 
+ 	r = drm_sched_entity_init(&entity->entity, drm_prio, scheds, num_scheds,
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+index a4b89ec..83cfff1 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ctx.h
+@@ -34,7 +34,7 @@ struct drm_file;
+ struct amdgpu_fpriv;
+ struct amdgpu_ctx_mgr;
+ 
+-#define AMDGPU_MAX_ENTITY_NUM 4
++#define AMDGPU_MAX_ENTITY_NUM 8
+ 
+ struct amdgpu_ctx_entity {
+ 	uint32_t		hw_ip;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 6927802..6a5375e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -231,6 +231,7 @@ int amdgpu_tmz = -1; /* auto */
+ uint amdgpu_freesync_vid_mode;
+ int amdgpu_reset_method = -1; /* auto */
+ int amdgpu_num_kcq = -1;
++int amdgpu_compute_pin;
+ int amdgpu_smartshift_bias;
+ int amdgpu_use_xgmi_p2p = 1;
+ int amdgpu_vcnfw_log;
+@@ -958,6 +959,17 @@ module_param_named(bad_page_threshold, amdgpu_bad_page_threshold, int, 0444);
+ MODULE_PARM_DESC(num_kcq, "number of kernel compute queue user want to setup (8 if set to greater than 8 or less than 0, only affect gfx 8+)");
+ module_param_named(num_kcq, amdgpu_num_kcq, int, 0444);
+ 
++/**
++ * DOC: compute_pin (int)
++ * Pin each compute entity of a context to one kernel compute ring instead of
++ * load-balancing it. With 1, the ring index a CS names (0 .. N-1) selects the
++ * (index % number of rings) ring of the context's priority, for the entity's
++ * whole life, so every job of that index runs on one hardware queue in order.
++ * 0 (default) keeps the stock load balancing.
++ */
++MODULE_PARM_DESC(compute_pin, "Pin compute ring index i to the i-th kernel compute ring of the context's priority (0 = load balance (default), 1 = pin)");
++module_param_named(compute_pin, amdgpu_compute_pin, int, 0444);
++
+ /**
+  * DOC: vcnfw_log (int)
+  * Enable vcnfw log output for debugging, the default is disabled.
