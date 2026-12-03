@@ -1,0 +1,1245 @@
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+index 1eb97b5..b2a2e02 100644
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -1292,7 +1292,15 @@ static std::atomic<uint64_t> g_unready_label {0};
+ static std::mutex            g_unready_mutex;
+ static std::vector<uint64_t> g_unready_writes; // the labels that buffer writes past its wait
+ static bool acb_ready(const uint32_t* ib, uint32_t num_dwords);
+-static bool ring_will_satisfy(const uint32_t* p, bool is64, int ring); // experiment 0055
++static bool pl448_one_ib();                                             // exp 0448 (tag pl448f): bc5-ring decides the placement
++static void pl448_run_begin();                                          // exp 0448 (tag pl448f2): a queue's run, decided once
++static bool pl448_run_add(int queue, const uint32_t* ib, uint32_t n); // exp 0448 (tag pl448f2): the run with this acb can be placed
++static bool pl448_escape(uint64_t held_ns);                             // exp 0448 (tag pl448e): a queue held 2 s is placed anyway
++static void cy448_tick();                                               // exp 0448 (tag cy448): a stand-off of ring heads, released
++#ifndef BC5_LEAN
++static void qk439_start(); // exp 0448 (tag qk448): the spawner, started when the device opens
++#endif
++static bool ring_will_satisfy(const uint32_t* p, bool is64, int ring, bool no_wait = false); // experiment 0055
+ static bool wait_trace();                                        // experiment 0133
+ static void describe_pending(uint64_t a, char* out, size_t cap); // experiment 0133
+ static void journal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+@@ -1350,6 +1358,78 @@ static void frame_profile_done(bool game_thread, uint64_t queued_ns, uint64_t do
+ static void frame_profile_flip(double drain_ms);
+ static bool async_on();
+ static bool on_game_thread(); // the submitting thread is the game's, not the doorbell consumer's
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++// exp 0448 (tags gw448, gw448b): where the game thread waits (one slot: the game thread's only), and a title thread's
++// wait for its GPU event queue (one slot: the last to enter), for the fault record
++static uint64_t gw448_now() { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
++static std::atomic<uint64_t>    g_gw448_eq_since {0}; // 0: no title thread waits for its event queue now
++static std::atomic<long>        g_gw448_eq_tid {0};
++struct Gw448Slot { // exp 0448 (tag gw448c): one thread's named wait
++	std::atomic<long>        tid {0};
++	std::atomic<const char*> where {nullptr};
++	std::atomic<int>         arg {-1};
++	std::atomic<uint64_t>    since {0};
++};
++static Gw448Slot g_gw448[32];
++static Gw448Slot* gw448_slot() {
++	static thread_local Gw448Slot* mine = [] {
++		const long t = static_cast<long>(syscall(SYS_gettid));
++		for (Gw448Slot& x: g_gw448) {
++			long z = 0;
++			if (x.tid.compare_exchange_strong(z, t)) return &x;
++		}
++		return static_cast<Gw448Slot*>(nullptr); // more than 32 threads: this one is not recorded
++	}();
++	return mine;
++}
++struct Gw448 {
++	Gw448Slot*  s = nullptr;
++	const char* prev = nullptr;
++	int         prev_arg = -1;
++	uint64_t    prev_since = 0;
++	explicit Gw448(const char* where, int arg = -1) : s(gw448_slot()) {
++		if (s == nullptr) return;
++		prev       = s->where.exchange(where);
++		prev_arg   = s->arg.exchange(arg);
++		prev_since = s->since.exchange(gw448_now());
++	}
++	~Gw448() {
++		if (s == nullptr) return;
++		s->where = prev;
++		s->arg   = prev_arg;
++		s->since = prev_since;
++	}
++};
++struct Gw448Eq { // tag gw448b: any thread
++	Gw448Eq() {
++		g_gw448_eq_tid   = static_cast<long>(syscall(SYS_gettid));
++		g_gw448_eq_since = gw448_now();
++	}
++	~Gw448Eq() { g_gw448_eq_since = 0; }
++};
++static void gw448_line() { // the fault's lines: every thread standing in a named wait, and the title's event-queue wait
++	const uint64_t now = gw448_now(), e0 = g_gw448_eq_since.load();
++	int            n   = 0;
++	for (const Gw448Slot& x: g_gw448) {
++		const char* w = x.where.load();
++		const long  t = x.tid.load();
++		if (w == nullptr || t == 0) continue;
++		char comm[32] = "?";
++		if (FILE* f = std::fopen(("/proc/self/task/" + std::to_string(t) + "/comm").c_str(), "r"); f != nullptr) {
++			if (std::fgets(comm, sizeof comm, f) == nullptr) std::snprintf(comm, sizeof comm, "?");
++			std::fclose(f);
++		}
++		for (char& c: comm) if (c == '\n') c = 0;
++		const uint64_t t0 = x.since.load();
++		std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): at the fault thread %ld (%s) waits in %s (%d) for %.3f s\n", t, comm, w, x.arg.load(), t0 != 0 && now > t0 ? static_cast<double>(now - t0) / 1e9 : 0.0);
++		n++;
++	}
++	if (n == 0) std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): at the fault no thread stands in a named wait\n");
++	if (e0 != 0) std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): title thread %ld waits for its GPU event queue (kevent) for %.3f s\n", g_gw448_eq_tid.load(), static_cast<double>(now - e0) / 1e9);
++	else std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): no title thread waits for its GPU event queue\n");
++	std::fflush(stderr);
++}
++#endif
+ static void frame_profile_wait(bool game_thread, bool cap, double ms);
+ static void frame_profile_eqwait(double ms); // the render thread's wait for its event queues
+ static void frame_profile_post(double ms);   // a soft-CP pass on the completion thread
+@@ -1389,7 +1469,9 @@ static std::atomic<uint64_t>        g_submits {0};
+ static std::atomic<uint64_t>        g_packets {0};
+ static uint64_t                     g_skipped[256];
+ static std::atomic<uint64_t>        g_waits_timed_out {0};
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ static std::atomic<uint64_t>        g_wto_last_ns {0}; // exp 0439 (tag p109): the last soft-CP wait that timed out (now_ns)
++#endif
+ // Experiment 0343: the soft CP's label polls journaled and, in a replay, bounded. t_wait_bound_ns is
+ // the deadline of a WAIT_REG_MEM poll on this thread (0: the 2-s deadline of the standalone soft CP
+ // and of the ring thread's own pass; the completion threads set BC5_DIRECT_SOFT_WAIT_MS around the
+@@ -2183,6 +2265,9 @@ static void soft_wait_done(const uint32_t* p, bool is64, uint64_t a, uint32_t fu
+ }
+ 
+ static void wait_reg_mem(const uint32_t* p, bool is64) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	const Direct::Gw448 gw448("a soft-CP wait served on the CPU"); // exp 0448 (tag gw448b)
++#endif
+ 	if (t_ro112) { // exp 0439 (tag ro112): the GPU already passed this wait
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 		g_ro112_waits++;
+@@ -2271,7 +2356,9 @@ static void wait_reg_mem(const uint32_t* p, bool is64) {
+ 			}
+ #endif
+ 			g_waits_timed_out++;
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 			g_wto_last_ns.store(now_ns()); // exp 0439 (tag p109)
++#endif
+ 			soft_wait_done(p, is64, a, function, t0, true); // experiment 0343
+ 			LOGF_COLOR(Log::Color::Yellow, "[bc5-cp] WAIT_REG_MEM%s on 0x%" PRIx64 " timed out (fn %u ref 0x%x), continuing\n",
+ 			           is64 ? "64" : "", a, function, p[4]);
+@@ -2787,6 +2874,7 @@ static void queue_consumer_thread() {
+ 		uint64_t count          = 0;
+ 		uint64_t deferred_since = 0; // direct mode: this queue's next IB waits on another queue
+ 		uint64_t deferred_report = 0; // when the deferral was last journaled (run 118)
++		uint64_t pl_since        = 0; // exp 0448 (tag pl448e): since when this queue's next acb is held by its placement
+ 	};
+ 	std::vector<State> states;
+ 	uint64_t           idle_ticks = 0;
+@@ -2855,8 +2943,11 @@ static void queue_consumer_thread() {
+ 			// the game reset the label — a slot label is only set for two frames).
+ 			uint32_t take = pending;
+ 			if (g_direct_rings) {
+-				bool     ready     = true;
+-				uint32_t ready_len = 0;
++				bool       ready     = true;
++				uint32_t   ready_len = 0;
++				const bool pl1       = Direct::pl448_one_ib(); // exp 0448 (tag pl448f2): the queue's run, cut before an unplaceable acb
++				bool       pl_held   = false;
++				if (pl1) Direct::pl448_run_begin();
+ 				for (uint32_t k = 0; k < pending && ready;) {
+ 					const uint32_t off = (r + k) % n;
+ 					const uint32_t hh  = ring[off];
+@@ -2865,14 +2956,21 @@ static void queue_consumer_thread() {
+ 						const uint64_t ta = (ring[off + 1] & ~3u) | (static_cast<uint64_t>(ring[off + 2] & 0xffu) << 32u);
+ 						const uint32_t tn = ring[off + 3] & 0xfffffu;
+ 						if (ta != 0 && tn != 0 && !Direct::acb_ready(reinterpret_cast<const uint32_t*>(ta), tn)) ready = false;
++						else if (pl1 && ta != 0 && tn != 0 && !Direct::pl448_run_add(t_queue_idx, reinterpret_cast<const uint32_t*>(ta), tn)) ready = false, pl_held = ready_len == 0;
+ 					}
+ 					k += ll;
+ 					if (ready) ready_len = k < pending ? k : pending;
+ 				}
+ 				const uint64_t now = now_ns();
++				if (!pl_held) s.pl_since = 0; // tag pl448e
+ 				if (!ready && ready_len != 0) {
+ 					take             = ready_len;
+ 					s.deferred_since = 0;
++				} else if (pl_held) { // tag pl448f: held in its queue until a ring qualifies; the others are served
++					if (s.pl_since == 0) s.pl_since = now;
++					s.deferred_since = 0;
++					if (!Direct::pl448_escape(now - s.pl_since)) continue;
++					s.pl_since = 0; // tag pl448e: the slice is taken; its acbs are placed without the hold
+ 				} else if (!ready) {
+ 					if (s.deferred_since == 0) s.deferred_since = now;
+ 					if (now - s.deferred_since >= 1'000'000'000ull && now - s.deferred_report >= 1'000'000'000ull) {
+@@ -2972,6 +3070,7 @@ static void queue_consumer_thread() {
+ 			idle_ticks = 0;
+ 		} else {
+ 			idle_ticks++;
++			Direct::cy448_tick(); // exp 0448 (tag cy448): only when bc5-ring idles
+ 		}
+ 		// Experiment 0415 (ls415): the poll's period is 200 us, the long-idle sleep 5 times it. The counters say how many
+ 		// passes found work right after a sleep.
+@@ -3254,6 +3353,7 @@ static void journal(const char* fmt, ...) {
+ 			va_start(ap, fmt);
+ 			std::vfprintf(f, fmt, ap);
+ 			va_end(ap);
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 			if (ef_on()) { // exp 0439 (tag ew439): the journal's last seconds survive a crash
+ 				static std::atomic<uint64_t> synced {0};
+ 				const uint64_t               now = SoftCp::now_ns();
+@@ -3263,6 +3363,7 @@ static void journal(const char* fmt, ...) {
+ 					fdatasync(fileno(f));
+ 				}
+ 			}
++#endif
+ 		}
+ 		return;
+ 	}
+@@ -3530,6 +3631,9 @@ static void init_once_locked() {
+ 	oo.gws_count  = 64;
+ 	oo.gds_shadow = true;
+ 	g_dev = bc5::direct::Device::open(kRenderNode, oo);
++#ifndef BC5_LEAN
++	qk439_start(); // exp 0448 (tag qk448): no job is queued yet, so its child's close of the DRM fd waits for nothing
++#endif
+ 	if (!g_dev) {
+ 		LOGF_COLOR(Log::Color::Red, "[bc5-direct] device open failed; staying on the soft CP\n");
+ 		g_stage = Stage::Off;
+@@ -5340,6 +5444,9 @@ static void gv439_census(const DState& S) {
+ }
+ #endif
+ static void direct_sync_one(DState& S, bool force) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	const Gw448 gw448("the import of the title's memory (direct_sync_one)", force ? 1 : 0); // exp 0448 (tag gw448b)
++#endif
+ 	if (!g_dev) return;
+ 	const uint64_t now = SoftCp::now_ns();
+ 	// Experiment 0037: at most every 50 ms, unless the guest's ranges changed since the last sync
+@@ -5947,6 +6054,9 @@ static void w432_thread() {
+ // is younger than 100 ms; urgent calls (an
+ // operand of the IB is unmapped, -EFAULT from a submission) always walk.
+ static void sync_mappings(bool force = false, bool urgent = false, bool must = false) { // must (exp 0415, as415): after -EFAULT, never left out
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	const Gw448 gw448("sync_mappings", force ? 1 : 0); // exp 0448 (tag gw448b)
++#endif
+ 	const uint64_t now = SoftCp::now_ns();
+ 	// Experiment 0415 (as415, as415c), KYTY_BC5_ANON_SYNC: see as415_thread.
+ 	const int      as_mode       = as415_mode();
+@@ -6317,6 +6427,7 @@ static void mr412_fault_record(uint64_t fault, uint32_t status) {
+ 	const bool     mapped = g_dev && covered_sorted(*g_dev->sorted_mappings(), page, 4);
+ 	const uint64_t lo     = (fault & ~0x3ffffffull) > 0x2000000ull ? (fault & ~0x3ffffffull) - 0x2000000ull : 0;
+ 	k1r412_fault(fault, status, under, imported); // exp 0412 (tag k1r412)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	if (g_dev) { // exp 0439 (tag k6439): the GPU mapping at the fault and the host's map entry there
+ 		int ro = -1, sh = -1, cover = -1;
+ 		uint64_t mva = 0, msz = 0;
+@@ -6328,6 +6439,7 @@ static void mr412_fault_record(uint64_t fault, uint32_t status) {
+ 		journal("k6439: fault 0x%" PRIx64 ": GPU mapping 0x%" PRIx64 "+0x%" PRIx64 " readonly %d shared %d; the host's map entry there is %s\n", fault, mva, msz, ro, sh,
+ 		        cover < 0 ? "absent" : (cover ? "the K1r READ-ONLY ZERO COVER" : "the title's memory"));
+ 	}
++#endif
+ 	journal("fault record (exp 0412, tag mr412): t %.3f s: fault 0x%" PRIx64 " status 0x%08x: %s; guest range %s; view %s%s%s; chunk %s%s; GPU mapping %s; PRT background %s; the window it would once have learned 0x%" PRIx64 "+0x6000000; nothing is added or written (tag nl412)\n",
+ 	        timing_now(), fault, status, mr412::classify(junk, !guest.empty(), under, lazy, eager, imported, mapped), guest.empty() ? "no" : "yes", under ? name.c_str() : "none",
+ 	        under ? (kind == 0 ? " (direct" : " (private") : "", under ? (eager ? ", eager)" : (lazy ? ", lazy)" : ", by data)")) : "", imported ? "imported" : "not imported", forced ? ", forced" : "",
+@@ -8917,9 +9029,10 @@ static bool p443_pinned() {
+ 	const bool pinned = p443_pinned();
+ 	if (pinned) {
+ 		static const char* const kPinned[][2] = {{"BC5_0439_XQ_GFX", "1"},  {"BC5_0439_XQ_ACB", "1"},   {"BC5_0439_XQ_RING", "1"},       {"BC5_0439_RR_RECORD", "1"},
+-		                                         {"BC5_0439_EOP_FLIP", "1"}, {"BC5_DIRECT_FLIP_DEFER", "1"}, {"BC5_0439_VA_DEFER", "3"}};
++		                                         {"BC5_0439_EOP_FLIP", "1"}, {"BC5_DIRECT_FLIP_DEFER", "1"}, {"BC5_0439_VA_DEFER", "4"}}; // tag va448d: mode 4
+ 		for (const auto& w: kPinned) setenv(w[0], w[1], 0);
+ 	}
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	char kcq[16] = {};
+ 	if (FILE* f = std::fopen("/sys/module/amdgpu/parameters/num_kcq", "r"); f != nullptr) {
+ 		if (std::fgets(kcq, sizeof kcq, f) == nullptr) kcq[0] = 0;
+@@ -8927,6 +9040,7 @@ static bool p443_pinned() {
+ 	}
+ 	for (char& c: kcq) if (c == '\n') c = 0;
+ 	std::fprintf(stderr, "[bc5] exp 0448 (tag tr448f): %s (amdgpu num_kcq %s)\n", pinned ? "the ten-ring module: the pinned layout" : "the stock module: the stock path", kcq[0] != 0 ? kcq : "unread");
++#endif
+ 	return pinned;
+ }();
+ [[maybe_unused]] static const bool g_p443_xq_scrub = [] {
+@@ -8945,7 +9059,17 @@ static bool p443_pinned() {
+ static int      pq439_hold_q();    // exp 0439 (tag pq439)
+ static uint32_t pq439_ring_skip(); // exp 0439 (tag pq439)
+ #endif
+-static bool xq_keeps(const char* kind, uint64_t label, int ring) {
++// exp 0448 (tag xq448): BC5_0448_XQ_WRITER (std::getenv: lean too; off unless "1", tag pl448: the third title's picture
++// needs the GPU waits whose writer is not yet submitted): a cross-queue wait stays on the GPU only when it is met now or a
++// submitted job's write will meet it.
++static bool xq448_on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0448_XQ_WRITER");
++		return e != nullptr && e[0] == '1' && e[1] == 0;
++	}();
++	return v;
++}
++static bool xq_keeps(const char* kind, uint64_t label, int ring, const uint32_t* p, bool is64) {
+ 	const bool acb = kind != nullptr && std::strncmp(kind, "acb", 3) == 0 && ring != bc5::direct::kGfxRing; // an acb on a compute ring
+ 	const bool dcb = kind != nullptr && std::strcmp(kind, "dcb") == 0;
+ 	if (!p443_pinned()) return false; // exp 0439 (tag p443k): a cross-queue wait stays on the GPU only on pinned rings
+@@ -8953,8 +9077,13 @@ static bool xq_keeps(const char* kind, uint64_t label, int ring) {
+ #ifndef BC5_LEAN
+ 	if (acb && pq439_hold_q() >= 0 && t_queue_idx == pq439_hold_q()) return false; // exp 0439 (tag pq439): XQ_HOLD_Q
+ #endif
+-	return xq_label_ok(label);
++	if (!xq_label_ok(label)) return false;
++	return !xq448_on() || wait_satisfied(p, is64) || ring_will_satisfy(p, is64, ring); // exp 0448 (tag xq448): the writer is ahead
+ }
++[[maybe_unused]] static const bool g_xq448_hook = [] { // exp 0448 (tag xq448): the backend's piece rule asks the same (no wait)
++	if (xq448_on()) bc5::direct::set_xq448_wait_ahead([](const uint32_t* w, bool is64, int ring) { return wait_satisfied(w, is64) || ring_will_satisfy(w, is64, ring, true); });
++	return true;
++}();
+ #ifndef BC5_LEAN
+ static int  xq_ring_for(int queue, int rings, const uint32_t* ib, uint32_t n); // after the job record
+ static void wl_note(int queue, const uint32_t* ib, uint32_t n);               // exp 0439 (tag wl439), after the job record
+@@ -9140,8 +9269,7 @@ static std::mutex  g_qk_mu;
+ static pid_t       g_qk_pid = -1;
+ static int         g_qk_w = -1, g_qk_r = -1, g_qk_pending = 0;
+ static std::string g_qk_buf;
+-static void qk439_start() {
+-	if (sh439_dir() == nullptr) return;
++static void qk439_start() { // exp 0448 (tag qk448): every normal build, not only with BC5_0439_SH
+ 	static std::once_flag once;
+ 	std::call_once(once, [] {
+ 		int a[2], b[2];
+@@ -9438,36 +9566,6 @@ static bool pl439_on() { return (p443_pinned() && (xq_gfx_on() || xq_acb_on()));
+ static std::atomic<bool> g_pl_exit {false};
+ // exp 0448 (tag fp448): a fault is ending the run (its record follows): the presenter waits
+ static std::atomic<bool> g_fp448_fault {false};
+-// exp 0448 (tag gw448): where the game thread waits (one slot: the game thread's only), for the fault record
+-static std::atomic<const char*> g_gw448_where {nullptr};
+-static std::atomic<int>         g_gw448_arg {-1};
+-static std::atomic<uint64_t>    g_gw448_since {0};
+-struct Gw448 {
+-	const char* prev = nullptr;
+-	int         prev_arg = -1;
+-	uint64_t    prev_since = 0;
+-	bool        mine = false;
+-	explicit Gw448(const char* where, int arg = -1) {
+-		if (!on_game_thread()) return;
+-		mine       = true;
+-		prev       = g_gw448_where.exchange(where);
+-		prev_arg   = g_gw448_arg.exchange(arg);
+-		prev_since = g_gw448_since.exchange(SoftCp::now_ns());
+-	}
+-	~Gw448() {
+-		if (!mine) return;
+-		g_gw448_where = prev;
+-		g_gw448_arg   = prev_arg;
+-		g_gw448_since = prev_since;
+-	}
+-};
+-static void gw448_line() { // the fault's line: where the game thread waits now
+-	const char*    w  = g_gw448_where.load();
+-	const uint64_t t0 = g_gw448_since.load();
+-	if (w == nullptr) std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): at the fault the game thread is in none of the named waits (drain, wait_jobs, ring placement, flip-label wait)\n");
+-	else std::fprintf(stderr, "[bc5] exp 0448 (tag gw448): at the fault the game thread waits in %s (%d) for %.3f s\n", w, g_gw448_arg.load(), t0 != 0 ? static_cast<double>(SoftCp::now_ns() - t0) / 1e9 : 0.0);
+-	std::fflush(stderr);
+-}
+ static bool ex448_ladder() { // exp 0448 (tag ex448): BC5_0448_EXIT_LADDER=1, the stand-in exit (off unless "1")
+ 	static const bool v = [] {
+ 		const char* e = std::getenv("BC5_0448_EXIT_LADDER");
+@@ -9506,13 +9604,17 @@ static void pl439_exit_arm() {
+ 	});
+ }
+ static std::atomic<int> g_pl_inflight {0}; // exp 0439 (tag pl439b): submit_now calls between the gate and their return
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ static std::atomic<long> g_ex448_tid {0}; // exp 0448 (tag ex448b): the thread that entered a submit last
++#endif
+ static bool pl439e_placed(int queue); // tag pl439e: the queue holds a ring placement not yet recorded (defined with the record)
+ static thread_local bool t_ex113_bypass = false; // exp 0439 (tag ex113): the exit drain's own GPU ladder job passes the gate
+ static void pl439_gate() { // at submit_now: nothing new goes once the exit drain has begun
+ 	pl439_exit_arm();
+ 	g_pl_inflight.fetch_add(1); // tag pl439b: counted before the flag is read (the guard below takes it off at the return)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	g_ex448_tid.store(static_cast<long>(syscall(SYS_gettid))); // exp 0448 (tag ex448b)
++#endif
+ 	if (t_ex113_bypass) return; // tag ex113
+ 	if (g_pl_exit.load() && pl439e_placed(t_queue_idx)) return; // tag pl439e: placed before the flag: its releases are waited for
+ 	if (g_pl_exit.load()) {
+@@ -9585,12 +9687,16 @@ static bool ex113_on() {
+ 	static const bool v = [] {
+ 		const char* e = std::getenv("BC5_0439_EXIT_GPU_LADDER");
+ 		const bool  o = !(e != nullptr && e[0] == '0' && e[1] == 0);
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 		if (!o) std::fprintf(stderr, "[bc5] exp 0439 (tag ex113): BC5_0439_EXIT_GPU_LADDER=0: the exit drain's label writes from the CPU only\n");
++#endif
+ 		return o;
+ 	}();
+ 	return v;
+ }
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ static std::atomic<uint64_t> g_ex113_jobs {0}, g_ex113_writes {0};
++#endif
+ // one pass over the jobs' buffers; returns the label writes made; *labels: labels with a value still needed
+ static size_t pl439d_ladder(const std::vector<const std::vector<uint32_t>*>& bufs, std::map<uint64_t, Pl439Lad>& st, size_t* labels) {
+ 	const auto pm = g_dev ? g_dev->sorted_mappings() : nullptr;
+@@ -9641,16 +9747,21 @@ static size_t pl439d_ladder(const std::vector<const std::vector<uint32_t>*>& buf
+ 			t_ex113_bypass = true;
+ 			submit_now(gw.data(), static_cast<uint32_t>(gw.size()), "ex113", r, nullptr);
+ 			t_ex113_bypass = false;
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 			g_ex113_jobs++;
+ 			g_ex113_writes += w;
++#endif
+ 		}
+ 	}
+ 	return w;
+ }
+ // exp 0448 (tag uf448): priv113 lean's job record, placement, F4 gate and exit drain, now in both builds
+ struct Pl439Job {
+-	uint64_t              id = 0, kseq = 0, t_sub = 0; // tag pl439c: t_sub
+-	char                  kind[12] = {};             // tag pl439c
++	uint64_t              id = 0, kseq = 0;
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	uint64_t              t_sub = 0;    // tag pl439c
++	char                  kind[12] = {}; // tag pl439c
++#endif
+ 	int                   ring = 0, queue = -1;
+ 	bool                  done = true, xqw = false;
+ 	std::vector<uint32_t> ibc;
+@@ -9663,18 +9774,20 @@ static thread_local bool                   t_pl_w = false;  // the compute job t
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ static std::atomic<uint64_t>               g_pl_bounds {0};
+ #endif
+-static uint64_t pl439_submit(const char* kind, int ring, int queue, const uint32_t* ib, uint32_t n, uint64_t kseq) {
++static uint64_t pl439_submit([[maybe_unused]] const char* kind, int ring, int queue, const uint32_t* ib, uint32_t n, uint64_t kseq) {
+ 	if (!pl439_on()) return 0;
+ 	std::lock_guard lk(g_pl_mu);
+ 	const uint64_t id = g_pl_next++;
+ 	Pl439Job&      j  = g_pl_jobs[id & 511u];
+ 	j                 = Pl439Job {};
+ 	j.id = id; j.kseq = kseq; j.ring = ring; j.queue = queue; j.done = false;
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	j.t_sub = SoftCp::now_ns(); // tag pl439c
+ 	std::snprintf(j.kind, sizeof(j.kind), "%s", kind != nullptr ? kind : "?");
++#endif
+ 	j.xqw = ring != bc5::direct::kGfxRing && t_pl_w;
+ 	if (ring != bc5::direct::kGfxRing) { t_pl_w = false; g_pl_reserved.erase(queue); }
+-	if (n <= 16384) j.ibc.assign(ib, ib + n);
++	if (n <= 131072) j.ibc.assign(ib, ib + n); // exp 0448 (tag ex448d): the big dcbs too (was 16384)
+ 	return id;
+ }
+ static int ex113_free_ring() { // exp 0439 (tag ex113): a compute ring with no job in flight, from the last
+@@ -9696,7 +9809,10 @@ static void pl439_done(uint64_t id) {
+ 	if (id == 0) return;
+ 	std::lock_guard lk(g_pl_mu);
+ 	Pl439Job& j = g_pl_jobs[id & 511u];
+-	if (j.id == id) j.done = true;
++	if (j.id == id) {
++		j.done = true;
++		std::vector<uint32_t>().swap(j.ibc); // exp 0448 (tag ex448d): only the jobs in flight keep their copy
++	}
+ }
+ // the memory waits of a stream (root and chained pieces) on GPU-mapped labels it has not written earlier itself (xq_carries)
+ static bool pl439_carries(const uint32_t* ib, uint32_t n) {
+@@ -9732,51 +9848,110 @@ static bool pl439_carries(const uint32_t* ib, uint32_t n) {
+ 		if (q.src != ib && one(q.src, q.n)) return true;
+ 	return false;
+ }
++// exp 0448 (tag pl448): BC5_0448_PL_NOSHARE (std::getenv: lean too; off unless "1", tag pl448e): with "1" a held placement
++// waits until a ring qualifies; by default it is made on the least-loaded ring after 2 s
++static bool pl448_noshare() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0448_PL_NOSHARE");
++		return e != nullptr && e[0] == '1' && e[1] == 0;
++	}();
++	return v;
++}
++// exp 0448 (tag pl448f): one placement decision, under g_pl_mu: true = held; *pick_out = the ring (own, best, or the
++// least-loaded one when held with no own ring)
++static bool pl439_pick_calc_locked(int queue, int rings, bool w, int* pick_out) {
++	int own = -1;
++	int other_jobs[bc5::direct::kComputeRings] = {}, other_wait[bc5::direct::kComputeRings] = {}, load[bc5::direct::kComputeRings] = {};
++	for (const Pl439Job& j: g_pl_jobs) {
++		if (j.id == 0 || j.done || j.ring < 0 || j.ring >= rings) continue;
++		load[j.ring]++;
++		if (j.queue == queue) own = j.ring;
++		else {
++			other_jobs[j.ring]++;
++			if (j.xqw) other_wait[j.ring]++;
++		}
++	}
++	for (const auto& [q, rw]: g_pl_reserved) {
++		if (rw.first < 0 || rw.first >= rings) continue;
++		load[rw.first]++;
++		if (q == queue) { if (own < 0) own = rw.first; continue; }
++		other_jobs[rw.first]++;
++		if (rw.second) other_wait[rw.first]++;
++	}
++	int  pick = -1;
++	bool hold = false;
++	if (own >= 0) {
++		pick = own;
++		hold = other_wait[own] != 0 || (w && other_jobs[own] != 0); // normal: the first STOPs the run, the second holds
++	} else {
++		for (int r = 0; r < rings; r++) {
++			const bool ok = w ? other_jobs[r] == 0 : other_wait[r] == 0;
++			if (ok && (pick < 0 || load[r] < load[pick])) pick = r;
++		}
++		hold = pick < 0;
++		if (pick < 0)
++			for (int r = 0; r < rings; r++)
++				if (pick < 0 || load[r] < load[pick]) pick = r;
++	}
++	*pick_out = pick;
++	return hold;
++}
++// exp 0448 (tag pl448r): the compute jobs the kernel has finished, marked done before their completion queue reaches them
++// (in ring order: the oldest unfinished job of a ring first); true when one was
++static bool pl448_reap_locked() {
++	if (!g_dev) return false;
++	bool any = false;
++	for (int r = 0; r < bc5::direct::kComputeRings; r++)
++		for (;;) {
++			Pl439Job* o = nullptr;
++			for (Pl439Job& j: g_pl_jobs)
++				if (j.id != 0 && !j.done && j.ring == r && j.kseq != 0 && (o == nullptr || j.kseq < o->kseq)) o = &j;
++			if (o == nullptr || !g_dev->fence_signaled(r, o->kseq)) break;
++			o->done = true;
++			any     = true;
++		}
++	return any;
++}
++static bool pl448_queue_on(); // tag pl448g
++static bool pl439_pick_locked(int queue, int rings, bool w, int* pick_out) {
++	const bool hold = pl439_pick_calc_locked(queue, rings, w, pick_out);
++	if (!pl448_queue_on()) return hold; // tag pl448g: the kernel's view only with the queue hold
++	return hold && pl448_reap_locked() ? pl439_pick_calc_locked(queue, rings, w, pick_out) : hold; // tag pl448r
++}
++static thread_local bool t_pl448_force = false; // exp 0448 (tag pl448e): this pass's slice is placed without the hold
++// exp 0448 (tag pl448f2): the run bc5-ring takes from one queue in this pass: each acb with its carries and refusal
++// results (computed once), and whether the run as a whole holds a wait
++struct Pl448Acb {
++	const uint32_t* ib  = nullptr;
++	uint32_t        n   = 0;
++	bool            w   = false;
++	const char*     why = nullptr; // the compute ring's refusal (it goes to the GFX ring), nullptr when taken
++};
++static thread_local std::vector<Pl448Acb> t_pl448_run;
++static thread_local bool                  t_pl448_run_w = false;
++static const Pl448Acb* pl448_run_find(const uint32_t* ib, uint32_t n) {
++	for (const Pl448Acb& a: t_pl448_run)
++		if (a.ib == ib && a.n == n) return &a;
++	return nullptr;
++}
+ // XQ_RING's placement (xq_ring_for), lean: -1 when off
+ static int pl439_ring_for(int queue, int rings, const uint32_t* ib, uint32_t n) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	const Gw448 gw448("the compute-ring placement of guest queue", queue); // exp 0448 (tag gw448)
++#endif
+ 	if (!pl439_on()) return -1;
+ 	if (rings > bc5::direct::kComputeRings) rings = bc5::direct::kComputeRings;
+-	const bool w = pl439_carries(ib, n);
+-	t_pl_w       = w;
++	const Pl448Acb* ra = pl448_run_find(ib, n); // tag pl448f2
++	const bool      w  = ra != nullptr ? ra->w : pl439_carries(ib, n);
++	const bool      wp = w || (ra != nullptr && t_pl448_run_w); // placed as its run was decided
++	t_pl_w             = w;
+ 	const uint64_t th = SoftCp::now_ns();
+ 	for (;;) {
+ 		{
+-		int own = -1;
+-		int other_jobs[bc5::direct::kComputeRings] = {}, other_wait[bc5::direct::kComputeRings] = {}, load[bc5::direct::kComputeRings] = {};
+ 		std::lock_guard lk(g_pl_mu);
+-		for (const Pl439Job& j: g_pl_jobs) {
+-			if (j.id == 0 || j.done || j.ring < 0 || j.ring >= rings) continue;
+-			load[j.ring]++;
+-			if (j.queue == queue) own = j.ring;
+-			else {
+-				other_jobs[j.ring]++;
+-				if (j.xqw) other_wait[j.ring]++;
+-			}
+-		}
+-		for (const auto& [q, rw]: g_pl_reserved) {
+-			if (rw.first < 0 || rw.first >= rings) continue;
+-			load[rw.first]++;
+-			if (q == queue) { if (own < 0) own = rw.first; continue; }
+-			other_jobs[rw.first]++;
+-			if (rw.second) other_wait[rw.first]++;
+-		}
+-		int  pick = -1;
+-		bool hold = false;
+-		if (own >= 0) {
+-			pick = own;
+-			hold = other_wait[own] != 0 || (w && other_jobs[own] != 0); // normal: the first STOPs the run, the second holds
+-		} else {
+-			for (int r = 0; r < rings; r++) {
+-				const bool ok = w ? other_jobs[r] == 0 : other_wait[r] == 0;
+-				if (ok && (pick < 0 || load[r] < load[pick])) pick = r;
+-			}
+-			hold = pick < 0;
+-		}
+-		if (hold && SoftCp::now_ns() - th >= 2'000'000'000ull) {
+-			if (pick < 0)
+-				for (int r = 0; r < rings; r++)
+-					if (pick < 0 || load[r] < load[pick]) pick = r;
++		int        pick = -1;
++		bool       hold = pl439_pick_locked(queue, rings, wp, &pick);
++		if (hold && (t_pl448_force || g_pl_exit.load() || (!pl448_noshare() && SoftCp::now_ns() - th >= 2'000'000'000ull))) { // exp 0448 (tag pl448; pl448e)
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 			const uint64_t b = ++g_pl_bounds;
+ 			if ((b & (b - 1)) == 0) std::fprintf(stderr, "[bc5] exp 0439 (tag pl439): %" PRIu64 " ring placements at the 2-s hold bound (queue %d -> ring %d)\n", b, queue, pick);
+@@ -9784,13 +9959,49 @@ static int pl439_ring_for(int queue, int rings, const uint32_t* ib, uint32_t n)
+ 			hold = false;
+ 		}
+ 		if (!hold) {
+-			if (!g_pl_exit.load()) g_pl_reserved[queue] = {pick, w}; // tag pl439e: none after the exit flag
++			if (!g_pl_exit.load()) g_pl_reserved[queue] = {pick, wp}; // tag pl439e: none after the exit flag
+ 			return pick;
+ 		}
+ 		} // g_pl_mu released before the poll's sleep
+ 		std::this_thread::sleep_for(std::chrono::microseconds(20));
+ 	}
+ }
++// exp 0448 (tag pl448f2): bc5-ring's questions before it takes a queue's run; BC5_0448_PL_QUEUE (std::getenv: lean too; off
++// unless "1", tag pl448g: the experiment, not the default)
++static bool pl448_queue_on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0448_PL_QUEUE");
++		return e != nullptr && e[0] == '1' && e[1] == 0;
++	}();
++	return v;
++}
++static bool pl448_one_ib() { return pl448_queue_on() && pl439_on() && w428_rings() > 1 && compute_ring_env() >= 0; }
++static void pl448_run_begin() {
++	t_pl448_run.clear();
++	t_pl448_run_w = false;
++	t_pl448_force = false; // tag pl448e
++}
++static bool pl448_escape(uint64_t held_ns) { // tag pl448e
++	t_pl448_force = !pl448_noshare() && held_ns >= 2'000'000'000ull;
++	return t_pl448_force;
++}
++static bool pl448_run_add(int queue, const uint32_t* ib, uint32_t n) {
++	Pl448Acb a;
++	a.ib = ib, a.n = n;
++	a.why = w428_mec_refusal(ib, n, bc5::policy::compute_ring_refusal(std::span<const uint32_t>(ib, n)));
++	if (a.why == nullptr) a.w = pl439_carries(ib, n);
++	const bool wr = t_pl448_run_w || a.w;
++	if (a.why == nullptr && !g_pl_exit.load()) {
++		int rings = w428_rings();
++		if (rings > bc5::direct::kComputeRings) rings = bc5::direct::kComputeRings;
++		std::lock_guard lk(g_pl_mu);
++		int pick = -1;
++		if (pl439_pick_locked(queue, rings, wr, &pick)) return false; // the run stops before this acb
++	}
++	t_pl448_run.push_back(a);
++	t_pl448_run_w = wr;
++	return true;
++}
+ // xw439's F4 gate, lean: the writer job (ring, kernel seq) waits on the GPU in its root or pieces
+ static bool pl439_f4_writer_waits_gpu(int ring, uint64_t seq) {
+ 	if (!pl439_on()) return false;
+@@ -9825,8 +10036,10 @@ static bool pl439_f4_writer_waits_gpu(int ring, uint64_t seq) {
+ // the drain's walk (xw439's xw_walk / xw_head_wait / xw_release, lean copies)
+ struct Pl439Wait {
+ 	uint64_t cpu = 0, cur = 0, ref = 0, mask = 0, label = 0; // tag pl439c: label
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	const uint32_t* buf = nullptr;                            // tag pl439c
+ 	uint32_t        off = 0;                                  // tag pl439c
++#endif
+ 	uint32_t fn  = 0;
+ 	bool     is64 = false;
+ };
+@@ -9891,7 +10104,10 @@ static int pl439_walk(const uint32_t* ib, uint32_t n, const bc5::direct::Mapping
+ 				const bool above = (fn == 3 || fn == 5 || fn == 6) && !met && static_cast<uint32_t>(cv - rv) < 0x80000000u;
+ 				if (!met && !above) {
+ 					out.cpu = cpu; out.cur = cur; out.ref = ref; out.mask = mask; out.fn = fn; out.is64 = is64;
+-					out.label = label; out.buf = ib; out.off = i; // tag pl439c
++					out.label = label; // tag pl439c
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++					out.buf = ib; out.off = i;
++#endif
+ 					return 1;
+ 				}
+ 			}
+@@ -9927,8 +10143,11 @@ static void pl439_drain_jobs(size_t* released, size_t* left) {
+ 	}
+ }
+ // exp 0448 (tag ex448c): heads released by the exit's teardown (the stand-in for the OS ending the process's queues)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ static std::atomic<uint64_t> g_ex448c_released {0};
++#endif
+ static bool ex448c_host_work(); // defined with the completion queues: host work queued or in hand (a post)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ // tag pl439c: the fault record's heads.txt (lean): the jobs in flight, each ring's head and its standing wait, the writers
+ static bool pl439_writes(const uint32_t* b, uint32_t n, uint64_t label) {
+ 	for (uint32_t i = 0; i < n;) {
+@@ -10006,6 +10225,7 @@ static void pl439_heads(const std::string& path) {
+ 	}
+ 	std::fclose(f);
+ }
++#endif
+ static void pl439_exit_drain_ladder();
+ // exp 0448 (tag ex448): the exit as the console's process ends: nothing new is submitted, every job the title submitted
+ // completes, and what cannot (tag ex448c) is released as the OS would end the queues. A job the GPU does not finish
+@@ -10019,10 +10239,11 @@ static void pl439_exit_drain() {
+ 	if (once.exchange(true)) return;
+ 	g_pl_exit.store(true); // the gate: no new submit from here
+ 	const uint64_t t0   = SoftCp::now_ns();
+-	const int      sub0 = g_pl_inflight.load();
++	[[maybe_unused]] const int sub0 = g_pl_inflight.load();
+ 	const uint64_t lockup = ex448_lockup_ns(); // exp 0448 (tag ex448b): served CPU waits end at the flag; a submit past the kernel's own bound is stuck
+ 	while (g_pl_inflight.load() > 0) {
+ 		if (SoftCp::now_ns() - t0 > lockup) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 			const long tid = g_ex448_tid.load();
+ 			char       comm[32] = "?";
+ 			if (FILE* f = std::fopen(("/proc/self/task/" + std::to_string(tid) + "/comm").c_str(), "r"); f != nullptr) {
+@@ -10032,12 +10253,13 @@ static void pl439_exit_drain() {
+ 			for (char& c: comm) if (c == '\n') c = 0;
+ 			std::fprintf(stderr, "[bc5] exp 0448 (tag ex448b): exit: %d submit(s) did not return within %.1f s of the flag (the kernel's lockup timeout); the last to enter: thread %ld (%s): a stuck CPU thread, the fault record follows\n",
+ 			             g_pl_inflight.load(), static_cast<double>(lockup) / 1e9, tid, comm);
++#endif
+ 			std::fflush(stderr);
+ 			fr412_record_and_exit(0, 0, true, -EDEADLK);
+ 		}
+ 		std::this_thread::sleep_for(std::chrono::microseconds(200)); // the submits past the gate end
+ 	}
+-	const uint64_t t_sub = SoftCp::now_ns() - t0;
++	[[maybe_unused]] const uint64_t t_sub = SoftCp::now_ns() - t0;
+ 	// exp 0448 (tag ex448c): every job completes; when nothing more can (each ring's oldest live job at an unmet wait, no
+ 	// host work left that could write one), the teardown releases those heads, each (job, label, value) once
+ 	std::vector<std::tuple<uint64_t, uint64_t, uint64_t>> rel;
+@@ -10075,7 +10297,9 @@ static void pl439_exit_drain() {
+ 				if (std::find(rel.begin(), rel.end(), key) != rel.end()) continue;
+ 				rel.push_back(key);
+ 				if (!pl439_release(w)) continue; // a wait the value cannot meet (not ==, >= or >): the fence timeout's record then
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 				g_ex448c_released++;
++#endif
+ 				if (w.is64) {
+ 					const uint64_t v = *reinterpret_cast<const volatile uint64_t*>(w.cpu);
+ 					gw.insert(gw.end(), {0xC0043700u, (5u << 8u) | (1u << 20u), static_cast<uint32_t>(w.label) & ~3u, static_cast<uint32_t>(w.label >> 32u) & 0xffffu,
+@@ -10097,12 +10321,14 @@ static void pl439_exit_drain() {
+ 		}
+ 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ 	}
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	{ // exp 0448 (tag ex448b): in lean too
+ 	std::fprintf(stderr, "[bc5] exp 0448 (tag ex448): exit: %d submit(s) in progress at the flag, done after %.3f s; every job completed after %.3f s; %" PRIu64 " ring head(s) released by the "
+ 	             "teardown (tag ex448c: the stand-in for the OS ending the process's queues)\n", sub0, static_cast<double>(t_sub) / 1e9, static_cast<double>(SoftCp::now_ns() - t0) / 1e9,
+ 	             g_ex448c_released.load());
+ 	std::fflush(stderr);
+ }
++#endif
+ }
+ static void pl439_exit_drain_ladder() { // exp 0439 (tag pl439, pl439d, ex113): the stand-in, BC5_0448_EXIT_LADDER=1 only
+ 	static std::atomic<bool> once {false};
+@@ -10110,11 +10336,12 @@ static void pl439_exit_drain_ladder() { // exp 0439 (tag pl439, pl439d, ex113):
+ 	g_pl_exit.store(true);
+ 	const uint64_t t0       = SoftCp::now_ns();
+ 	size_t         released = 0, left = 0;
+-	const int      sub0     = g_pl_inflight.load(); // tag pl439b: submits past the gate when the flag went up
++	[[maybe_unused]] const int sub0 = g_pl_inflight.load(); // tag pl439b: submits past the gate when the flag went up
+ 	while (g_pl_inflight.load() > 0 && SoftCp::now_ns() - t0 < 3'000'000'000ull) std::this_thread::sleep_for(std::chrono::microseconds(200));
+-	const uint64_t t_sub    = SoftCp::now_ns() - t0;
+-	const int      sub_left = g_pl_inflight.load();
++	[[maybe_unused]] const uint64_t t_sub    = SoftCp::now_ns() - t0;
++	[[maybe_unused]] const int      sub_left = g_pl_inflight.load();
+ 	pl439_drain_jobs(&released, &left);
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	if (left != 0) { // exp 0439 (tag ex113): the jobs the drain could not release, read as the fault record reads them
+ 		const char* home = std::getenv("HOME");
+ 		if (home != nullptr) {
+@@ -10131,17 +10358,26 @@ static void pl439_exit_drain_ladder() { // exp 0439 (tag pl439, pl439d, ex113):
+ 	}
+ 	std::fprintf(stderr, "[bc5] exp 0439 (tag pl439): exit drain: %d submit(s) in progress at the flag, %d after %.3f s; %zu label writes (ladder, tag pl439d), %zu job(s) still in flight, %.3f s; GPU ladder (tag ex113): %" PRIu64 " job(s), %" PRIu64 " writes\n", sub0, sub_left,
+ 	             static_cast<double>(t_sub) / 1e9, released, left, static_cast<double>(SoftCp::now_ns() - t0) / 1e9, g_ex113_jobs.load(), g_ex113_writes.load()); // tag pl439b: the submits counted first
++#endif
+ 	std::fflush(stderr);
+ }
+ static int                   acb_ring(const uint32_t* ib, uint32_t num_dwords) {
+ 	int ring = compute_ring_env();
+ 	if (ring < 0) return bc5::direct::kGfxRing;
+-	if (const int pr = w428_rings() > 1 ? pl439_ring_for(t_queue_idx, w428_rings(), ib, num_dwords) : -1; pr >= 0) ring = pr; // exp 0439 (tag pl439); exp 0448 (tag uf448): both builds
+-	else
+-	if (w428_rings() > 1) ring = w428_queue_ring(); // exp 0428 (tag w428): this guest queue's ring index
+-	const char* why = bc5::policy::compute_ring_refusal(std::span<const uint32_t>(ib, num_dwords));
+-	why             = w428_mec_refusal(ib, num_dwords, why); // exp 0428 step 2 (BC5_DIRECT_ACB_MEC_INDIRECT)
+-	if (why == nullptr) return ring;
++	const bool pq = pl448_queue_on(); // exp 0448 (tag pl448g): without the queue hold, the placement comes first, as in (c)
++	auto       place = [&] {
++		if (const int pr = w428_rings() > 1 ? pl439_ring_for(t_queue_idx, w428_rings(), ib, num_dwords) : -1; pr >= 0) ring = pr; // exp 0439 (tag pl439); exp 0448 (tag uf448): both builds
++		else
++		if (w428_rings() > 1) ring = w428_queue_ring(); // exp 0428 (tag w428): this guest queue's ring index
++	};
++	if (!pq) place();
++	const Pl448Acb* ra  = pl448_run_find(ib, num_dwords); // exp 0448 (tag pl448f2): decided when bc5-ring took the run
++	const char*     why = ra != nullptr ? ra->why : bc5::policy::compute_ring_refusal(std::span<const uint32_t>(ib, num_dwords));
++	if (ra == nullptr) why = w428_mec_refusal(ib, num_dwords, why); // exp 0428 step 2 (BC5_DIRECT_ACB_MEC_INDIRECT)
++	if (why == nullptr) { // exp 0448 (tag pl448f): with the queue hold, placed only when the compute ring takes it
++		if (pq) place();
++		return ring;
++	}
+ #ifndef BC5_LEAN
+ 	if (w428_rings() > 0) {
+ 		std::lock_guard lk(g_w428_mu);
+@@ -10293,7 +10529,7 @@ static void ng438_tick() { // from register_label_writes: every 60 s while BC5_0
+ #endif
+ // exp 0438 (q438ng, inflight_ng, wd438): ib / n / off: the acb and the wait's offset, for wd438's record (acb_ready's call).
+ static bool acb_wait_unready(const uint32_t* p, bool is64, uint64_t label, int ring, const uint32_t* ib = nullptr, uint32_t n = 0, uint32_t off = 0) {
+-	if (xq_keeps("acb", label, ring)) { // exp 0439 (tag xq439): the wait stays on the GPU; the acb is not held
++	if (xq_keeps("acb", label, ring, p, is64)) { // exp 0439 (tag xq439): the wait stays on the GPU; the acb is not held
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 		g_xq_acb_let[0]++;
+ #endif
+@@ -10816,6 +11052,9 @@ static void chain_submit(ChainSlot& s, int why, bool foreign) {
+ 	}
+ }
+ static void chain_flush(int why) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	const Gw448 gw448("the chain's flush", why); // exp 0448 (tag gw448b)
++#endif
+ 	chain_submit(g_chain_tl, why, false);
+ }
+ // Section B.2: the hold bound. A watchdog submits a game thread's chain that has been open for
+@@ -11088,6 +11327,134 @@ struct PendingLabelWrite {
+ };
+ static std::mutex                          g_plw_mutex;
+ static std::vector<PendingLabelWrite>      g_plw;
++// exp 0448 (tag cy448): see mkf7m.py. BC5_0448_CYCLE_RELEASE (std::getenv: lean too; on unless "0")
++static bool cy448_on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0448_CYCLE_RELEASE");
++		return !(e != nullptr && e[0] == '0' && e[1] == 0);
++	}();
++	return v;
++}
++static void cy448_tick() {
++	if (!cy448_on() || !pl439_on() || g_pl_exit.load() || !g_dev) return;
++	static uint64_t last = 0, seen_n = 0, seen_id = 0, seen_label = 0, seen_cur = 0, seen_t0 = 0;
++	static std::deque<std::pair<uint64_t, uint64_t>> released; // (job id, label), each once
++	static std::deque<std::vector<uint32_t>>         keep;     // the GPU writes' buffers
++	const uint64_t                                    now = SoftCp::now_ns();
++	if (now - last < 50'000'000ull) return;
++	last = now;
++	struct Head {
++		uint64_t              id = ~0ull, kseq = 0;
++		int                   ring = 0, to = -1;
++		bool                  behind = false, standing = false;
++		std::vector<uint32_t> ibc;
++		Pl439Wait             w;
++	};
++	std::vector<Head> hs;
++	{
++		std::lock_guard lk(g_pl_mu);
++		for (const Pl439Job& j: g_pl_jobs) {
++			if (j.id == 0 || j.done) continue;
++			auto it = std::find_if(hs.begin(), hs.end(), [&j](const Head& h) { return h.ring == j.ring; });
++			if (it == hs.end()) {
++				hs.emplace_back();
++				it       = hs.end() - 1;
++				it->ring = j.ring;
++			}
++			if (j.id < it->id) it->id = j.id, it->kseq = j.kseq;
++		}
++		for (Head& h: hs)
++			for (const Pl439Job& j: g_pl_jobs)
++				if (j.id == h.id) { h.ibc = j.ibc; break; }
++	}
++	bool found = false;
++	if (hs.size() >= 2) {
++		const auto pm   = g_dev->sorted_mappings();
++		bool       proof = true;
++		for (Head& h: hs) {
++			if (h.ibc.empty() || h.kseq == 0 || g_dev->fence_signaled(h.ring, h.kseq)) { proof = false; break; } // a head done or unreadable
++			uint32_t budget = 1u << 22;
++			h.standing = pl439_walk(h.ibc.data(), static_cast<uint32_t>(h.ibc.size()), pm.get(), 0, budget, h.w) == 1;
++		}
++		if (proof) {
++			std::lock_guard lk(g_plw_mutex);
++			for (size_t x = 0; x < hs.size(); x++) {
++				Head& h = hs[x];
++				if (!h.standing) continue;
++				int  target = -1;
++				bool ok = true, behind = false;
++				for (const PendingLabelWrite& p: g_plw) {
++					if ((p.label & ~7ull) != (h.w.label & ~7ull)) continue;
++					if ((p.seq & kR438Early) != 0) { ok = false; break; } // a writer not in the kernel yet
++					if (h.w.fn == 3 && (p.value & h.w.mask) != (h.w.ref & h.w.mask)) continue; // a write that does not meet it
++					int  t = -1;
++					bool b = false;
++					for (size_t k = 0; k < hs.size(); k++)
++						if (hs[k].ring == p.ring) t = static_cast<int>(k), b = p.seq != hs[k].kseq;
++					if (t < 0 || t == static_cast<int>(x) || (target >= 0 && target != t)) { ok = false; break; }
++					target = t;
++					behind = behind || b;
++				}
++				h.to     = ok ? target : -1;
++				h.behind = behind;
++			}
++		}
++		for (size_t st = 0; proof && st < hs.size() && !found; st++) {
++			size_t x = st;
++			bool   cyc = false;
++			for (size_t k = 0; k < hs.size() && hs[x].to >= 0; k++) {
++				x = static_cast<size_t>(hs[x].to);
++				if (x == st) { cyc = true; break; }
++			}
++			if (!cyc) continue;
++			size_t rel = hs.size();
++			x          = st;
++			do {
++				if (hs[x].behind) { rel = x; break; }
++				x = static_cast<size_t>(hs[x].to);
++			} while (x != st);
++			if (rel == hs.size()) continue; // heads waiting on each other directly: left to the fence timeout's record
++			found          = true;
++			const Head& r  = hs[rel];
++			if (seen_n != 0 && seen_id == r.id && seen_label == r.w.label && seen_cur == r.w.cur) seen_n++;
++			else seen_n = 1, seen_id = r.id, seen_label = r.w.label, seen_cur = r.w.cur, seen_t0 = now;
++			if (seen_n < 4 || now - seen_t0 < 150'000'000ull) break;
++			seen_n = 0;
++			const auto key = std::make_pair(r.id, r.w.label);
++			if (std::find(released.begin(), released.end(), key) != released.end()) break;
++			released.push_back(key);
++			if (released.size() > 64) released.pop_front();
++			if (!pl439_release(r.w)) break;
++			std::vector<uint32_t> gw;
++			if (r.w.is64) {
++				const uint64_t v = *reinterpret_cast<const volatile uint64_t*>(r.w.cpu);
++				gw = {0xC0043700u, (5u << 8u) | (1u << 20u), static_cast<uint32_t>(r.w.label) & ~3u, static_cast<uint32_t>(r.w.label >> 32u) & 0xffffu, static_cast<uint32_t>(v),
++				      static_cast<uint32_t>(v >> 32u)}; // PKT3(WRITE_DATA, 4), memory, confirmed, ME
++			} else {
++				gw = {0xC0033700u, (5u << 8u) | (1u << 20u), static_cast<uint32_t>(r.w.label) & ~3u, static_cast<uint32_t>(r.w.label >> 32u) & 0xffffu,
++				      *reinterpret_cast<const volatile uint32_t*>(r.w.cpu)}; // PKT3(WRITE_DATA, 3)
++			}
++			if (ex113_on()) { // the GPU sees the write as the queue's own writer would
++				const int fr = ex113_free_ring();
++				if (fr >= 0) {
++					keep.push_back(std::move(gw));
++					if (keep.size() > 64) keep.pop_front();
++					t_ex113_bypass = true;
++					submit_now(keep.back().data(), static_cast<uint32_t>(keep.back().size()), "cy448", fr, nullptr);
++					t_ex113_bypass = false;
++				}
++			}
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++			std::fprintf(stderr, "[bc5] exp 0448 (tag cy448): a stand-off of %zu ring heads released: job #%" PRIu64 " (ring %d) waited on 0x%" PRIx64 " (now 0x%" PRIx64 ", wants 0x%" PRIx64
++			                     ") whose only writer stands behind the head of ring %d\n",
++			             hs.size(), r.id, r.ring, r.w.label, r.w.cur, r.w.ref, hs[static_cast<size_t>(r.to)].ring);
++			journal("cy448: job #%" PRIu64 " ring %d: wait on 0x%" PRIx64 " released (was 0x%" PRIx64 ", wants 0x%" PRIx64 "); its writer stands behind the head of ring %d\n", r.id, r.ring, r.w.label,
++			        r.w.cur, r.w.ref, hs[static_cast<size_t>(r.to)].ring);
++#endif
++		}
++	}
++	if (!found) seen_n = 0;
++}
+ // exp 0438 (r438o): the trim of g_plw (over 8192 entries the oldest 4096 go). With r438 on, early entries are kept: they are
+ // not in the kernel yet, and a dropped one reads as "no pending write". Bound: an early entry lives only from the r438_begin
+ // to the r438_end of its slice, so the table holds at most 8192 real entries, one batch and the slices in flight.
+@@ -12885,10 +13252,10 @@ static void describe_pending(uint64_t a, char* out, size_t cap) {
+ }
+ 
+ // Will the last pending write of this wait's label satisfy it?
+-static bool ring_will_satisfy(const uint32_t* p, bool is64, int ring) {
++static bool ring_will_satisfy(const uint32_t* p, bool is64, int ring, bool no_wait) {
+ 	const uint32_t function = p[1] & 7u;
+ 	const uint64_t a        = (p[2] & ~3u) | (static_cast<uint64_t>(p[3] & 0xffffu) << 32u);
+-	const bool     game     = on_game_thread();
++	const bool     game     = !no_wait && on_game_thread(); // exp 0448 (tag xq448): no_wait: an early writer is not on a ring yet
+ 	std::unique_lock lk(g_plw_mutex);
+ 	const PendingLabelWrite* last = nullptr;
+ 	for (uint64_t r438_t0 = 0, r438_rec = 0;;) { // exp 0438 (b438): an early last write is waited for on the game thread
+@@ -13158,7 +13525,7 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+ 			else if ((op == 0x3c || op == 0x93) && len >= 4 && ((p[1] >> 4u) & 1u) != 0) {
+ 				const uint64_t label = (p[2] & ~3u) | (static_cast<uint64_t>(p[3] & 0xffffu) << 32u);
+ 				if (std::find(written.begin(), written.end(), label) == written.end()) {
+-					if (xq_keeps(kind, label, job_ring(kind))) { // exp 0439 (tag xq439): the console's CP waits here; so does the GPU
++					if (xq_keeps(kind, label, job_ring(kind), p, op == 0x93)) { // exp 0439 (tag xq439): the console's CP waits here; so does the GPU
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 						g_xq_kept_root[std::strcmp(kind, "dcb") == 0 ? 0 : 1]++;
+ #endif
+@@ -13204,7 +13571,9 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+ #ifndef BC5_LEAN
+ 								g_ew2_held++;
+ #endif
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 								const Gw448 gw448("the flip-label wait of a marked flip, buffer", static_cast<int>(ew_idx)); // exp 0448 (tag gw448)
++#endif
+ 								while (g_ef_marked[ew_idx].load() > 0 && ((fl448_unbounded() && g_ep448_queued[ew_idx].load() > 0 && !g_pl_exit.load()) || SoftCp::now_ns() - tw < 100'000'000ull)) // exp 0448 (tags fl448, ep448)
+ 									std::this_thread::sleep_for(std::chrono::microseconds(50));
+ #ifndef BC5_LEAN
+@@ -13226,7 +13595,9 @@ static void submit_split(const uint32_t* ib, uint32_t num_dwords, const char* ki
+ 							if (g_flip_pending[idx].load() > 0) {
+ 								const uint64_t tw = SoftCp::now_ns();
+ 								if (fl448_unbounded()) { // exp 0448 (tag fl448): a flip whose post is queued: until it is done
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 									const Gw448 gw448("the flip-label wait of a queued flip, buffer", static_cast<int>(idx)); // exp 0448 (tag gw448)
++#endif
+ 									while (g_flip_pending[idx].load() > 0 && g_ep448_queued[idx].load() > 0 && !g_pl_exit.load() && !wait_satisfied(p, op == 0x93)) std::this_thread::sleep_for(std::chrono::microseconds(50)); // tag ep448
+ 								}
+ 								while (g_flip_pending[idx].load() > 0 && (ef_on() ? g_ef_marked[idx].load() > 0 : !wait_satisfied(p, op == 0x93)) && SoftCp::now_ns() - tw < 100'000'000ull) { // exp 0439 (tag ew2439): ef_on: a marked flip
+@@ -14750,6 +15121,7 @@ static void submit(const uint32_t* ib, uint32_t num_dwords, const char* kind) {
+ // for the shaders they run, disassembly. Output in the capture directory, synced to disk at once
+ // (a reset after a hang without a page fault has taken the machine down). The first two only.
+ static void umr_on_timeout() {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	static const bool on = BC5_DIAG_ENV("BC5_DIRECT_UMR_ON_TIMEOUT") != nullptr;
+ 	static std::atomic<int> n {0};
+ #ifndef BC5_LEAN
+@@ -14780,6 +15152,7 @@ static void umr_on_timeout() {
+ #ifndef BC5_LEAN
+ 	sh439_waves(dir + "/umr-waves-" + std::to_string(k) + ".txt", k); // exp 0439 (tag sh439)
+ #endif
++#endif
+ }
+ 
+ // exp 0439 (tag lw439): BC5_DIRECT_WAIT_MS=<ms> (100..60000, default 2000): the host's completion bound, the job
+@@ -14950,7 +15323,10 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ #endif
+ [[noreturn]] static void fr412_record_and_exit(uint64_t fault, uint32_t status, bool timed_out, int rc) {
+ 	g_fp448_fault.store(true); // exp 0448 (tag fp448)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	gw448_line();              // exp 0448 (tag gw448)
++#endif
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	// exp 0439 (tag rp107): the hang helper's quick dump before anything is released or ended (both builds)
+ 	std::string qk107_tmp;
+ 	if (access("/usr/local/bin/bc5-gpu-hang-quick", X_OK) == 0) {
+@@ -14958,31 +15334,12 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ 		const std::string fb = std::string(h != nullptr ? h : ".") + "/bc5-data/captures/faults";
+ 		mkdir(fb.c_str(), 0700);
+ 		qk107_tmp = fb + "/quick-" + std::to_string(getpid()) + ".txt";
+-		posix_spawn_file_actions_t fa;
+-		posix_spawn_file_actions_init(&fa);
+-		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+-		posix_spawn_file_actions_addopen(&fa, 1, qk107_tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+-		posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+-		posix_spawn_file_actions_addclosefrom_np(&fa, 3); // the PQ7 lesson: no DRM fd in the child
+-		static char a0[] = "sudo", a1[] = "-n", a2[] = "/usr/local/bin/bc5-gpu-hang-quick";
+-		char*       argv[] = {a0, a1, a2, nullptr};
+-		pid_t       pid    = -1;
+-		if (posix_spawnp(&pid, "sudo", &fa, nullptr, argv, environ) == 0) {
+-			const uint64_t t0 = SoftCp::now_ns();
+-			int            st = 0;
+-			while (waitpid(pid, &st, WNOHANG) == 0) {
+-				if (SoftCp::now_ns() - t0 > 4'000'000'000ull) {
+-					kill(pid, SIGKILL);
+-					waitpid(pid, &st, 0);
+-					break;
+-				}
+-				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+-			}
+-		} else {
+-			qk107_tmp.clear();
+-		}
+-		posix_spawn_file_actions_destroy(&fa);
++		// exp 0448 (tag qk448): through the spawner started at the device's open; a child spawned now would close its
++		// copy of the DRM fd before exec, and amdgpu_flush waits for the hung context's queues to empty
++		const std::string cmd = "sudo -n /usr/local/bin/bc5-gpu-hang-quick > " + qk107_tmp + " 2>&1";
++		if (qk439_run(cmd.c_str(), 4.0) < 0) qk107_tmp.clear();
+ 	}
++#endif
+ #ifndef BC5_LEAN
+ 	if (rr439_mode() != 0) { // exp 0439 (tag rr439b): let the other probes reach the record
+ 		const uint64_t t0 = SoftCp::now_ns();
+@@ -15020,7 +15377,9 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ 	const std::string dir  = base + "/" + stamp;
+ 	mkdir(base.c_str(), 0700);
+ 	mkdir(dir.c_str(), 0700);
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	if (!qk107_tmp.empty()) std::rename(qk107_tmp.c_str(), (dir + "/quick.txt").c_str()); // exp 0439 (tag rp107)
++#endif
+ 	// what lay at the address (the catcher's questions)
+ 	const bool     junk = (fault >> 40u) != 0;
+ 	const uint64_t page = (junk ? fault & ((1ull << 40u) - 1) : fault) & ~0xfffull;
+@@ -15064,9 +15423,17 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ 		const auto maps = g_dev->mappings();
+ 		n_maps          = maps.size();
+ 		if (FILE* fm = std::fopen((dir + "/layout-mappings.txt").c_str(), "w")) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): k6439's flags, a diagnostic (lean writes the shared build's two columns)
+ 			std::fprintf(fm, "# gpu_va size readonly shared (exp 0439 tag k6439: the flags)\n");
++#else
++			std::fprintf(fm, "# gpu_va size\n");
++#endif
+ 			for (const auto& m: maps) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b)
+ 				std::fprintf(fm, "0x%" PRIx64 " 0x%" PRIx64 " %d %d\n", static_cast<uint64_t>(m.va), static_cast<uint64_t>(m.size), m.readonly ? 1 : 0, m.shared ? 1 : 0);
++#else
++				std::fprintf(fm, "0x%" PRIx64 " 0x%" PRIx64 "\n", static_cast<uint64_t>(m.va), static_cast<uint64_t>(m.size));
++#endif
+ 				if (fault != 0 && page >= m.va && page < m.va + m.size) mapped = true;
+ 			}
+ 			std::fclose(fm);
+@@ -15098,7 +15465,9 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ #ifndef BC5_LEAN
+ 	wd438_dump(dir + "/journal-tail.txt"); // exp 0438 (wd438): the last acb wait decisions
+ #endif
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	pl439_heads(dir + "/heads.txt"); // exp 0439 (tag pl439c): the jobs in flight and each ring's standing wait; exp 0448 (tag uf448): both builds
++#endif
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 	a109_write(dir + "/acbs.txt"); // exp 0439 (tag a109)
+ 	if (FILE* f = std::fopen((dir + "/cpuwrites.txt").c_str(), "w")) { // exp 0439 (tag cw107)
+@@ -15127,11 +15496,13 @@ static void             rr439_writers(uint64_t label, char* out, size_t cap); //
+ 			}
+ 			std::fprintf(f, "; a GPU mapping at the address: %s\n", mapped ? "yes" : "no");
+ 		}
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 		{ // exp 0439 (tag p109): the soft CP's waits that timed out (both builds)
+ 			const uint64_t n = SoftCp::g_waits_timed_out.load(), tl = SoftCp::g_wto_last_ns.load();
+ 			std::fprintf(f, "soft-CP waits that timed out and went on: %" PRIu64 "%s", n, n != 0 ? ", the last " : "\n");
+ 			if (n != 0) std::fprintf(f, "%.3f s before this record\n", static_cast<double>(SoftCp::now_ns() - tl) / 1e9);
+ 		}
++#endif
+ 		std::fprintf(f, "memory: pinned direct %.1f MiB in %zu buffers, private %.1f MiB in %zu; %zu GPU mappings (meminfo.txt, pressure.txt)\n", static_cast<double>(g_d[0].bytes) / 1048576.0, g_d[0].bos.size(),
+ 		             static_cast<double>(g_d[1].bytes) / 1048576.0, g_d[1].bos.size(), n_maps);
+ 		std::fprintf(f, "saves (tag sg412): %s. At the request: %d save call(s) of the host in flight, %d save mount(s) written and not yet unmounted, the last save call began %" PRId64 " ms before (-1: none in this run). "
+@@ -15180,8 +15551,10 @@ static void recover_after_timeout(const bc5::direct::SubmitResult& r) {
+ 		}
+ 		mr412_fault_record(r.fault_addr, static_cast<uint32_t>(r.fault_status)); // exp 0412 (tag mr412)
+ 		if (g_pl_exit.load() && ex448_ladder()) { // exp 0439 (tag pl439e): the stand-in exit owns the end; exp 0448 (tag ex448): only the stand-in
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 			static std::atomic<uint64_t> n_pe {0};
+ 			if (n_pe++ == 0) std::fprintf(stderr, "[bc5] exp 0439 (tag pl439e): a fence timeout during the exit drain: no fault record (the drain ends the run)\n");
++#endif
+ 		} else {
+ 			fr412_record_and_exit(r.fault_addr, static_cast<uint32_t>(r.fault_status), r.timed_out, r.rc); // exp 0412 (tag fr412)
+ 		}
+@@ -17606,6 +17979,7 @@ static void tl412_record(const uint32_t* ib, uint32_t n, const char* kind, uint6
+ 			for (uint32_t k = 0; k < n && o + 10 < cap; k++) o += static_cast<size_t>(std::snprintf(out + o, cap - o, " %08x", t[k]));
+ 		};
+ 		journal("timeout probe: %s %u dwords dumped to %s\n", kind, sub_n, name);
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 		{ // exp 0439 (tag pw439): the IBs this buffer calls or chains to, written beside it, their waits and label writes journaled
+ 			struct PwIb {
+ 				uint64_t a;
+@@ -17723,6 +18097,7 @@ static void tl412_record(const uint32_t* ib, uint32_t n, const char* kind, uint6
+ 			}
+ 			if (!ibs.empty()) journal("timeout probe: %zu pieces of %s #%" PRIu64 " written as %s.piece-NN-<address>.bin\n", ibs.size(), kind, n, name);
+ 		}
++#endif
+ 		// Experiment 0189: with the title's /dev/gc TF ring programmed, the ring as the GPU left it (<name>.tfring.bin,
+ 		// with a count of its non-zero dwords), and for the first 4 SPI_SHADER_USER_DATA_ADDR_LO/HI_HS pairs the buffer
+ 		// sets (SET_SH_REG sh 0x102/0x103, gfx10 register JSON; the merged LS-HS stage's s0/s1) 1 KiB there
+@@ -18068,7 +18443,7 @@ static constexpr int         kCs448Classes = 1 + bc5::direct::kComputeRings; //
+ static Cq                    g_cqs[2 * kCs448Classes]; // exp 0448 (tag cs448): [source + 2 * class], class 0 graphics, 1 + ring a compute ring
+ static thread_local int      t_cq_class = 0; // exp 0448 (tag cs448): the class of this thread's last fence
+ // exp 0448 (tag cs448): the split completion queues: the ten-ring layout only (its compute jobs keep their waits on the GPU);
+-// BC5_0448_CQ_ONE=1, the stand-in one queue (off unless "1")
++// exp 0448 (tag cq448d): off by default, one queue; BC5_0448_CQ_ONE=0 gives the split queues (A/B)
+ static bool cs448_on();
+ // exp 0448 (tag ex448c): host work that can still run on a completion queue (a post in hand, or a post at the head of an
+ // idle queue: a replay may still write a label); a post behind a job's fence runs only after that job
+@@ -18083,7 +18458,7 @@ static bool ex448c_host_work() {
+ static bool cs448_on() {
+ 	static const bool v = [] {
+ 		const char* e = std::getenv("BC5_0448_CQ_ONE");
+-		return !(e != nullptr && e[0] == '1' && e[1] == 0) && p443_pinned() && xq_acb_on();
++		return e != nullptr && e[0] == '0' && e[1] == 0 && p443_pinned() && xq_acb_on(); // tag cq448d
+ 	}();
+ 	return v;
+ }
+@@ -18778,7 +19153,9 @@ static void completion_thread(int index) {
+ #endif
+ 				if (r.timed_out || (!r.ok && r.rc != 0)) g_fp448_fault.store(true); // exp 0448 (tag fp448): the presenter waits from here
+ 				if (g_dev && !r.ok && !r.timed_out && (r.rc == -ECANCELED || r.rc == -ETIME || r.rc == -ENODEV || r.rc == -EIO)) { // exp 0448 (tag ex448b)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 					std::fprintf(stderr, "[bc5] exp 0448 (tag ex448b): %s job #%" PRIu64 " came back from the kernel with error %d (its ring was reset): the fault record follows\n", j.kind, j.n, r.rc);
++#endif
+ 					std::fflush(stderr);
+ 					fr412_record_and_exit(0, 0, false, r.rc);
+ 				}
+@@ -18981,7 +19358,9 @@ static void drain() {
+ 	if (!g_async) return;
+ 	bc5::load_stat::Scope ls_scope(bc5::load_stat::kDrain); // experiment 0415 (ls415)
+ 	xw_mark("drain(): every ring until g_cq_items is 0"); // exp 0439 (tag xw439)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	const Gw448 gw448("drain (every completion queue empty)"); // exp 0448 (tag gw448)
++#endif
+ 	while (g_cq_items.load() != 0) std::this_thread::sleep_for(std::chrono::microseconds(50));
+ 	xw_mark(nullptr);
+ }
+@@ -19002,7 +19381,9 @@ static void wait_jobs() {
+ 	if (!g_async || !g_dev) return;
+ 	bc5::load_stat::Scope ls_scope(bc5::load_stat::kWaitJobs); // experiment 0415 (ls415)
+ 	xw_mark("wait_jobs(): wait_idle up to 2 s"); // exp 0439 (tag xw439)
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	const Gw448 gw448("wait_jobs (every ring idle, up to 2 s)"); // exp 0448 (tag gw448)
++#endif
+ 	g_dev->wait_idle(2'000'000'000ull);
+ 	xw_mark(nullptr);
+ }
+@@ -19584,6 +19965,9 @@ static void lp439_scan(const uint32_t* ib, uint32_t n, int ring, const char* kin
+ }
+ #endif
+ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind, int ring, const Chain* chain) {
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++	const Gw448 gw448("submit_now (a submission to the kernel)", ring); // exp 0448 (tag gw448b)
++#endif
+ 	t_cq_class = 0; // exp 0448 (tag cs448c): a post after this submission follows ITS fence, or the graphics queue; never a stale compute class
+ 	if (g_stage == Stage::Off || !g_dev || ib == nullptr || num_dwords == 0) {
+ 		return;
+@@ -20138,7 +20522,9 @@ static void submit_now(const uint32_t* ib, uint32_t num_dwords, const char* kind
+ 						const bool     fwfix = fl439_fix();
+ 						const uint64_t fl_bound = fl439_bound_ns();
+ 						if (fl448_unbounded()) { // exp 0448 (tag fl448): a flip whose post is queued: until it is done
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 							const Gw448 gw448("the flip-label wait of a queued flip, buffer", static_cast<int>(idx)); // exp 0448 (tag gw448)
++#endif
+ 							while (g_flip_pending[idx].load() > 0 && g_ep448_queued[idx].load() > 0 && !g_pl_exit.load() && !wait_satisfied(p, is64)) std::this_thread::sleep_for(std::chrono::microseconds(50)); // tag ep448
+ 						}
+ 						while (g_flip_pending[idx].load() > 0 && (fwfix || !wait_satisfied(p, is64)) && SoftCp::now_ns() - tw < fl_bound)
+@@ -22021,7 +22407,9 @@ xq_proof_end:;
+ 				if (ok) sr439b_dark(sd, sw, sh);
+ 				if (ok) sr439c_display(sd, sw, sh);
+ #endif
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 				if (!ok) std::fprintf(stderr, "[bc5] exp 0439 (tag dca439): decompress of index %d (surface 0x%" PRIx64 ") FAILED; the present reads it compressed\n", index, sd);
++#endif
+ 				buf->busy.store(false);
+ 			});
+ 			return;
+@@ -22897,6 +23285,9 @@ static KYTY_SYSV_ABI int Kevent(int kq, const Bc5Gc::KEvent* changes, int nchang
+ 		int out = 0;
+ 		Bc5Gc::Direct::chain_observe(); // ADR 0010 section B: the EOP events it waits for come after the chain's fence
+ 		const uint64_t t_eq = Bc5Gc::SoftCp::now_ns();
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
++		const Bc5Gc::Direct::Gw448Eq gw448eq; // exp 0448 (tag gw448b): the title waits for its GPU events
++#endif
+ 		if (timeout != nullptr && (EQ::Bc5EqueueFixes0405() & BC5_EQ_FIX_G1_0405) != 0) {
+ 			// exp 0401 series e5 (eq0405, KYTY_BC5_EQUEUE_FIXES g1): the timespec is honoured; off, today's wait below
+ 			const int n = Bc5KeventTimed0405(eq, reinterpret_cast<EQ::KernelEvent*>(events), nevents, timeout);
+@@ -23480,6 +23871,7 @@ extern "C" int bc5_dc439_index_plain(int index) {
+ 		if (x.index == index && x.flip_seq != 0) return x.plain ? 1 : 0;
+ 	return -1;
+ }
++#ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ // exp 0448 (tag fm448): what is known for a data address, for the presenter's line.
+ extern "C" void bc5_dc439_describe(uint64_t data, char* out, unsigned long n) {
+ 	if (out == nullptr || n == 0) return;
+@@ -23499,6 +23891,7 @@ extern "C" void bc5_dc439_describe(uint64_t data, char* out, unsigned long n) {
+ 		              static_cast<unsigned long long>(last->flip_seq), last->plain ? 1 : 0, last->pending ? 1 : 0, kHow[last->how >= 0 && last->how <= 5 ? last->how : 0]); // exp 0448 (tag fm448b): pending
+ 	}
+ }
++#endif
+ extern "C" int bc5_dc439_plain(uint64_t data) {
+ 	if (Libs::Bc5Gc::Direct::dc439::mode() != 2) return 0;
+ 	namespace dc = Libs::Bc5Gc::Direct::dc439;
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+index 9251cad..be9f18e 100644
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -1153,15 +1153,6 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
+ 					             static_cast<unsigned long long>(k + 1));
+ 				}
+ 			}
+-#endif
+-#ifdef BC5_LEAN
+-			if (!(fm448_on() && fm448_kept >= 0 ? fm448_kept == 1 : fm448_now == 1)) { // exp 0448 (tag fm448b): before the texture cache's exit 65
+-				char what[256];
+-				bc5_dc439_describe(source_info.data.address, what, sizeof(what));
+-				std::fprintf(stderr, "[bc5] exp 0448 (tag fm448b): flip of index %d (request %llu): the surface 0x%llx goes to the presenter compressed: the mark kept for this request %d (1 plain, 0 not, -1 none), the latest state %d; %s\n",
+-				             index, static_cast<unsigned long long>(request_id), static_cast<unsigned long long>(source_info.data.address), fm448_kept, fm448_now, what);
+-				std::fflush(stderr);
+-			}
+ #endif
+ 			if (fm448_on() && fm448_kept >= 0 ? fm448_kept == 1 : fm448_now == 1) source_info.metadata = {};
+ 		}

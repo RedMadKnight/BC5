@@ -84,3 +84,71 @@ Parts 1 and 2 pass all three for normal and lean.
   and lean link: `BC5_0439_FN_RECORD`, `VA_LOG`, `CC_CENSUS`, `CS_COUNT`, `REGTAB_DUMP`/`REGTAB_AT`/`REGTAB_MIN_DW`
   (cs0439.hpp), and uc439's backend half, refuted (`LABEL_UC`, `MTYPE`, `REL_DST_MEM`). Behind `BC5_0448_BE_PROBES` they
   leave the normal build too (one archive), unless a second archive is built for lean.
+- `mkf6c.py <unit>` (after mkf6b.py; B2's second F run: exit 65 at 44 s, KytyPlus "compressed video-out read requires
+  clean native GPU contents", no GPU line): what the one queue had given for free. The decompress job's callback (the
+  surface's `plain`, read by VideoOut at the flip as its mark) went to the queue of the thread's last fence; now the
+  graphics queue, before the flip. And the flip's post waited, with one queue, until every earlier job's fence had been
+  processed (the texture cache's view of what the GPU wrote), compute jobs included. Now each compute ring has its own
+  completion queue (a ring runs in order), and the flip's post first waits until each has processed every job the GPU
+  has finished; it stops at a job the GPU has not finished (the first run's cycle). Tag cs448b; unit `ce3a7805`.
+- `mkf6d.py <unit> <videoOut.cpp>` (after mkf6c.py; B2's third and fourth runs: F normal clean 240 s, F lean exit 65
+  twice at a compressed present, F lean with `BC5_0448_CQ_ONE=1` a GPU hang like the first run). The flip, decompress
+  and present paths of lean and normal differ only in diagnostics (preprocessed views compared): a race the lean's speed
+  opens. Lean had no line about it; now a present about to hand the texture cache a compressed display surface prints
+  one (fm448b, lean only, before the exit 65 it precedes), with `pending` added to `bc5_dc439_describe`. And the one
+  queue cannot go with an unbounded flip wait (run 4), so `BC5_0448_CQ_ONE=1` now brings 5a's bound with it (ep448b).
+  Unit `ef1111ec`, videoOut.cpp `a0fa044e`.
+- `mkf6e.py <unit> <videoOut.cpp>` (after mkf6d.py; three lean runs of 10:08-10:18: one clean, one exit 65 with the new
+  line "mark kept for this request 0, the latest state 1; last flipped index 2 seq 3937, mark 1", one GPU hang: a compute
+  job at a wait on a label no submitted job writes).
+  - fm448b: the mark VideoOut kept for a request was read at VideoOutSubmitFlip from the INDEX's state, one slot per
+    index, which a later flip of the same index resets, and into which an earlier flip's decompress callback wrote its
+    result whatever flip was current. Now each flip's outcome is recorded by its flip_seq; the callback touches the
+    index's state only while it is still its flip; the flip's post hands its own outcome to VideoOut.
+  - dca448: the decompress waited up to 2 s for one of 8 buffers and then fell back to drain(), which waits until every
+    completion queue is empty, compute queues included, whose jobs may wait on the title's next dcb (the hang's shape).
+    The buffers are now a pool that grows; the pinned path never waits or drains (the stock path keeps its drains).
+  - pr448b: the present called bc5_dc439_plain(), which waits, with no bound since part 4, for the NEWEST flip of the
+    surface's address (another flip); with its request's mark kept it no longer asks.
+  Unit `cb9f388a`, videoOut.cpp `22494bfe`.
+- `mkf6f.py <unit>` (after mkf6e.py; the lean series of 10:29-10:38: play clean in both runs, the second run's exit a GPU
+  hang: at the gate a dcb waited on a per-frame counter in guest memory, 0x20000081c0, not a flip label, written by the
+  title's next job, which the gate never let through; two acbs likewise). Part 3's exit as the console's queue teardown
+  (tag ex448c), the top's decision: gate; wait for everything that can finish; only when every ring's oldest live job
+  stands at an unmet memory wait and no host work can still run on a completion queue (a post in hand, or a post at the
+  head of an idle queue), each such head's wait is released by writing the value it waits for (on the CPU and through
+  a host GPU job on a free ring, tag ex113's form), once per (job, label, value); repeat until no job is left; no time
+  bound. The stand-in for the OS ending a dying process's queues (amdgpu cannot preempt a waiting job without a ring
+  reset), only after the gate, never in play; the exit line counts it and heads.txt says so. A wait whose writer is in
+  flight and does not finish still ends in the fence timeout's record; a stuck CPU thread in its own (ex448b).
+  Unit `05b5fa91`.
+- `mkf6g.py <unit>` (after mkf6f.py; B4 of 11:24 stopped by its own rule: the runner's SIGTERM gave exit 143 on F, 0
+  on bake 0448d): pl439's signal handler ended with 128 + the signal after the exit drain, while on the stock path the
+  window library turns SIGTERM into a quit (exit 0). A requested end (SIGTERM, SIGINT) now ends with 0 after the drain,
+  on both paths (tag ex448d). Unit `3ac8bbf4`.
+- `mkf6h.py <unit> <videoOut.cpp>` (after mkf6g.py; B4 of 11:40: in the third title's normal run two compute rings
+  stuck from about 41 s; our fence timeout started the fault path (the hang helper's quick dump at 11:36:01), the kernel
+  reset the rings at 09, and at 10 the presenter, reading a surface whose decompress had failed in the reset, ended the
+  run with the texture cache's exit 65 before the record was written). fp448: from a fence timeout or an error fence on
+  the completion thread, and from the record's start, the presenter waits, so the record ends the run. gw448: the
+  record names where the game thread waits and for how long (drain, wait_jobs, the compute-ring placement, 5a's
+  flip-label waits); a compute job waiting on a label no submitted job writes means the game thread did not submit the
+  writer, and the records so far could not say why. Unit `1cd86f35`, videoOut.cpp `8397ec88`.
+- `mkf6i.py <unit>` (after mkf6h.py; B4 of 12:01: the first title (lean) hung with an acb at a wait on a label no
+  submitted job writes, 83 s old; our 2-s fence timeout came 80 s late, so that compute queue's thread was held). Read:
+  a post goes to the queue of the thread's last fence, and that class was never reset: after a submission that pushed
+  no fence of its own, a dcb's host replay (a no-marks dcb's label writes and EOP events) went to the compute queue of
+  the thread's last acb, behind a job that may wait on the GPU for the title's next dcb, and its CPU waits held that
+  queue's thread. Tag cs448c: every submit_now starts with the graphics class; its own fence, if any, sets the class.
+  Not confirmed by the record (it has no queue contents); the gw448 line of the play log says where the game thread
+  was. Unit `b2d352b5`.
+- `mkf6k.py <unit>` (after mkf6i.py; xk448 reverted: the hang's label lies on a writable mapping of the title's
+  memory). The first title's t-runner hang of 11:56 printed "the game thread is in none of the named waits": the list
+  held four of our waits. gw448b adds the title's wait for its GPU event queue (kevent on /dev/gc: the EOP events the
+  host fires from its completion queues; any title thread, its own slot), sync_mappings, direct_sync_one, chain_flush,
+  a soft-CP wait served on the CPU and submit_now. The record's line only. Unit `ee3dbaa5`.
+- `mkf6l.py <unit>` (after mkf6k.py; the first title's 13:20 stop: a gfx job of the bc5-ring thread, the doorbell
+  consumer of the title's ring path, never completed at 12.98 GiB gtt and ~270 MiB free). gw448 kept one slot for "the
+  game thread" taken as on_game_thread() (t_cq == 0), which the completion threads also satisfy and the bc5-ring thread
+  does not. Tag gw448c: one slot per thread (32; id and name in the record); the fault's lines list every thread in a
+  named wait. Unit `5cd18639`.

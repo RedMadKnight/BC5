@@ -20,7 +20,7 @@
 #   F4448_NOFLOOR=1 DISK: the start-up check of 80 GB free on the home volume is skipped (inside a NAS series)
 # F4448_REUSE=1: no rebuild when the private directory holds this unit. F4448_NOFLOOR=1, F4448_SKIP_TESTS=1 as before.
 set -u
-ROW=f4b; UX=06b21bad; U0X=9102ff4e; VX=91519858; SDY=34d9977f; FLOOR=${F4448_FLOOR_KB:-61440}
+ROW=f4b; UX=0af37a7e; U0X=b2d352b5; VX=8397ec88; SDY=34d9977f; FLOOR=${F4448_FLOOR_KB:-61440}
 X=$HOME/bc5-work/exp0448; D=$X/f4b; E=$X/d/priv448fb; R=$X/raw-f4b; K4=${F4448_KIT:-$X/bake0448fb-kit}; BONLY=${F4448_BUILD_ONLY:-0}; STOCK=${F4448_STOCK:-0}; X39=$HOME/bc5-work/exp0439; K=$X39/k439
 L=$HOME/bc5-work/BOX-LOCK; TREE=$HOME/src/KytyPlus; BT=$HOME/bc5-work/d19/export/backend; FAULTS=$HOME/bc5-data/captures/faults
 REUSE=${F4448_REUSE:-0}; M=$R/f4-mem.txt; ST=$R/f4-steps.txt
@@ -46,7 +46,7 @@ trap '[ -n "$SP" ] && kill "$SP" 2> /dev/null; [ -n "${SH:-}" ] && kill "$SH" 2>
 trap 'exit 1' TERM INT
 # ---- refusals ----
 for f in tfgrep448.py fixbox448c.py; do [ -f "$X/$f" ] || stop "$f is not in $X"; done
-[ "$(m8 "$K4/0007-bc5-bake0448f-b.patch" 2> /dev/null)" = e5ee0f48 ] || stop "no kit in $K4 (0007-bc5-bake0448f-b.patch e5ee0f48; F4448_KIT)"
+[ "$(m8 "$K4/0008-bc5-bake0448f-c.patch" 2> /dev/null)" = 368f4f44 ] || stop "no kit in $K4 (0008-bc5-bake0448f-c.patch 368f4f44; F4448_KIT)"
 PINNED=$([ "$(cat /sys/module/amdgpu/parameters/compute_pin 2> /dev/null)" = 1 ] && echo 1 || echo 0)
 if [ "$BONLY" = 1 ]; then F4448_STEPS=" "; elif [ "$STOCK" = 1 ]; then [ "$PINNED" = 0 ] || stop "F4448_STOCK=1 but the ten-ring module is loaded"; else [ "$PINNED" = 1 ] || stop "the ten-ring module is not loaded (compute_pin): this chain runs on it (F4448_STOCK=1 for the stock smoke)"; fi
 [ "$(gk)" = 0 ] || stop "GPU kernel lines on this boot already (R55)"
@@ -65,11 +65,11 @@ case " $STEPS " in *" t2-"*) [ -f "$ZSR" ] || stop "no runner $ZSR for the secon
 [ -f "$OENV" ] && [ -f "$OPKG" ] || stop "the files the heap names are read from are not there ($OENV, $OPKG)"
 T3DIR=$(cat "$X39/t3-game-dir.txt" 2> /dev/null)
 case " $STEPS " in *" t3-"*) [ -d "$T3DIR" ] || stop "no third-title directory ($X39/t3-game-dir.txt)" ;; esac
-say "start: boot $(journalctl --list-boots --no-pager | tail -1 | awk '{print $2}' | cut -c1-8), stock, reuse $REUSE, $FREE GB free, steps: $STEPS"
+say "start: boot $(journalctl --list-boots --no-pager | tail -1 | awk '{print $2}' | cut -c1-8), $([ "$BONLY" = 1 ] && echo "build only" || { [ "$STOCK" = 1 ] && echo "the stock module" || echo "the ten-ring module"; }), reuse $REUSE, $FREE GB free, steps: $STEPS"
 # ---- 1. the inputs: the shared tree's files as they are, the unit with the one change ----
 [ -f "$TREE/src/bc5/replay_rule.hpp" ] && stop "the tree has replay_rule.hpp: not the shared tree"
 U0=$(m8 "$TREE/src/libs/bc5LleAgc.cpp")
-[ "$U0" = "$U0X" ] || stop "the tree unit is $U0, not $U0X (the shared tree after bake 0448d)"
+[ "$U0" = "$U0X" ] || stop "the tree unit is $U0, not $U0X (the shared tree after the 0448f swap, a741afe3)"
 [ -f "$BT/include/bc5/post_rule.hpp" ] || stop "the export has no include/bc5/post_rule.hpp: not the export after bake 0448a"
 [ -f "$X39/d2/box439b3.sh" ] && [ -f "$X39/d2/build0438.py" ] || stop "box439b3.sh or build0438.py of exp 0439 is not in $X39/d2"
 rm -rf "$D/new" "$D/be"; mkdir -p "$D/new" "$D/be/src" "$D/be/include/bc5" || stop mkdir
@@ -85,23 +85,23 @@ for f in src/direct.cpp src/full_state.cpp src/policy.cpp src/state_stack.cpp sr
 done
 for f in src/indirect_check.cpp src/cu_tables.cpp src/shadow_labels.cpp include/bc5/indirect_check.hpp include/bc5/policy.hpp include/bc5/full_state.hpp include/bc5/post_rule.hpp; do [ -f "$D/be/$f" ] || stop "the export has no $f"; done
 SD0=$(m8 "$D/new/switch_defaults.hpp")
-[ "$SD0" = "$SDY" ] || stop "the tree switch_defaults.hpp is $SD0, not $SDY (the shared tree after bake 0448d)"
+[ "$SD0" = "$SDY" ] || stop "the tree switch_defaults.hpp is $SD0, not $SDY (the shared tree after the 0448f swap, a741afe3)"
 V0=$(m8 "$D/new/videoOut.cpp")
-[ "$V0" = "$VX" ] || stop "the tree videoOut.cpp is $V0, not $VX (bake 0448d)"
+[ "$V0" = "$VX" ] || stop "the tree videoOut.cpp is $V0, not $VX (the 0448f swap, a741afe3)"
 # bake 0448f's changes: patch 0007 applied to copies of the tree's eight files in a scratch tree (git apply, as the
 # series), the six new headers it creates, then the backend's changed and new files from the kit
-TP="src/libs/bc5LleAgc.cpp=9102ff4e=06b21bad src/graphics/presentation/videoOut.cpp=91519858=ba131858 src/libs/libAmpr.cpp=07116e4d=81b28ae4 src/kernel/memory.cpp=7cc0b399=f1f0a72e src/graphics/presentation/window/window.cpp=ea5c54e1=ee925d6c src/libs/controller.cpp=25410a82=f0408c33 src/libs/libVideoDec2.cpp=3f9df834=a315ac6d src/libs/videoDec2Decoder.cpp=15b3456b=7697e23e"
+TP="src/libs/bc5LleAgc.cpp=b2d352b5=0af37a7e src/graphics/presentation/videoOut.cpp=8397ec88=64dbbe93"
 TN="src/bc5/f4p0439.hpp=a3c8251d src/bc5/sr0439b.hpp=f294f3fd src/bc5/sr0439c.hpp=bae0ebee src/bc5/tc0439.hpp=82404073 src/bc5/vf0439.hpp=6f589325"
-BC="src/direct.cpp=c666fb63=2fb13fe4 src/policy.cpp=e8541e0a=85aa4072 src/state_stack.cpp=62973685=9a6010af include/bc5/direct.hpp=77523d93=5dcd5164"
+BC="src/direct.cpp=2fb13fe4=9feb714c src/policy.cpp=85aa4072=06922dd8 src/state_stack.cpp=9a6010af=9a6010af include/bc5/direct.hpp=5dcd5164=296772c3"
 BN="include/bc5/cs0439.hpp=8c77f916 include/bc5/dk0439.hpp=565f3d80 include/bc5/sr0439c.hpp=bae0ebee"
 rm -rf "$D/mk"; mkdir -p "$D/mk" || stop mkdir
 for p in $TP; do f=${p%%=*}; o=${p#*=}; o=${o%%=*}
-    [ "$(m8 "$TREE/$f")" = "$o" ] || stop "the tree's $f is $(m8 "$TREE/$f"), not $o (the shared tree after bake 0448d)"
+    [ "$(m8 "$TREE/$f")" = "$o" ] || stop "the tree's $f is $(m8 "$TREE/$f"), not $o (the shared tree after the 0448f swap, a741afe3)"
     mkdir -p "$D/mk/$(dirname "$f")" && cp "$TREE/$f" "$D/mk/$f" || stop "copy $f"
 done
-( cd "$D/mk" && git -c core.autocrlf=false apply --whitespace=nowarn "$K4/0007-bc5-bake0448f-b.patch" ) > "$R/f4-prep.out" 2>&1 || { cat "$R/f4-prep.out"; stop "patch 0007 does not apply to the tree's files"; }
+( cd "$D/mk" && git -c core.autocrlf=false apply --whitespace=nowarn "$K4/0008-bc5-bake0448f-c.patch" ) > "$R/f4-prep.out" 2>&1 || { cat "$R/f4-prep.out"; stop "patch 0008 does not apply to the tree's files"; }
 for p in $TP; do f=${p%%=*}; [ "$(m8 "$D/mk/$f")" = "${p##*=}" ] || stop "$f after patch 0007 is $(m8 "$D/mk/$f"), not ${p##*=}"; cp "$D/mk/$f" "$D/new/" || stop "copy back $f"; done
-for p in $TN; do f=${p%%=*}; [ "$(m8 "$D/mk/$f")" = "${p##*=}" ] || stop "the new $f is not ${p##*=}"; cp "$D/mk/$f" "$D/new/" || stop "copy $f"; done
+for p in $TN; do f=${p%%=*}; [ "$(m8 "$TREE/$f")" = "${p##*=}" ] || stop "the tree's $f is not ${p##*=}"; cp "$TREE/$f" "$D/new/" || stop "copy $f"; done # in the tree since the 0448f swap
 for p in $BC; do f=${p%%=*}; o=${p#*=}; o=${o%%=*}
     [ -f "$D/be/$f" ] || { mkdir -p "$D/be/$(dirname "$f")" && cp "$BT/$f" "$D/be/$f"; } || stop "copy the export's $f"
     [ "$(m8 "$D/be/$f")" = "$o" ] || stop "the export's $f is $(m8 "$D/be/$f"), not $o"
@@ -129,7 +129,7 @@ if [ "$REUSE" = 1 ] && [ -x "$PN" ] && [ -x "$PL" ] && [ "$(m8 "$E/src/kyty/src/
     say "build: reused (lean $(m8 "$PL"), normal $(m8 "$PN"))"
 else
     : "${BASE_PINS:?the shared state now (the shared function of box439b3.sh prints it)}"
-    ( cd "$D" && BASE_PINS="$BASE_PINS" NEW_PINS="$NEW_PINS" BE_PINS="$BE_PINS" B2_HOST=1 EXTRA_GAINED="BC5_0448_CQ_ONE BC5_0448_EXIT_LADDER BC5_0448_FLIP_LABEL_BOUND BC5_0448_PRESENT_POLL BC5_0439_ACB_KEEP_Q BC5_0439_BLACK_CATCH BC5_0439_CC_CENSUS BC5_0439_CC_GUARDED BC5_0439_CHAIN_WRITERS BC5_0439_COND_POP_NOP BC5_0439_CS_COUNT BC5_0439_DCA_WAIT BC5_0439_DCB_KEEP BC5_0439_DCB_TAIL_SPLIT BC5_0439_DCC_RESOLVE BC5_0439_DCC_UNCOMPRESSED BC5_0439_DC_ASYNC BC5_0439_DI_DUMP BC5_0439_DT_DEPTH BC5_0439_DT_GW BC5_0439_DT_GW_AT BC5_0439_DT_GW_BUDGET BC5_0439_DT_GW_EPOCH BC5_0439_DT_GW_SYNC BC5_0439_DT_IMAGES BC5_0439_DT_LOG BC5_0439_DT_MAPS BC5_0439_DT_SET BC5_0439_DT_STRICT BC5_0439_DT_TGT BC5_0439_EOP_FLIP BC5_0439_EXIT_GPU_LADDER BC5_0439_F4_OFF BC5_0439_F4_PIECES BC5_0439_FLIP_WAIT_MS BC5_0439_FLIP_WAIT_PENDING BC5_0439_FL_CATCH BC5_0439_FN_RECORD BC5_0439_FO_CATCH BC5_0439_FO_RETRY BC5_0439_FRAME_DUMP BC5_0439_GV_CENSUS BC5_0439_K1R_FORCED BC5_0439_LABEL_POLL BC5_0439_LABEL_POLL_OUT BC5_0439_LABEL_UC BC5_0439_MG_CENSUS BC5_0439_MLOCK_IMPORTS BC5_0439_MTYPE BC5_0439_NO_MERGE BC5_0439_PASS_AT BC5_0439_PASS_CBLOG BC5_0439_PASS_CBLOG_PIECES BC5_0439_PASS_DCC_ONLY BC5_0439_PASS_DUMP BC5_0439_PASS_MB BC5_0439_PASS_MEC BC5_0439_PASS_NORAW BC5_0439_PASS_STRIDE BC5_0439_PASS_WINDOW BC5_0439_PIECE_HOLD BC5_0439_PIECE_STATE_STACK BC5_0439_PIECE_WAITS BC5_0439_PL_FORCE BC5_0439_PROMOTE BC5_0439_PR_RUN BC5_0439_PUSH_NO_CLEAR BC5_0439_RB_ARM BC5_0439_RB_FROM BC5_0439_RB_TRIGGER BC5_0439_REGTAB_AT BC5_0439_REGTAB_DUMP BC5_0439_REGTAB_MIN_DW BC5_0439_REL_DST_MEM BC5_0439_REL_MEM BC5_0439_REL_POL BC5_0439_REPLAY_HOST_ONLY BC5_0439_REPLAY_OBSERVE BC5_0439_RING_BIND BC5_0439_RING_FREE BC5_0439_RR_RECORD BC5_0439_RR_WATCH BC5_0439_SERIAL BC5_0439_SH BC5_0439_SH_DUMP_AT BC5_0439_SH_TEST BC5_0439_SOFT_HOLD BC5_0439_SOFT_LINES BC5_0439_SOFT_WAIT_MS BC5_0439_TL BC5_0439_TS_KEEP BC5_0439_UMR_MAX BC5_0439_VA_COALESCE BC5_0439_VA_DEFER BC5_0439_VA_LOG BC5_0439_VA_RESIDE BC5_0439_VD2_DUMP BC5_0439_VD2_DUMP_DIR BC5_0439_WL_TABLE BC5_0439_XH_CALLS BC5_0439_XH_FLIP BC5_0439_XQ_ACB BC5_0439_XQ_CENSUS BC5_0439_XQ_GFX BC5_0439_XQ_HOLD_Q BC5_0439_XQ_HOST BC5_0439_XQ_PROOF BC5_0439_XQ_RING BC5_0439_XQ_RING_SKIP BC5_0439_XQ_WD BC5_0439_XW_CONTINUE BC5_0443_PIN BC5_DIRECT_CROSS_RING_WAITS BC5_DIRECT_DMA_SYNC_LABEL BC5_DIRECT_DMA_SYNC_MEC BC5_DIRECT_GC_HS_OFFCHIP BC5_DIRECT_GC_TF_RING BC5_DIRECT_GPU_CHECK_PRODUCT BC5_DIRECT_HOST_INDIRECT BC5_DIRECT_IB_CHAIN BC5_DIRECT_IB_CHAIN_FLAT BC5_DIRECT_RING_DEPS BC5_DIRECT_SHADOW_LABELS BC5_DIRECT_SOFT_WAIT_MS KYTY_BC5_0439_PAD_TIME KYTY_BC5_0439_PAD_TOUCH KYTY_BC5_APR_RESULT_ORDER KYTY_BC5_AT9_DMC KYTY_BC5_SAVEDATA_DIR KYTY_BC5_VD2_FILL KYTY_BC5_VD2_SIZES" \
+    ( cd "$D" && BASE_PINS="$BASE_PINS" NEW_PINS="$NEW_PINS" BE_PINS="$BE_PINS" B2_HOST=1 EXTRA_GAINED="BC5_0448_CQ_ONE BC5_0448_EXIT_LADDER BC5_0448_FLIP_LABEL_BOUND BC5_0448_PRESENT_POLL BC5_0448_XQ_WRITER BC5_0448_PL_NOSHARE BC5_0448_PL_QUEUE BC5_0448_CYCLE_RELEASE BC5_0448_PRT_SWEEP BC5_0439_ACB_KEEP_Q BC5_0439_BLACK_CATCH BC5_0439_CC_CENSUS BC5_0439_CC_GUARDED BC5_0439_CHAIN_WRITERS BC5_0439_COND_POP_NOP BC5_0439_CS_COUNT BC5_0439_DCA_WAIT BC5_0439_DCB_KEEP BC5_0439_DCB_TAIL_SPLIT BC5_0439_DCC_RESOLVE BC5_0439_DCC_UNCOMPRESSED BC5_0439_DC_ASYNC BC5_0439_DI_DUMP BC5_0439_DT_DEPTH BC5_0439_DT_GW BC5_0439_DT_GW_AT BC5_0439_DT_GW_BUDGET BC5_0439_DT_GW_EPOCH BC5_0439_DT_GW_SYNC BC5_0439_DT_IMAGES BC5_0439_DT_LOG BC5_0439_DT_MAPS BC5_0439_DT_SET BC5_0439_DT_STRICT BC5_0439_DT_TGT BC5_0439_EOP_FLIP BC5_0439_EXIT_GPU_LADDER BC5_0439_F4_OFF BC5_0439_F4_PIECES BC5_0439_FLIP_WAIT_MS BC5_0439_FLIP_WAIT_PENDING BC5_0439_FL_CATCH BC5_0439_FN_RECORD BC5_0439_FO_CATCH BC5_0439_FO_RETRY BC5_0439_FRAME_DUMP BC5_0439_GV_CENSUS BC5_0439_K1R_FORCED BC5_0439_LABEL_POLL BC5_0439_LABEL_POLL_OUT BC5_0439_LABEL_UC BC5_0439_MG_CENSUS BC5_0439_MLOCK_IMPORTS BC5_0439_MTYPE BC5_0439_NO_MERGE BC5_0439_PASS_AT BC5_0439_PASS_CBLOG BC5_0439_PASS_CBLOG_PIECES BC5_0439_PASS_DCC_ONLY BC5_0439_PASS_DUMP BC5_0439_PASS_MB BC5_0439_PASS_MEC BC5_0439_PASS_NORAW BC5_0439_PASS_STRIDE BC5_0439_PASS_WINDOW BC5_0439_PIECE_HOLD BC5_0439_PIECE_STATE_STACK BC5_0439_PIECE_WAITS BC5_0439_PL_FORCE BC5_0439_PROMOTE BC5_0439_PR_RUN BC5_0439_PUSH_NO_CLEAR BC5_0439_RB_ARM BC5_0439_RB_FROM BC5_0439_RB_TRIGGER BC5_0439_REGTAB_AT BC5_0439_REGTAB_DUMP BC5_0439_REGTAB_MIN_DW BC5_0439_REL_DST_MEM BC5_0439_REL_MEM BC5_0439_REL_POL BC5_0439_REPLAY_HOST_ONLY BC5_0439_REPLAY_OBSERVE BC5_0439_RING_BIND BC5_0439_RING_FREE BC5_0439_RR_RECORD BC5_0439_RR_WATCH BC5_0439_SERIAL BC5_0439_SH BC5_0439_SH_DUMP_AT BC5_0439_SH_TEST BC5_0439_SOFT_HOLD BC5_0439_SOFT_LINES BC5_0439_SOFT_WAIT_MS BC5_0439_TL BC5_0439_TS_KEEP BC5_0439_UMR_MAX BC5_0439_VA_COALESCE BC5_0439_VA_DEFER BC5_0439_VA_LOG BC5_0439_VA_RESIDE BC5_0439_VD2_DUMP BC5_0439_VD2_DUMP_DIR BC5_0439_WL_TABLE BC5_0439_XH_CALLS BC5_0439_XH_FLIP BC5_0439_XQ_ACB BC5_0439_XQ_CENSUS BC5_0439_XQ_GFX BC5_0439_XQ_HOLD_Q BC5_0439_XQ_HOST BC5_0439_XQ_PROOF BC5_0439_XQ_RING BC5_0439_XQ_RING_SKIP BC5_0439_XQ_WD BC5_0439_XW_CONTINUE BC5_0443_PIN BC5_DIRECT_CROSS_RING_WAITS BC5_DIRECT_DMA_SYNC_LABEL BC5_DIRECT_DMA_SYNC_MEC BC5_DIRECT_GC_HS_OFFCHIP BC5_DIRECT_GC_TF_RING BC5_DIRECT_GPU_CHECK_PRODUCT BC5_DIRECT_HOST_INDIRECT BC5_DIRECT_IB_CHAIN BC5_DIRECT_IB_CHAIN_FLAT BC5_DIRECT_RING_DEPS BC5_DIRECT_SHADOW_LABELS BC5_DIRECT_SOFT_WAIT_MS KYTY_BC5_0439_PAD_TIME KYTY_BC5_0439_PAD_TOUCH KYTY_BC5_APR_RESULT_ORDER KYTY_BC5_AT9_DMC KYTY_BC5_SAVEDATA_DIR KYTY_BC5_VD2_FILL KYTY_BC5_VD2_SIZES" \
         EXTRA_KY="src/kernel/memory.cpp src/loader/runtimeLinker.cpp src/common/hostException.cpp src/libs/audio.cpp src/libs/libNpCppWebApi.cpp src/graphics/presentation/settingsOverlay.cpp src/libs/libVideoDec2.cpp src/libs/videoDec2Decoder.cpp src/libs/controller.cpp" \
         EXTRA_HDR="post_rule.hpp indirect_check.hpp policy.hpp full_state.hpp" \
         UNITS_BE="src/direct.cpp src/full_state.cpp src/policy.cpp src/state_stack.cpp src/indirect_check.cpp src/cu_tables.cpp src/shadow_labels.cpp" E_DIR="$E" bash "$D/boxf4448.sh" ) > "$R/f4-build.out" 2>&1 \
@@ -139,7 +139,6 @@ else
     for v in normal lean; do
         GOT=$(grep -a "^$v [0-9a-f]*: words " "$R/f4-build.out" | tail -1 | sed -n 's/.*+\[\(.*\)\] -\[\(.*\)\]$/\1|\2/p')
         [ -z "${GOT#*|}" ] || stop "the $v build lost a word: [${GOT#*|}]"
-        for w in BC5_0443_PIN BC5_0439_XQ_GFX BC5_0439_REPLAY_HOST_ONLY KYTY_BC5_VD2_SIZES; do case " ${GOT%%|*} " in *" $w "*) ;; *) stop "the $v build did not gain $w: [${GOT%%|*}]" ;; esac; done
         say "build: $v gained [${GOT%%|*}]"
     done
     [ -x "$PN" ] && [ -x "$PL" ] || stop "no private binaries in $E"

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=BC5 play (no desktop)
+Comment=BC5 exp 0448 (tag play448): gamescope with the BC5 launcher, back to Plasma when the game exits
+Exec=/usr/local/bin/bc5-play-session
+Type=Application
+DesktopNames=gamescope

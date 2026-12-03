@@ -83,6 +83,12 @@ struct Mapping {
 #include "bc5/mapping_index.hpp" // exp 0438 (tag a2): needs Mapping complete
 namespace bc5::direct {
 
+// exp 0448 (tag xq448): with BC5_0439_XQ_GFX / BC5_0439_XQ_ACB on, a memory wait in a chained or called piece stays
+// for the GPU only if this test, set once by the host before its first submit, says its writer is already on a ring
+// ahead of it (or the wait is met now): (the WAIT_REG_MEM[64] packet, 64-bit form, the job's ring). The other waits
+// of a piece go by the piece filter's own rule, as with the words off. Unset: every piece wait stays (exp 0439's rule).
+void set_xq448_wait_ahead(std::function<bool(const std::uint32_t *, bool, int)> f);
+
 // Diagnostic knobs (experiment 0016 bisection); the defaults are the intended configuration.
 struct OpenOptions {
     bool deduplicate_device = false; // true: plain amdgpu_device_initialize (shares a device already open in the process)

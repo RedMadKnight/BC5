@@ -34,6 +34,7 @@ extern "C" std::uint32_t bc5_sr439c_block(const std::uint32_t *src, int ring, in
 #include <mutex>
 #include <shared_mutex>
 #include <cstdlib>
+#include <map> // exp 0448 (tag va448s)
 namespace { // exp 0439 (tag fn439): the kernel-submit record
 struct Fn439Rec {
     std::uint64_t   t_ns = 0, seq = 0, rt_ns = 0;
@@ -107,17 +108,59 @@ void va439_log(amdgpu_bo_handle bo, std::uint64_t offset, std::uint64_t size, st
         va439_log_last_sync = mono;
     }
 }
+// exp 0448 (tag va448s): the ranges mode 4 made PRT, cleared at a submit with nothing of the VM in flight; BC5_0448_PRT_SWEEP
+// (std::getenv; on unless "0", only with mode 4)
+bool va448_sweep_on() {
+    static const bool v = [] {
+        const char *e = std::getenv("BC5_0448_PRT_SWEEP");
+        return va439_env_mode() == 4 && !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    return v;
+}
+std::mutex                             g_va448_mu;  // held across every VA op while the sweep is on
+std::map<std::uint64_t, std::uint64_t> g_va448_prt; // under g_va448_mu: start -> end of the PRT-made ranges
+std::atomic<std::size_t>               g_va448_n {0};
+thread_local bool                      t_va448_sweeping = false; // this thread holds g_va448_mu in the sweep
+void va448_cut_locked(std::uint64_t a, std::uint64_t b) {
+    auto it = g_va448_prt.upper_bound(a);
+    if (it != g_va448_prt.begin() && std::prev(it)->second > a) --it;
+    while (it != g_va448_prt.end() && it->first < b) {
+        const std::uint64_t s0 = it->first, e0 = it->second;
+        it = g_va448_prt.erase(it);
+        if (s0 < a) g_va448_prt.emplace(s0, a);
+        if (e0 > b) { g_va448_prt.emplace(b, e0); break; }
+    }
+}
+void va448_add_locked(std::uint64_t a, std::uint64_t b) {
+    va448_cut_locked(a, b);
+    auto nx = g_va448_prt.lower_bound(a);
+    if (nx != g_va448_prt.end() && nx->first == b) { b = nx->second; nx = g_va448_prt.erase(nx); }
+    if (nx != g_va448_prt.begin()) {
+        auto pv = std::prev(nx);
+        if (pv->second == a) { a = pv->first; g_va448_prt.erase(pv); }
+    }
+    g_va448_prt.emplace(a, b);
+}
 int fn439_va_op(amdgpu_device_handle dev, amdgpu_bo_handle bo, std::uint64_t offset, std::uint64_t size, std::uint64_t addr, std::uint64_t flags, std::uint32_t ops) {
-    if (va439_env_mode() == 4) { // exp 0439 (tag va439p)
+    std::unique_lock<std::mutex> va448_lk; // exp 0448 (tag va448s)
+    if (va448_sweep_on() && !t_va448_sweeping) va448_lk = std::unique_lock<std::mutex>(g_va448_mu);
+    bool va448_prt = false;
+    if (va439_env_mode() == 4 && !t_va448_sweeping) { // exp 0439 (tag va439p); the sweep's own CLEARs stay CLEARs
         if (ops == AMDGPU_VA_OP_MAP) {
             ops = AMDGPU_VA_OP_REPLACE;
             g_va439_map_cvt++;
         } else if (ops == AMDGPU_VA_OP_UNMAP || ops == AMDGPU_VA_OP_CLEAR) {
             bo = nullptr, offset = 0, flags = AMDGPU_VM_PAGE_PRT, ops = AMDGPU_VA_OP_REPLACE;
             g_va439_prt_cvt++;
+            va448_prt = true;
         }
     }
     const int rc = amdgpu_bo_va_op_raw(dev, bo, offset, size, addr, flags, ops);
+    if (va448_lk.owns_lock() && rc == 0 && size != 0) { // exp 0448 (tag va448s): noted, or taken off the note
+        if (va448_prt) va448_add_locked(addr, addr + size);
+        else va448_cut_locked(addr, addr + size);
+        g_va448_n.store(g_va448_prt.size());
+    }
     if (rc == -EINVAL) g_va439_einval++; // exp 0439 (tag va439p)
     va439_log(bo, offset, size, addr, flags, ops, rc); // exp 0439 (tag va439l)
     if (fn439_on()) {
@@ -193,6 +236,15 @@ inline int fn439_va_op_at(int line, amdgpu_device_handle dev, amdgpu_bo_handle b
     g_va439_line = line;
     if (ops == AMDGPU_VA_OP_UNMAP) return fn439_va_op(dev, nullptr, 0, size, addr, 0, AMDGPU_VA_OP_CLEAR);
     return fn439_va_op(dev, bo, offset, size, addr, flags, ops);
+}
+// exp 0448 (tag va448s): the caller holds no kernel call in progress and saw no job of the VM in flight
+void va448_sweep(amdgpu_device_handle dev) {
+    std::lock_guard<std::mutex> lk(g_va448_mu);
+    t_va448_sweeping = true;
+    for (const auto &[a, b] : g_va448_prt) fn439_va_op(dev, nullptr, 0, b - a, a, 0, AMDGPU_VA_OP_CLEAR);
+    t_va448_sweeping = false;
+    g_va448_prt.clear();
+    g_va448_n.store(0);
 }
 inline int va439_bo_free(amdgpu_bo_handle b) { // tag va439c: a pending op that names or covers this BO goes out first
     bc5_va439_coalesce_flush();
@@ -296,10 +348,10 @@ std::atomic<std::uint64_t> g_va439_res_n {0}, g_va439_res_fail {0}, g_va439_res_
 inline bool va439_reside_on() {
     static const bool v = [] {
         const char *e = std::getenv("BC5_0439_VA_RESIDE");
-        // exp 0439 (tag rd439): the default is on in the pinned layout (BC5_0443_PIN=1 on a module with compute_pin 1,
-        // the same test as the host's p443_pinned); "0" off, "1" on anywhere
+        // exp 0439 (tag rd439): the default is on in the pinned layout (a module with compute_pin 1 and BC5_0443_PIN not
+        // "0": exp 0448 (tag rd448), the same test as the host's p443_pinned since tr448f); "0" off, "1" on anywhere
         const char *pin = std::getenv("BC5_0443_PIN");
-        bool        pinned = pin != nullptr && pin[0] == '1' && pin[1] == 0;
+        bool        pinned = !(pin != nullptr && pin[0] == '0' && pin[1] == 0);
         if (pinned) {
             char  cb[8] = {};
             FILE *f     = std::fopen("/sys/module/amdgpu/parameters/compute_pin", "r");
@@ -1139,6 +1191,34 @@ struct Device::Impl {
     }
 };
 
+// exp 0448 (tag xq448): the host's test for a piece's memory wait (direct.hpp); set before the first submit, read after
+namespace {
+std::function<bool(const std::uint32_t *, bool, int)> &xq448_wait_ahead() {
+    static std::function<bool(const std::uint32_t *, bool, int)> f;
+    return f;
+}
+// The offsets of a piece's WAIT_REG_MEM[64] on memory (0x3c, 0x93, mem_space bit 4) whose writer the host finds ahead
+std::vector<std::uint32_t> xq448_kept(const std::uint32_t *src, std::size_t n, int ring) {
+    std::vector<std::uint32_t> kept;
+    const auto &f = xq448_wait_ahead();
+    for (std::size_t i = 0; i < n;) {
+        const std::uint32_t h = src[i], type = h >> 30;
+        std::size_t len = 1;
+        if (type == 3 || type == 0) {
+            const std::uint32_t c = (h >> 16) & 0x3fffu;
+            len = c == 0x3fffu ? 1 : c + 2;
+        }
+        if (i + len > n) break;
+        const std::uint32_t op = (h >> 8) & 0xffu;
+        if (type == 3 && (op == 0x3c || op == 0x93) && len >= 4 && ((src[i + 1] >> 4) & 1u) != 0 && f(src + i, op == 0x93, ring))
+            kept.push_back(static_cast<std::uint32_t>(i));
+        i += len;
+    }
+    return kept;
+}
+} // namespace
+void set_xq448_wait_ahead(std::function<bool(const std::uint32_t *, bool, int)> f) { xq448_wait_ahead() = std::move(f); }
+
 // exp 0439 (tag sr439c): the arena (one at a time) and what of the device it needs, set at open
 namespace {
 struct Sc439Arena {
@@ -1776,6 +1856,14 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
                                  std::uint64_t timeout_ns, bool with_gds, int ring,
                                  const std::function<void()> *before_call) {
     SubmitResult r;
+    if (va448_sweep_on() && g_va448_n.load() != 0) { // exp 0448 (tag va448s): flight_mu, then mutex, as everywhere
+        std::unique_lock<std::shared_mutex> fx(impl_->flight_mu, std::try_to_lock);
+        if (fx.owns_lock()) {
+            std::unique_lock lx(impl_->mutex);
+            bc5_va439_coalesce_flush();
+            if (!impl_->vd439_any_busy()) va448_sweep(impl_->dev);
+        }
+    }
     // Experiment 0436 (tag su436): with before_call in async mode the kernel call runs without `mutex` (see direct.hpp).
     const bool split = before_call != nullptr && async_;
     std::shared_lock<std::shared_mutex> flight;
@@ -2197,7 +2285,8 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
             if ((xg && ring == kGfxRing) || (xa && ring != kGfxRing)) {
                 nested_opt.drop_offsets.clear();
                 nested_opt.keep_wait_offsets.clear();
-                nested_opt.self_waits_only = false;
+                if (xq448_wait_ahead()) nested_opt.keep_wait_offsets = xq448_kept(pc.src, pc.n, ring); // exp 0448 (tag xq448)
+                else nested_opt.self_waits_only = false;
             }
         }
         std::vector<std::uint32_t> cs_io; // exp 0439 (tag cs439): the piece's filtered copy when its state stack runs
