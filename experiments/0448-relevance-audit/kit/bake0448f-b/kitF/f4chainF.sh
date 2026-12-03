@@ -92,7 +92,7 @@ V0=$(m8 "$D/new/videoOut.cpp")
 # series), the six new headers it creates, then the backend's changed and new files from the kit
 TP="src/libs/bc5LleAgc.cpp=b2d352b5=0af37a7e src/graphics/presentation/videoOut.cpp=8397ec88=64dbbe93"
 TN="src/bc5/f4p0439.hpp=a3c8251d src/bc5/sr0439b.hpp=f294f3fd src/bc5/sr0439c.hpp=bae0ebee src/bc5/tc0439.hpp=82404073 src/bc5/vf0439.hpp=6f589325"
-BC="src/direct.cpp=2fb13fe4=9feb714c src/policy.cpp=85aa4072=06922dd8 src/state_stack.cpp=9a6010af=9a6010af include/bc5/direct.hpp=5dcd5164=296772c3"
+BC="src/direct.cpp=2fb13fe4=9feb714c src/policy.cpp=85aa4072=85aa4072 src/state_stack.cpp=9a6010af=9a6010af include/bc5/direct.hpp=5dcd5164=296772c3"
 BN="include/bc5/cs0439.hpp=8c77f916 include/bc5/dk0439.hpp=565f3d80 include/bc5/sr0439c.hpp=bae0ebee"
 rm -rf "$D/mk"; mkdir -p "$D/mk" || stop mkdir
 for p in $TP; do f=${p%%=*}; o=${p#*=}; o=${o%%=*}

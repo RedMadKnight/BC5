@@ -89,3 +89,58 @@ That logs the user back into Plasma at once. `sudo bash undo.sh` then removes th
    - `~/.local/state/bc5/play-session.log` gets one line;
    - after the emulator exits, Plasma is back.
 4. Then the first title's memory run inside the play session, with the host sampler. The sampler must not run inside the session: start it from ssh.
+
+## A test run over ssh, with no click at the box (`play448-ssh.sh`, 2026-12-03)
+
+For the first title's memory test inside the play session, started by the top session from ssh.
+
+**What changed in the session program.** `bc5-play-session` runs a one-shot command when
+`~/.config/bc5/play-cmd.sh` exists:
+- it moves the file to `~/.local/state/bc5/play-cmd-running.sh` before it runs, so one session runs it once;
+- gamescope runs that file instead of `play-any.sh`;
+- gamescope is no longer `exec`ed: the session writes an end line with gamescope's exit code (`bc5-play-session: end,
+  gamescope exit N`), which the ssh script waits for.
+
+**Update on the box.** install.sh copied the old file. Copy the new one, then check it:
+```
+sudo install -m 755 -o root -g root bc5-play-session /usr/local/bin/bc5-play-session
+grep -c play-cmd.sh /usr/local/bin/bc5-play-session
+```
+The second command must print a count of 1 or more.
+
+**The run** (as the maintainer's user, from ssh, the box idle, BOX-LOCK taken by the top as for any run):
+```
+bash play448-ssh.sh normal --max 600 -- <the za runner's command line, each argument as it would be typed>
+```
+For example: `-- env ZA_SL_SRC=... ZA_ON_WORDS="BC5_RUN_ENV=..." bash ~/bc5-work/exp0439/k439/za114.sh f4448 "SW NW"`.
+
+The script:
+- refuses when an emulator runs, when the session or the new session program is missing, or when a one-shot file is
+  left from an earlier try;
+- writes the command (each argument quoted with `printf %q`) and the mode;
+- starts the host sampler as a user unit, which outlives the logout because the ssh session keeps the user manager. It
+  writes one line per second: MemAvailable, SwapFree, Shmem, gtt_used, vram_used, the PSI "full" total, pgscan_direct,
+  pswpin and pswpout;
+- selects `bc5play` and logs Plasma out through the session's bus (gdbus);
+- waits for the session's start line (120 s), its end line (`--max`) and Plasma's return (120 s);
+- stops the sampler and writes `~/bc5-work/exp0448/play448-runs/<date-time>/summary.txt`, with the lowest MemAvailable,
+  the highest gtt_used and the session's lines.
+
+**If something goes wrong:**
+- **Before the logout:** the autologin goes back to plasma and the one-shot files are removed.
+- **If no session starts:** the one-shot files are removed and the recovery is printed: `sudo
+  /usr/local/bin/bc5-session-select plasma; sudo systemctl restart plasmalogin`.
+- **If the run hangs the GPU:** the box's own watchdogs act as in any run. The next boot logs into Plasma, because the
+  session program sets that first and install.sh's `bc5-play-fallback.service` sets it at every boot.
+
+**Checked on the laptop:**
+- `bash -n` on both scripts.
+- A stand-in run with stub commands (pgrep, systemd-run, systemctl, sudo, and gdbus faking the session's two lines)
+  went from the refusals through the logout and both waits to the summary.
+- The session program with stub sudo and gamescope:
+  - with a one-shot file, it ran the command with BC5_LEAN and SDL_VIDEODRIVER set, removed the file, and logged the
+    end line with the command's exit code;
+  - without one, it ran `play-any.sh`.
+- The quoting kept arguments with spaces and `=` intact.
+- Not run on the box: the real logout, gamescope on DRM, and the sampler's `/proc/vmstat` line (the laptop has no
+  vmstat).

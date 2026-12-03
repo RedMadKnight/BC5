@@ -16,16 +16,6 @@
 
 namespace bc5::policy {
 
-namespace { // exp 0448 (tag rm448): data-writing RELEASE_MEM given DST_SEL MEM (BC5_0439_REL_DST_MEM, on unless "0")
-std::atomic<std::uint64_t> g_rm448_n{0};
-struct Rm448Total {
-    ~Rm448Total() {
-        const std::uint64_t n = g_rm448_n.load();
-        if (n != 0) std::fprintf(stderr, "[bc5] exp 0448 (tag rm448): %llu RELEASE_MEM data writes given DST_SEL MEM in all\n", static_cast<unsigned long long>(n));
-    }
-} g_rm448_total;
-} // namespace
-
 namespace {
 
 bool parse_hex(std::string_view s, std::uint32_t &out) {
@@ -730,11 +720,12 @@ std::size_t filter(const Policy &policy, std::span<const std::uint32_t> src,
                 out[i + 1] = (out[i + 1] & ~0xf3fu) | 0x28u | (5u << 8);
                 stats.cs_done_rewrites++;
             }
-            if (opcode == kOpReleaseMem && len >= 3) { // exp 0439 (tag uc439), default since exp 0448 (tag rm448): BC5_0439_REL_DST_MEM, on unless "0"
-                static const bool dst_mem = [] { const char *e = std::getenv("BC5_0439_REL_DST_MEM"); const bool b = !(e != nullptr && e[0] == '0' && e[1] == 0); if (b) std::fprintf(stderr, "[bc5] exp 0439 (tag uc439): RELEASE_MEM data writes DST_SEL MEM instead of TC_L2\n"); return b; }();
+            if (opcode == kOpReleaseMem && len >= 3) { // exp 0439 (tag uc439): BC5_0439_REL_DST_MEM=1
+                static const bool dst_mem = [] { const char *e = std::getenv("BC5_0439_REL_DST_MEM"); const bool b = e != nullptr && e[0] == '1' && e[1] == 0; if (b) std::fprintf(stderr, "[bc5] exp 0439 (tag uc439): RELEASE_MEM data writes DST_SEL MEM instead of TC_L2\n"); return b; }();
+                static std::atomic<std::uint64_t> n_dst{0};
                 if (dst_mem && ((out[i + 2] >> 29) & 7) != 0 && ((out[i + 2] >> 16) & 3) == 1) {
                     out[i + 2] &= ~(3u << 16);
-                    const std::uint64_t k = g_rm448_n++;
+                    const std::uint64_t k = n_dst++;
                     if ((k & (k - 1)) == 0) std::fprintf(stderr, "[bc5] exp 0439 (tag uc439): %llu RELEASE_MEM data writes given DST_SEL MEM\n", static_cast<unsigned long long>(k + 1));
                 }
             }

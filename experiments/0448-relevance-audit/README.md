@@ -532,3 +532,70 @@ without the root's offsets), each on by default with a word to turn it off: `kit
 
 **Bake 0448f (candidate, 23:50):** the ten-ring layout of the old shortcut's build (priv113 lean) merged into the shared tree,
 chosen at start by the module (compute_pin); arm c out. `kit/BAKE-0448F.md`, kit `kit/bake0448f/`. Not compiled yet.
+
+## The first title on the ten-ring path: what is proven (2026-12-02 23:47 to 12-03 02:41)
+
+All runs: the first title, the ten-ring module (`bc5_vm_nohole` 3 unless named), clean boots, the za runner's 200-s
+route; evidence under the laptop's `notes/e448/` (records, devcoredumps, the GPU stall sampler's event), not in git.
+"Early" is a hang before 15 s (the load), "later" one after it.
+
+**The runs.**
+
+| Build and words | Normal | Lean |
+|---|---|---|
+| (j) no word | t1bcn hang about 40 s (later shape); 1 run ended by the OOM killer at 108 s | - |
+| (j) + `BC5_0439_REL_DST_MEM=1` | clean 200 s | clean 200 s, 59.05 flips/s |
+| (k) (rm448 default) | early hang 2 of 2 | clean 200 s, one 8.7-s frame |
+| (k) + `BC5_GUARD_K1_FILTER=log` | later hangs at 87 s and 103 s (shaders busy: a consequence of the skipped import) | - |
+| (l) (fz448, mg448) | clean, later hang 50 s | later hang 146 s |
+| (l) + `bc5_vm_nohole=1` | clean, clean, early hang 11 s | - |
+| (l) + `BC5_0439_REL_DST_MEM=0` | hangs at 14, 48 and 41 s | - |
+| (l), the GPU stall sampler beside it | later hang 107 s (sd1) | - |
+| (l) + `BC5_0439_XQ_GFX=0` | hangs at 44, 23 and 45 s | - |
+| (l) + `BC5_0439_RR_WATCH` (two runs) | early hang 13 s; later hang 154 s | - |
+| (l) + `BC5_0439_MTYPE=2` | hangs at 14 and 71 s; one reached its end (presented to 199.7 s, 56 flips/s), then an exit fault at 206.2 s: not clean | - |
+| (l) normal with its own recorders off (`RR_RECORD=0`, `TIMING=0`, `FRAME_PROFILE=0`, no timeline) | hangs at 11, 45 and 11 s | - |
+
+So: on (k) and (l), 3 of 21 normal runs were clean and a fourth reached its end with an exit fault, against 3 of 4 lean runs
+(the top's count, (j) to (l)). Most hangs ended with a failed queue reset and the box's crash.
+
+**What the hang is.**
+- The kernel's IP dumps (every one read, 9 dumps): GRBM_STATUS `0xa0003028` (GUI_ACTIVE, CP_COHERENCY_BUSY; no shader
+  block busy), no UTCL or VM fault, CP_STALLED_STAT1 `0xc00`. The A/B with the import skipped had another shape
+  (`0xe5f10028`, shaders busy).
+- The GPU stall sampler (sd1, 6 register samples from 0.53 s to 7 s into the stall): the GFX ME's current packet is
+  `0xc0079300`, a WAIT_REG_MEM64, polled in the ME firmware's loop (ME_INSTR_PNTR moving in 0x5c1-0x5f6, PFP fixed at
+  0x65c); no wave in any of 1600 slots. So the GFX CP stands in a GPU-kept cross-queue memory wait. TODO(verify): what
+  CP_COHERENCY_BUSY means while the ME polls.
+- The frame's labels (the 19980- and 20358-dword dcbs, two slot sets in rotation, 0x4002028xx-2dxx and
+  0x40020390x-39cx): the dcb releases two labels (e.g. 2d80 at +3881, 2d00 at +6847) that the frame's queue 40 and
+  queue 32 acbs wait for at their +147; those acbs then release the labels the dcb waits for (2dc0 at the q40 acb's
+  +478, the dcb's WAIT64 at +12964). The hang is that cycle not closing: an acb's +147 wait does not pass.
+- rw2's label watch (16 labels at every submit over 154 s): the title re-arms a slot set (all seven labels to 0 at
+  once, a CPU write) at the start of every third frame, and the GPU sets them back to 1 in that frame; no write was
+  lost in 128 jobs. In the hanging frame, 2d00 and 2d80 read 1 already at the dcb's submit (before it ran), 2d40 too
+  soon after, but the three labels the q40 acb writes after its +147 wait (2dc0, 2ec0, 2f40) never became 1: the q40
+  acb never passed a wait whose label read 1 in memory.
+- In the early shape the queue 40 acb was never submitted ("reserved: queue 40 -> ring 2 (placed, not yet
+  recorded)"), and trivial 57-dword acbs at the head of the other compute rings never retired.
+
+**Disproved as single causes** (each hung again with it removed):
+- the 182-MiB forced import at a submit and its full direct pass (fz448/mg448, (l): the early hang came back without
+  any import);
+- 0007's worker KIQ flush of the VMIDs (`bc5_vm_nohole=1`: no flush, hung);
+- rm448, the release to memory (hangs with `BC5_0439_REL_DST_MEM` on and off);
+- the GFX ring's cross-queue waits kept on the GPU (`BC5_0439_XQ_GFX=0`: the waits served on the host, hung 3 of 3);
+- GL2 caching of the labels (`BC5_0439_MTYPE=2`, every guest mapping MTYPE_UC: hung 2 of 3);
+- normal's own recorders and timing on the submit path (stripped normal: hung 3 of 3).
+
+**Open hypotheses.**
+1. Memory headroom: lean has more of it, and the first title runs at the wall (12,406 MiB of direct memory pinned of
+   13,496; MemAvailable down to 0.25-0.7 GB, swap in use, PSI full above 10 %). A mechanism linking the wall to a wait
+   that does not pass is not known. Next test: the play448 session (no Plasma, about 0.5 GiB back), started over ssh
+   (`kit/play448/play448-ssh.sh`).
+2. A queue-placement race for queue 40 (the early shape's "placed, not yet recorded").
+3. The frame-end handshake BC5 changes: the dcb's last WAIT64 on a host flag (== 0) is dropped ("unmapped 1" in every
+   dcb) and its release of that flag is done by the soft CP; this decides when the title re-arms a slot set.
+
+**Kept from this work.** rm448 is in the shared builds since (k); fz448 and mg448 ((l)) and dm448 ((m)) are written,
+(l) built and run, none of them swapped; each stays a simplification, none is a cure.

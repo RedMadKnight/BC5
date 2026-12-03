@@ -1,0 +1,119 @@
+# Exp 0439: commits and files that carry a title id (for the squash merge; 11-27)
+
+Branch exp/0439-third-title against main. The ids themselves are not repeated here.
+
+## Commits that add lines with a title id (46): hash, count of such lines, subject
+
+- cd8054b4 2 exp: 0439 zs114: the second title from its NAS package on the private build agai
+- 1d86d35b 2 exp: 0439 za114: the first title on the private build against the shared one (sa
+- 48b23cd9 1 exp: 0439 the first title runs tonight used the private exp-0439 defaults (EAGER_GPU_WRITE
+- 2c331697 1 exp: 0439 priv58 (wl439 table, xc439 calls laid out), first-title item 4, lean A/B H1 
+- db4bff46 1 exp: 0439 fo439 FR1: a second run of the no-effect decompress changes no key eit
+- ecaddd96 1 exp: 0439 vz439k: 20-min ride, lean A/B in noise, the first title and the second title pas
+- 968e44c9 1 exp: 0439 vz439k: priv35 20-min ride clean; launcher candidate t3-test-fl.sh (DR
+- 4f6576fd 3 exp: 0439 fn439b-c: film noise follows the build and the save, not the switches
+- 77bb675a 1 exp: 0439 mp439: priv33 G1 and P1 (MLOCK_IMPORTS: 9.9 GB unevictable, no reclaim
+- 1dcb11f3 2 exp: 0439 N2d confirms CP shadowing under the guest CONTEXT_CONTROL; CC_GUARDED 
+- f1dbc793 1 exp: 0439 cs439: CLEAR_STATE push/pop and CONTEXT_CONTROL switches (off by defau
+- 39ba73b0 4 exp: 0439 edge test from the snapshot save (c stuck at boot, c-E, S, D); latenes
+- f3b7887e 1 exp: 0439 x439mwu + freeze watch: no freeze in 75 min; CPU maps = fragmented dir
+- 94618624 1 exp: 0439 mw439 memory wall (scripted, sampler + guard ledger): growth is the ti
+- 98b5828e 1 exp: 0439 ms439: 1-s memory sampler beside the maintainer's play (candidate laun
+- 3a5305bd 1 exp: 0439 F917 continuation: today's refuted leads, the 13:10 gc read, the arm-c
+- 044e914b 2 exp: 0439 sr439b census v2, the connected-pad arm, the scripted capture and the 
+- 10e2253a 1 exp: 0439 diagnosis build 28ae20cf: sr439b raw events, vf439 decode-slot fill, s
+- 43052c14 1 exp: 0439 mn439: three 6-s intro starts for the movie-noise check (fresh save ro
+- e82ecde6 1 exp: 0439 t3test.sh, the launcher behind the maintainer's test shortcut (no scri
+- 1a376b96 3 exp: 0439 bake 2: README of the kit, det test of the wait word and the watchdog 
+- 75a9ec88 10 exp: 0439 bake 2 kit, first part: unit generator (mkb2439.py + mkb2439_add.py) a
+- 7194a1cf 2 exp: 0439 the old-image run hangs the same way: the stall is the first 3D gamepl
+- c5d331a8 1 exp: 0439 clean-boot run 1 (08:44): hang with the copy landed and the sync execu
+- 6c49adf1 3 exp: 0439 start-up stall at the clouds buffer's DISPATCH_INDIRECT; probe, candid
+- 04cab114 3 exp: 0439 bake kit: FLAT_APERTURE to kSoft (<a title id> row removed), kTitleDefaul
+- 190afc08 1 exp: 0439 fa439: testable copy of the flat-aperture scan with det cases; F893 ca
+- edcf8bd3 2 exp: 0439 items 47-48: the cloth hang is the flat-aperture stack push (F249 clas
+- 40c2cdca 5 exp: 0439 item 42: the SIGFPE is guest code in ScreamWorker2 (div by a zero fiel
+- 53fc542f 1 exp: 0439 speckle catchers (ph439 keys after the pass, cm439 CB modes, cp439 cop
+- 544cb64f 1 exp: 0439 t3s input modes, post-pass DCC histogram, bake-set A/B and bake genera
+- 6620611b 1 exp: 0439 BC5_DIRECT_AGC_EOP_IDENT ends the ProxySet stall: the third title show
+- 940c360e 1 exp: 0439 CJobManager semaphore trace (st439), thread affinity/priority log (th4
+- 9c0e0cc9 1 exp: 0439 key histograms of both DCC arrays with Mesa's clear codes (kh439); t3s
+- a84714e5 1 exp: 0439 surface readback (sr439), system software version switch (sv439), run 
+- 368decfd 1 exp: 0439 guard build 5b69b5d2 (xq439 string fixed); t3r.sh dry-run mode
+- bab30bbe 1 exp: 0439 BC5_DIRECT_IB_CHAIN_FLAT: a compute job's chain laid out flat, with de
+- 2bb6325e 1 exp: 0439 piece dump, umr waves, import scans over chained pieces (switches); ru
+- 6f36861c 1 exp: 0439 t3q: the hang repeats at frame 229 in a chained continuation of queue 
+- 79abdb6c 2 exp: 0439 t3p: no hang; the full journal slowed every frame to 1.1 s (F18 bounds
+- 1e7c3caf 8 exp: 0439 BC5_DIRECT_IB_CHAIN (a chained IB keeps its depth), det tests, cross-p
+- bd1f244d 2 exp: 0439 queue audit (no unseen work), BC5_DIRECT_AGC_EOP_IDENT with det tests 
+- 6d6fb894 2 exp: 0439 mode 4 closes the event line; the label waits as one problem
+- a9a00b1d 2 exp: 0439 kv439: ProxySetSync wakes on a 0x52 event, reads it and waits again (R
+- f449d5c6 1 exp: 0439 f52: the 0x52 wake test, modes 1-3 (no effect with data 0)
+- 51785178 1 exp: 0439 r1/d20: replay catcher, deferred acbs decoded (no interrupts), the wai
+
+## Tracked files at HEAD that still contain a title id (115 lines)
+
+- HEAD:README.md:16
+- HEAD:e0439.sh:11
+- HEAD:handoff-F890-draft.md:3
+- HEAD:k439/BAKE2.md:3
+- HEAD:k439/ab439ae.sh:1
+- HEAD:k439/ab439bk.sh:1
+- HEAD:k439/ae27.sh:1
+- HEAD:k439/arms3.sh:1
+- HEAD:k439/d20.sh:1
+- HEAD:k439/diag3.sh:1
+- HEAD:k439/diag4.sh:1
+- HEAD:k439/diag5.sh:1
+- HEAD:k439/diag6.sh:1
+- HEAD:k439/edge439.sh:2
+- HEAD:k439/eq16.sh:1
+- HEAD:k439/eq17.sh:1
+- HEAD:k439/eq18.sh:1
+- HEAD:k439/ib29.sh:1
+- HEAD:k439/m21.sh:1
+- HEAD:k439/m22.sh:1
+- HEAD:k439/m23.sh:1
+- HEAD:k439/m24.sh:1
+- HEAD:k439/m25.sh:1
+- HEAD:k439/mkb2439.py:7
+- HEAD:k439/mkb2439_add.py:1
+- HEAD:k439/mkbk439.py:8
+- HEAD:k439/mn439.sh:1
+- HEAD:k439/mn439b.sh:2
+- HEAD:k439/mw439.sh:1
+- HEAD:k439/p2wait.sh:1
+- HEAD:k439/play439.sh:2
+- HEAD:k439/q26.sh:1
+- HEAD:k439/rp19.sh:1
+- HEAD:k439/rs10.sh:1
+- HEAD:k439/rs11.sh:1
+- HEAD:k439/rs12.sh:1
+- HEAD:k439/slot439cs.sh:3
+- HEAD:k439/st439.sh:1
+- HEAD:k439/t3-test-cc.sh:1
+- HEAD:k439/t3-test-fl.sh:1
+- HEAD:k439/t3-test-fw.sh:1
+- HEAD:k439/t3-test-ml.sh:1
+- HEAD:k439/t3p.sh:1
+- HEAD:k439/t3q.sh:1
+- HEAD:k439/t3r.sh:1
+- HEAD:k439/t3s.sh:1
+- HEAD:k439/t3test.sh:1
+- HEAD:k439/tk15.sh:1
+- HEAD:k439/vz2t439.sh:1
+- HEAD:k439/wr13.sh:1
+- HEAD:k439/wr14.sh:1
+- HEAD:k439/wr7.sh:1
+- HEAD:k439/wr8.sh:1
+- HEAD:k439/wr9.sh:1
+- HEAD:k439/x28.sh:5
+- HEAD:k439/t3-test.sh.arm-c:1
+- HEAD:k439/t3-test.sh.host:1
+- HEAD:k439/t3-test.sh.ms:1
+- HEAD:k439/za114.sh:1
+- HEAD:k439/zs114.sh:2
+- HEAD:logs/t3p/meta.txt:1
+- HEAD:run0439.sh:2
+
+The squash must scrub these (a replacement by "the first/second/third title" or a box-only file read at run time, as za114 and t3fix0439.sh now do) before the merged diff's grep.

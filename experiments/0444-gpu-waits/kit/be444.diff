@@ -1,0 +1,165 @@
+diff --git a/backend/src/direct.cpp b/backend/src/direct.cpp
+index 56b0834f..a7b4a0d0 100644
+--- a/backend/src/direct.cpp
++++ b/backend/src/direct.cpp
+@@ -2,6 +2,8 @@
+ #include "bc5/direct.hpp"
+ #include "bc5/draw_args.hpp"
+ #include "bc5/env_flag.hpp"
++#include "bc5/compute_pin.hpp" // exp 0444
++#include "bc5/gpu_waits.hpp" // exp 0444
+ #include "bc5/host_indirect.hpp"
+ #include "bc5/ib_chain.hpp" // exp 0439 (tag ib439)
+ #include "bc5/ib_split.hpp"
+@@ -32,6 +34,11 @@
+ 
+ namespace bc5::direct {
+ 
++// Exp 0444: with exp 0443's patched amdgpu (compute_pin=1, bc5/compute_pin.hpp) indexes 0..6 are usable, each its
++// own normal-priority ring; the arrays are sized for that, the stock world still uses 0..kComputeRings-1. Kept here,
++// not in direct.hpp, so that a private build carries the change in this unit and two new headers only.
++inline constexpr int kComputeRingsMax = compute_pin::kPinnedRings;
++
+ namespace {
+ 
+ double now_ms() {
+@@ -272,12 +279,15 @@ struct Device::Impl {
+     // slot 0 only. Each slot has its own VA, 4 GiB apart. Experiment 0045: 64, so that the host
+     // can let more than a dozen jobs fly (24 since experiment 0045); a slot grows to the largest
+     // IB it carried, a few hundred KiB.
+-    static constexpr int kSlots = 128;
++    // Exp 0444: 128 for the GFX ring and the four stock compute indexes (32 + 4 x 24, as before), plus 24 for
++    // each of indexes 4..6, used only with the patched amdgpu (compute_pin=1); they are not preallocated.
++    static constexpr int kSlotsStock = 128;
++    static constexpr int kSlots = kSlotsStock + (kComputeRingsMax - kComputeRings) * ((kSlotsStock - 32) / kComputeRings);
+     // ADR 0009: slots [0, kGfxSlots) carry GFX-ring jobs, then kCompSlots for each compute ring.
+     // Each pool is used in turn, so a slot is given back in the order its ring completes jobs; one
+     // shared round would wait for a ring that has fallen behind (-EBUSY).
+     static constexpr int kGfxSlots = 32;
+-    static constexpr int kCompSlots = (kSlots - kGfxSlots) / kComputeRings;
++    static constexpr int kCompSlots = (kSlotsStock - kGfxSlots) / kComputeRings; // 24, as before
+     static constexpr int pool_first(int ring) { return ring == kGfxRing ? 0 : kGfxSlots + ring * kCompSlots; }
+     static constexpr int pool_size(int ring) { return ring == kGfxRing ? kGfxSlots : kCompSlots; }
+     ScratchBo slots[kSlots];
+@@ -389,10 +399,11 @@ struct Device::Impl {
+     }
+     int cur = 0;
+     int next_gfx = 0;                                  // the slot each ring takes next
+-    int next_comp[kComputeRings] = {pool_first(0), pool_first(1), pool_first(2), pool_first(3)};
++    int next_comp[kComputeRingsMax] = {pool_first(0), pool_first(1), pool_first(2), pool_first(3),
++                                       pool_first(4), pool_first(5), pool_first(6)}; // exp 0444: 4..6 pinned only
+     std::atomic<std::uint64_t> slot_seq[kSlots] = {}; // sequence number of the job using the slot, 0 = free
+     std::atomic<std::uint64_t> last_seq{0};            // the job queued last on the GFX ring (wait_idle)
+-    std::atomic<std::uint64_t> last_seq_comp[kComputeRings] = {}; // ... on each compute ring
++    std::atomic<std::uint64_t> last_seq_comp[kComputeRingsMax] = {}; // ... on each compute ring
+ 
+     // Experiment 0381: BC5_DIRECT_DRAW_ARGS_JOURNAL=1 (default off), the GFX jobs' indirect draw
+     // arguments read at submit and again at completion or timeout (bc5/draw_args.hpp). CPU reads
+@@ -461,6 +472,14 @@ struct Device::Impl {
+     bool scratch_reserve(std::uint64_t bytes) {
+         ScratchBo &scratch = slots[cur];
+         if (scratch.bo != nullptr && scratch.size >= bytes) return true;
++        // exp 0444 (exp 0443's review): slot 0's 4 GiB window also holds kShadowVa (+64 MiB) and kSnapRingVa
++        // (+128 MiB); a slot-0 buffer over 64 MiB would map over them. Refused, the slot kept as it is (a
++        // power-of-two grow of at most 64 MiB of bytes stays at 64 MiB and fits).
++        if (cur == 0 && bytes > (64ull << 20)) {
++            std::fprintf(stderr, "bc5-direct: exp 0444: slot 0 refused %llu bytes: over 64 MiB it would overlap the GDS shadow at +64 MiB\n",
++                         static_cast<unsigned long long>(bytes));
++            return false;
++        }
+         // exp 0432 (tag s432): the resize by step, and BC5_DIRECT_SLOT_GROW
+         static const bool s432_grow = [] {
+             const char *e = std::getenv("BC5_DIRECT_SLOT_GROW");
+@@ -561,7 +580,14 @@ std::unique_ptr<Device> Device::open(const std::string &node, const OpenOptions
+     d->impl_->opts = opts;
+     // Experiment 0341: the experimental switches, read here until the host's option parsing
+     // carries them (each default off; the host's fields, when set, are kept).
+-    d->impl_->env_shadow = std::getenv("BC5_DIRECT_SHADOW_LABELS") != nullptr;
++    // exp 0444: env_on, so "=0" is off as the defaults table promises (it read "set at all" before,
++    // and the second title's kTitleDefaults row could not be turned off). Under BC5_DIRECT_GPU_WAITS
++    // shadow labels are off: they rewrite a wait's address, and every wait goes to the GPU unchanged.
++    const bool shadow_asked = env_on(std::getenv("BC5_DIRECT_SHADOW_LABELS"));
++    d->impl_->env_shadow = shadow_asked && !gpu_waits_on();
++    if (gpu_waits_on())
++        std::fprintf(stderr, "bc5-direct: exp 0444 BC5_DIRECT_GPU_WAITS on: every WAIT_REG_MEM reaches the GPU unchanged (root and pieces), no keep list%s\n",
++                     shadow_asked ? "; BC5_DIRECT_SHADOW_LABELS asked for and left off" : "");
+     if (const char *e = std::getenv("BC5_DIRECT_DRAW_ARGS_JOURNAL"); e != nullptr && *e != 0 && std::strcmp(e, "0") != 0) {
+         d->impl_->env_draw_args = true; // experiment 0381; the limits follow the CP check's (FilterOptions::gpu_check_draw_max)
+         std::fprintf(stderr, "bc5-direct: experiment 0381 switch: indirect draw arguments read at submit and at completion or timeout (journal only)\n");
+@@ -698,7 +724,7 @@ std::unique_ptr<Device> Device::open(const std::string &node, const OpenOptions
+                 comp_kib = b;
+             }
+         }
+-        for (int k = 0; k < Impl::kSlots; ++k) {
++        for (int k = 0; k < Impl::kSlotsStock; ++k) { // exp 0444: the pinned-only slots are not preallocated
+             d->impl_->cur = k;
+             const std::uint64_t want = k < Impl::kGfxSlots ? gfx_kib : comp_kib;
+             if (want == 0) continue;
+@@ -1136,7 +1162,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+     if (split) flight = std::shared_lock<std::shared_mutex>(impl_->flight_mu);
+     std::unique_lock lock(impl_->mutex);
+     const bool comp = ring != kGfxRing;
+-    if (comp && (ring < 0 || ring >= kComputeRings)) { // ADR 0009
++    if (comp && (ring < 0 || ring >= compute_pin::rings())) { // ADR 0009; exp 0444: 0..6 only when pinned
+         r.rc = -EINVAL;
+         return r;
+     }
+@@ -1212,6 +1238,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+     std::vector<std::pair<std::uint64_t, std::uint64_t>> touched;
+     policy::FilterOptions fopt = opt;
+     fopt.compute_ring = comp;
++    if (gpu_waits_on()) gpu_waits::apply(fopt); // exp 0444: the GPU decides every wait
+     if (short_possible) {
+         fopt.mapped = [&opt, &touched](std::uint64_t a, std::uint64_t bytes) {
+             const bool ok = opt.mapped(a, bytes);
+@@ -1513,6 +1540,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         policy::FilterStats st;
+         policy::FilterOptions nested_opt = fopt;
+         nested_opt.stat_sample_va = 0;
++        gpu_waits::for_piece(nested_opt); // exp 0444 (= exp 0439 pw439 mode 1): no root offset lists in a piece, both worlds
+         policy::filter(policy::Policy::builtin(), std::span<const std::uint32_t>(pc.src, pc.n),
+                        std::span<std::uint32_t>(dst + pc.off, pc.n), nested_opt, st);
+         for (std::size_t i = pc.n; i < pc.padded; ++i) dst[pc.off + i] = policy::kNop;
+@@ -1736,19 +1764,19 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+     req.resources = list;
+     req.number_of_ibs = n_ibs;
+     req.ibs = ib_info;
+-    amdgpu_cs_fence deps[kComputeRings + kMaxNextDeps]{};
++    amdgpu_cs_fence deps[kComputeRingsMax + kMaxNextDeps]{};
+     std::uint32_t n_deps = 0;
+     if ((ring_deps_ & (comp ? 1 : 2)) != 0) { // set_ring_deps
+         if (comp) {
+             if (const std::uint64_t seq = impl_->last_seq.load(); seq != 0) deps[n_deps++] = impl_->fence_of(kGfxRing, seq);
+         } else {
+-            for (int k = 0; k < kComputeRings; ++k) {
++            for (int k = 0; k < kComputeRingsMax; ++k) {
+                 if (const std::uint64_t seq = impl_->last_seq_comp[k].load(); seq != 0) deps[n_deps++] = impl_->fence_of(k, seq);
+             }
+         }
+     }
+     for (const auto &[dring, dseq] : t_next_deps) { // experiment 0430 (F4): add_next_submit_dependency
+-        if (dseq != 0 && n_deps < kComputeRings + kMaxNextDeps) deps[n_deps++] = impl_->fence_of(dring, dseq);
++        if (dseq != 0 && n_deps < kComputeRingsMax + kMaxNextDeps) deps[n_deps++] = impl_->fence_of(dring, dseq);
+     }
+     t_next_deps.clear();
+     if (n_deps != 0) {
+@@ -1772,6 +1800,10 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
+         std::fprintf(stderr, "bc5-direct: cs refused rc %d: the job's IB is %zu dwords (%zu from the title's %zu) in %u IBs, %u BOs; the kernel takes at most 0xfffff dwords per IB\n",
+                      r.rc, padded, main_n, ib.size(), n_ibs, r.bo_count);
+     r.cs_ms = now_ms() - t0;
++    if (r.rc == -ENODEV && comp && compute_pin::pinned()) { // exp 0444 (exp 0443 section 8.6): no silent fallback
++        std::fprintf(stderr, "bc5-direct: exp 0444: compute index %d refused with -ENODEV under compute_pin=1 (its pinned ring is not ready, e.g. after a reset): the device is closed for this run\n", ring);
++        wedged_ = true;
++    }
+     std::uint32_t expired = 0;
+     r.seq_no = req.seq_no;
+     if (async_) {
+@@ -1851,7 +1883,7 @@ bool Device::wait_idle(std::uint64_t timeout_ns) {
+         return amdgpu_cs_query_fence_status(&fence, timeout_ns, 0, &expired) == 0 && expired != 0;
+     };
+     bool all = idle(kGfxRing, impl_->last_seq.load());
+-    for (int k = 0; k < kComputeRings; ++k) all = idle(k, impl_->last_seq_comp[k].load()) && all;
++    for (int k = 0; k < kComputeRingsMax; ++k) all = idle(k, impl_->last_seq_comp[k].load()) && all;
+     return all;
+ }
+ 
