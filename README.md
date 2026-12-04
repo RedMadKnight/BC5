@@ -54,10 +54,80 @@ From a BC-250 with nothing on it to the lean emulator, the build meant for playi
 
 While a game runs, the lean shortcut stops the Plasma panel and desktop to free memory, and starts them again when the game ends. *F1* or the pad's PS button opens the menu, and *F2* opens the settings (controls, resolution). Before you play, read [Run](#run): a bad command buffer can hang the GPU or restart the machine. `BC5_INSTALL_NORMAL=1` also builds the normal emulator, with its measurements and logs, and adds its shortcut. The header of [`bc5-install.sh`](tools/scripts/bc5-install.sh) lists every option.
 
+### The whole box in one script: `bc5-setup.sh`
+
+[`bc5-setup.sh`](tools/scripts/bc5-setup.sh) sets up a fresh BC-250 the way the dev box runs: both builds, the ten-ring kernel module, and every system setting. `bc5-install.sh` above covers only the user's side.
+
+**Requirements:**
+- an AMD BC-250 with the community CPU and GPU unlocks (16 threads);
+- Bazzite with its KDE desktop and its OpenGamingCollective kernel (`*-ogc*.fc*`): the module is built from that kernel's source tag, with the image's own gcc and kernel-devel;
+- about 20 GB free, a network connection and `sudo`.
+
+The script stops with a message on another distribution, another kernel or another board. Nothing is layered into the system image.
+
+**The one command** (as your own user, not root):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/RedMadKnight/BC5/main/tools/scripts/bc5-setup.sh
+bash bc5-setup.sh --dry-run    # prints every change with a diff; changes nothing
+bash bc5-setup.sh              # does it; asks before the reboot
+```
+
+Run outside a clone, it clones this repository into `~/src/bc5` and continues from there. A new box needs two runs with a reboot after each:
+1. The first run adds the kernel arguments, builds everything and installs the module. Pinned mode waits, because `bc5-pin` enables only when no new deployment is staged.
+2. The second run enables pinned mode.
+
+A run can be repeated at any time. Each file is compared first and written only when it differs, so an up-to-date box reports `ok` lines and changes nothing. After an image update, run it again: it rebuilds the module for the new kernel.
+
+Options:
+- `--skip` / `--only` take components (`kargs deps toolchain build driver system session launchers shortcuts recovery`).
+- `--with-recovery` adds the dev box's recovery nets.
+- `--rebuild` replaces emulator builds this script did not make. Without it, an existing shared build is left alone.
+- `--help` lists everything.
+
+**What it changes, and where each piece comes from:**
+
+| Piece | Change | Source in the repository |
+| --- | --- | --- |
+| Kernel arguments | `ttm.pages_limit=3407872` (13 GiB GTT, D12), `udmabuf.size_limit_mb=1024` (F125); with recovery also `efi_pstore.pstore_disable=0` | `rpm-ostree kargs`, as `bc5-install.sh kargs` |
+| Build toolchain | `~/bc5-toolchain`: clang, cmake, ninja, Rust, and -devel headers at the installed versions (about 2.5 GB, each file verified) | `tools/scripts/bc5-toolchain.sh` |
+| Source and builds | `~/src/bc5`, `~/src/KytyPlus` at its pinned commit plus the patch series; normal and lean `kyty_emulator` and `bc5-mount` in `~/bc5-work`, checked against the host's libraries | `tools/scripts/bc5-build.sh`, `host-deps-check.sh` |
+| Ten-ring module | `uupd.timer` off; module built for the running kernel, installed into `/var/lib/bc5-pin`, units `bc5-pin` and `bc5-pin-health`, pinned mode on (`compute_pin=1 num_kcq=11`, then `bc5_vm_nohole=3`) | `tools/scripts/bc5-driver/bc5-driver.sh`, its `kit/` (from exp 0443), `bc5-pin/` |
+| udmabuf | `/etc/modules-load.d/bc5-udmabuf.conf`, and `/etc/udev/rules.d/70-bc5-udmabuf.rules` (uaccess). Each is skipped when the system already has one. | ADR 0006 |
+| Locked memory | `/etc/security/limits.d/90-bc5-memlock.conf` (2 GiB), when the limit is lower | `bc5-install.sh`'s check |
+| rtkit | `/etc/systemd/system/rtkit-daemon.service.d/bc5-limits.conf` (`--threads-per-user-max=64 --actions-per-burst-max=100`) | F856 |
+| Swap | `/var/swap/swapfile`, 6 GiB on a btrfs subvolume, priority 150 (above zram), plus a line in `/etc/fstab` with `nofail` | the dev box, 2026-12-02 |
+| Autologin | `/etc/plasmalogin.conf.d/90-bc5-autologin.conf` for your user; `99-plasma-setup.conf` moved aside | `tools/scripts/autologin-setup` |
+| Play session | `/usr/local/bin/bc5-session-select` and `bc5-play-session`, `/usr/local/share/wayland-sessions/bc5play.desktop`, `/etc/sudoers.d/bc5-session-select`, `/etc/plasmalogin.conf.d/91-bc5-play.conf`, `bc5-play-fallback.service` | `tools/scripts/play448` (from exp 0448's kit) |
+| Launchers | `~/bc5-work/`: `play-any.sh`, `play-title.sh`, `lean-session.sh`, `pad-volume.sh`, `play-switch.sh`; `bc5-run.env` and `input.cfg` only when missing (an existing `bc5-run.env` is kept, and the template goes beside it as `.new`); empty `~/bc5-data` folders (mode 700) | `tools/scripts/launchers`, `tools/scripts/play448` |
+| Shortcuts | exactly two on the desktop, *BC5 emulator* and *BC5 emulator (lean)*, running `play-switch.sh normal` or `lean` | `tools/scripts/play448` |
+| Recovery (`--with-recovery`) | hardware watchdog and panic reboot, `bc5-gpu-watch.service`, `bc5-pstore-copy.service` | `tools/scripts/{watchdog,gpu-watch,pstore}-setup` |
+
+Autologin means anyone at the box's keyboard gets the desktop without a password.
+
+The script never fetches, reads or changes games, packages or saves. It creates only empty folders under `~/bc5-data`.
+
+**Undo:** `bash ~/src/bc5/tools/scripts/bc5-setup.sh --undo` (add `--dry-run` to see it first).
+- The first time the script changes or removes a file, it keeps the original: user files under `~/.local/state/bc5-setup/backup`, system files under `/var/lib/bc5-setup/backup`.
+- Undo restores those originals and deletes the system files the script created. User files it created (launchers, settings, shortcuts) are moved to `~/.local/state/bc5-setup/undone-<time>/`, never deleted. It also reverses its other steps: kernel arguments, `uupd.timer`, `bc5-pin uninstall`, the swap file, enabled units.
+- It does not remove the clones, the toolchain or the builds; it lists them for deleting by hand.
+- A reboot after the undo brings back the stock driver and the old kernel arguments.
+- Log of every run: `~/.local/state/bc5-setup/logs/`.
+
+**What it cannot do by itself:**
+- the board's BIOS settings and the CPU and GPU unlocks;
+- your games and saves: dump them on your own PS5, then use *File › Open game* or *Install game*;
+- pairing the controller;
+- the dev box's own extras, which are not in this repository:
+  - the devcoredump copier;
+  - the keep-awake unit;
+  - the NAS mount;
+  - the switched-off desktop autostarts and on-screen keyboard.
+
 ### What it can do today
 
 - **The first title is fully playable**, at about 60 fps in its first level, with the DualSense's motion, haptics and adaptive triggers, and with saves. Since 2026-12-04 it plays again on the shared builds: the hang on the ten-ring path was the emulator's own memory-mapping updates holding the GPU (F948).
-- **The second title plays** from its menus through the opening into gameplay, with sound, saves and pause, with its ray-traced reflections switched on and, since 2026-10-23, with the DualSense's haptics (rumble with a DualShock 4). In October it ran at about 37 fps through an 18-minute session, with the maintainer's verdict "fully playable, minimal stutter" (F277); at his later save the scripted route runs at 25–26 fps with ray tracing on (2026-11-13, F832, F834). Until 2026-11-22 ray tracing could be switched off live in the emulator's menu (since 2026-10-24; about 48 fps in a 10-minute session in October, without reflections, F338); the switch was a per-title workaround with that title's program addresses and was removed, so ray tracing is always on, as on the console (F907). The title was off the dev box from 2026-11-21; in the night of 2026-11-23/24 it was brought back for a regression test and still runs on the current shared builds, on a scripted scene and a 900-second fight test, with BC5's own graphics modules (F919). Since 2026-11-24 it runs straight from its package on a network share, with no copy on the box's drive (a function run, no frame-rate claim; F920).
+- **The second title plays** from its menus through the opening into gameplay, with sound, saves and pause, with its ray-traced reflections switched on and, since 2026-10-23, with the DualSense's haptics (rumble with a DualShock 4). Since 2026-12-04 its rare mid-game GPU hang (about one run in six on the builds of 12-03) is gone: the emulator now lets the GPU start a frame's work only once the game's submit call has returned, as on the console (F951). In October it ran at about 37 fps through an 18-minute session, with the maintainer's verdict "fully playable, minimal stutter" (F277); at his later save the scripted route runs at 25–26 fps with ray tracing on (2026-11-13, F832, F834). Until 2026-11-22 ray tracing could be switched off live in the emulator's menu (since 2026-10-24; about 48 fps in a 10-minute session in October, without reflections, F338); the switch was a per-title workaround with that title's program addresses and was removed, so ray tracing is always on, as on the console (F907). The title was off the dev box from 2026-11-21; in the night of 2026-11-23/24 it was brought back for a regression test and still runs on the current shared builds, on a scripted scene and a 900-second fight test, with BC5's own graphics modules (F919). Since 2026-11-24 it runs straight from its package on a network share, with no copy on the box's drive (a function run, no frame-rate claim; F920).
 - **Loading is quick again:** the first title reaches its first logo about 12 s after a cold start (it was 33–50 s while the dev box's drive was nearly full). Since 2026-11-13 the second title's start screen answers about 7 s sooner and its save loads about 4 s sooner: the host had been letting the kernel read ahead of every file read, twice the data the game asked for (F817).
 - **The third title runs on the shared builds since 2026-12-01**, started from the same shortcuts as the other two with no setting of its own. It installs, walks its start-up screens and its first interactive scene (the touchpad is used to write), at about 23 to 26 frames a second on the lean build. Open: small blocks at object borders and wrong water and wet-surface reflections (F923); in the maintainer's first play on the shared build it skipped its opening videos, and holding the touchpad button where the title reloads its scene froze the whole machine (F940).
 - **Any other game is untested.** A game that needs a system library BC5 has not rewritten yet stops there.
@@ -68,10 +138,10 @@ A desktop shortcut opens the emulator window (see [How to start](#how-to-start))
 
 ### What is still broken
 
-Only what is confirmed to fail on the shared builds (bake 0448f kitRw of 2026-12-04 00:07 on the ten-ring kernel module: normal `4cb3efbb`, lean `8ce0a7d8`, tree diff `5964c74b`; before it bake 0448f (k) of 2026-12-03 00:50: normal `b6edb8c1`, lean `0546b34d`), or on the private builds named. As of 2026-12-04:
+Only what is confirmed to fail on the shared builds (bake 0448f kitRy of 2026-12-04 02:28 on the ten-ring kernel module: normal `ef4146f7`, lean `550a061e`, tree diff `a9a71ee4`; before it kitRw of 00:07: normal `4cb3efbb`, lean `8ce0a7d8`), or on the private builds named. As of 2026-12-04:
 
-- **A fault when a run of the second title is ended** (2026-12-03): if the game is closed just after it hands over a frame, the emulator's shutdown can leave the graphics work waiting, and the run ends with a GPU fault record. The same in the builds before. A fix is written and not yet tested (F950).
-- **The first game listed above runs at the memory wall.** It maps 12.4 GiB of memory for the GPU and leaves little of the box's RAM free; one of two lean runs of the acceptance ended with the box going down. Every other run of it on these builds was clean (F948).
+- **A fault when a run of the second title is ended** (2026-12-03 and 04): the emulator's shutdown can still leave graphics work waiting and end with a GPU fault record. A first fix is in (F950); one case in six test runs remains, and is being read.
+- **The first game listed above runs at the memory wall.** It maps 12.4 GiB of memory for the GPU and leaves little of the box's RAM free; one lean run of the kitRw acceptance ended with the box going down, not seen since on kitRy (F948).
 
 - **A whole-machine freeze on the third title** (2026-12-01): when the title reloads its scene (on the maintainer's save, holding the touchpad button), the box stops within about 2 seconds, with memory to spare and no kernel line. Reproduced with a scripted button hold on the normal build; once the board's own watchdog did not restart it. Cause unknown; the next run streams the kernel's messages, the submissions and the GPU queues off the box as they happen (F940).
 - **The third title’s picture and stability** (private builds only, 2026-11-24). The lighting defect of 2026-11-22 and 23 (lit surfaces missing in blob-shaped regions, the character black or striped) is an ordering race between the frame's graphics job and its compute jobs: BC5 dropped most of the graphics job's waits for compute results. A host-side hold removes it but is one frame late against the console; the console's own order, with the waits left to the GPU, still fails on five obstacles, one of them in the kernel's choice of compute ring (F917, F918). Left in the picture: small rectangular blocks at object borders and wrong water and wet-surface reflections; the hold's lateness is ruled out as the blocks' cause, and three differences in how the host handles register state are suspects not yet tested (F923). Stability: the whole machine froze silently three times (2026-11-22, 11-23, 11-24) with memory low and no kernel line kept; BC5 pins nearly all of the title's memory, so the kernel can neither swap nor reclaim it, and one run was ended by the kernel's out-of-memory killer. The cause of the freezes is not known; a 75-minute run on a fresh boot did not freeze (F913, F921, F922). Found later on 2026-11-24: the blocks at object borders come from BC5 overwriting a control value of the command processor, which switched the chip's register shadowing off, so the state the game restores every frame came back empty; with the game's own value the maintainer saw clean borders in one play (F926). One freeze was measured to its end: the kernel thrashing over GPU-pinned memory it cannot free, not a GPU hang (F927). Both fixes are written for the private build and not in any shared build. Found in the night to 2026-11-25: the coloured line noise over the opening film came from a wait for the display buffer that BC5 dropped inside nested command pieces; with the wait served the film is clean in every graphics mode, at no measurable cost, and the test launcher carries it (F930). A single noise frame still appears in gameplay about once in half an hour in the Performance mode, and coloured patches appear briefly on the ground and the character; neither cause is known (F930, F933). The freezes are not a leak: the game uses 9.5 to 11.9 GB of memory that must stay pinned for the GPU, on a machine with 15.2 GB, and locking that memory made the freezes worse, so it was dropped (F929). In the first minutes after loading a save the game runs near 15 frames a second; that time is the game's own work (F932).
@@ -151,7 +221,7 @@ Since 2026-11-13 the builds set their own defaults in code (F827), so that a lau
 | Audio grain model and display-event coalescing | The second title's sound and timeline at real speed (1.00× for 10 minutes), no 30-fps cap needed | F246, F247 |
 | Tessellation-factor ring, second title | The night scene's tessellated draws are drawn; the geometry engine's reads at address 0 are gone | F248 |
 
-**The research so far:** 838 finding rows (F1–F950; the numbering has gaps) in `docs/HANDOFF.md`, experiment directories 0001–0448 in `experiments/` (0439 the third title, 0442 the every-title defaults, 0443 and 0444 GPU-side waits and the driver, 0448 the relevance audit and the build without title-specific settings), 15 architecture decision records in `docs/decisions/`.
+**The research so far:** 839 finding rows (F1–F951; the numbering has gaps) in `docs/HANDOFF.md`, experiment directories 0001–0448 in `experiments/` (0439 the third title, 0442 the every-title defaults, 0443 and 0444 GPU-side waits and the driver, 0448 the relevance audit and the build without title-specific settings), 15 architecture decision records in `docs/decisions/`.
 
 ### Known issues
 

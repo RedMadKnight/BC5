@@ -1,0 +1,32 @@
+#!/usr/bin/bash
+# BC5 exp 0448 (tag play448): the bc5play login session. The autologin goes back to Plasma FIRST, so every end of
+# this session (the game's exit, a crash, gamescope failing to start) returns to the desktop at the next login.
+# Then gamescope takes the display and runs the launcher as its only client.
+# A test started over ssh (play448-ssh.sh) leaves a one-shot command in ~/.config/bc5/play-cmd.sh: when it is there,
+# gamescope runs it instead of the launcher, and the file is removed before it runs (one session, one command).
+sudo -n /usr/local/bin/bc5-session-select plasma > /dev/null 2>&1 || true
+M="$HOME/.config/bc5/play-mode"
+LEAN=0
+[ "$(cat "$M" 2> /dev/null)" = lean ] && LEAN=1
+rm -f "$M"
+L="$HOME/.local/state/bc5/play-session.log"
+mkdir -p "${L%/*}"
+exec >> "$L" 2>&1
+CMD="$HOME/.config/bc5/play-cmd.sh"
+RUN="$HOME/bc5-work/play-any.sh"
+if [ -f "$CMD" ]; then
+  RUN="$HOME/.local/state/bc5/play-cmd-running.sh"
+  mv -f "$CMD" "$RUN" || RUN="$HOME/bc5-work/play-any.sh"
+fi
+echo "== $(date '+%F %T') bc5-play-session: lean $LEAN, gamescope $(command -v gamescope || echo MISSING), runs $RUN"
+command -v gamescope > /dev/null || { echo "== $(date '+%F %T') bc5-play-session: end (no gamescope)"; exit 1; }
+# The emulator's window needs a Wayland display (window.cpp: "wayland not available" otherwise, exit 65, 12-03 08:16):
+# gamescope exposes its own Wayland socket to its clients (--expose-wayland; its socket is named gamescope-N in
+# XDG_RUNTIME_DIR, TODO(verify) the name on gamescope 3.17), when this gamescope knows the option.
+GW=()
+gamescope --help 2>&1 | grep -q -- '--expose-wayland' && GW=(--expose-wayland)
+echo "== $(date '+%F %T') bc5-play-session: gamescope options ${GW[*]:-(no --expose-wayland)}"
+gamescope -f "${GW[@]}" -- /usr/bin/env BC5_LEAN="$LEAN" /usr/bin/bash "$RUN"
+rc=$?
+echo "== $(date '+%F %T') bc5-play-session: end, gamescope exit $rc"
+exit "$rc"

@@ -13,10 +13,10 @@
 #                                         the root steps); stops at the first failure
 #
 # The work is done by scripts that already exist; this one only calls them in order:
-#   experiments/0443-gpu-decides-waits/kit/build-pin.sh   the build and its checks against the stock module
+#   tools/scripts/bc5-driver/kit/build-pin.sh   the build and its checks against the stock module
 #     (exit 1 refused before building, 2 a build failed, 3 a check failed); it copies pin-once.sh and
 #     pin-once-boot.sh (pin-once v3.4) beside the module, where bc5-pin install expects them
-#   experiments/0443-gpu-decides-waits/kit/trim0443.sh    removes the source clone and the two build trees
+#   tools/scripts/bc5-driver/kit/trim0443.sh    removes the source clone and the two build trees
 #   tools/scripts/bc5-driver/bc5-pin/bc5-pin              the loader on every boot, with its fall-back to stock
 # Every step but check logs to WORKDIR/bc5-driver-<step>-<time>.log and ends with one verdict line "== bc5-driver ...".
 #
@@ -27,7 +27,7 @@ set -u
 export LC_ALL=C
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
-KIT=$REPO/experiments/0443-gpu-decides-waits/kit
+KIT=$HERE/kit # copies of experiments/0443-gpu-decides-waits/kit (kit/ORIGIN.md)
 PDIR=$REPO/backend/kernel-patches
 BC5PIN=$HERE/bc5-pin/bc5-pin
 SELF=$HERE/bc5-driver.sh
@@ -141,7 +141,7 @@ write_source() { # SOURCE from the LAST run in build-pin.log (trim0443.sh's tail
     {
         echo "built for kernel $KV"
         awk '/^== build-pin /{n=NR} {a[NR]=$0} END{for(i=n;i<=NR;i++) print a[i]}' "$W/build-pin.log" | grep -E '^(tag |source |patch |gcc: )'
-        echo "repository $(git -C "$REPO" rev-parse HEAD 2> /dev/null || echo ?)$(git -C "$REPO" diff --quiet HEAD -- backend/kernel-patches experiments/0443-gpu-decides-waits/kit 2> /dev/null || echo ' + local changes in the patches or the kit')"
+        echo "repository $(git -C "$REPO" rev-parse HEAD 2> /dev/null || echo ?)$(git -C "$REPO" diff --quiet HEAD -- backend/kernel-patches tools/scripts/bc5-driver/kit 2> /dev/null || echo ' + local changes in the patches or the kit')"
         echo "loaded by bc5-pin: insmod with compute_pin=1 num_kcq=11 bc5_vm_nohole=0, then bc5_vm_nohole=3 once the desktop is up"
         echo "built $(date '+%F %T') by tools/scripts/bc5-driver/bc5-driver.sh build; trimmed by trim0443.sh"
     } > "$W/SOURCE.tmp" && mv -f "$W/SOURCE.tmp" "$W/SOURCE"

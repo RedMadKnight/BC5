@@ -1,0 +1,22 @@
+#!/usr/bin/bash
+# BC5 exp 0448 (tag play448): the autologin session of the next login, plasma or bc5play. Root, through one sudoers line.
+#   bc5-session-select plasma|bc5play
+set -eu
+C=/etc/plasmalogin.conf.d/90-bc5-autologin.conf
+case "${1:-}" in
+  plasma) S=plasma ;;
+  bc5play) S=bc5play ;;
+  *) echo "usage: $0 plasma|bc5play" >&2; exit 2 ;;
+esac
+[ "$(id -u)" = 0 ] || { echo "$0: needs root" >&2; exit 1; }
+[ -f "$C" ] || { echo "$0: no $C" >&2; exit 1; }
+# never point the autologin at a session the login manager cannot find (it would show the greeter)
+[ "$S" = plasma ] || [ -f /usr/local/share/wayland-sessions/bc5play.desktop ] ||
+  { echo "$0: no /usr/local/share/wayland-sessions/bc5play.desktop: staying on plasma" >&2; exit 1; }
+grep -q '^Session=' "$C" || { echo "$0: no Session= line in $C" >&2; exit 1; }
+T=$(mktemp "$C.XXXXXX")
+sed "s/^Session=.*/Session=$S/" "$C" > "$T"
+chmod 644 "$T"
+mv -f "$T" "$C"
+sync "$C"
+echo "autologin session: $S"
