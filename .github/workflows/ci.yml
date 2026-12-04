@@ -147,3 +147,10 @@ jobs:
         with:
           name: gate-smoke-log
           path: experiments/0002-bc5-mount-gate/raw/run.log
+
+  fixes-ledger:
+    name: every ACTIVE fix of docs/FIXES-LEDGER.md is still in the code (exp 0450)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 tools/scripts/fixes-ledger-check.py
