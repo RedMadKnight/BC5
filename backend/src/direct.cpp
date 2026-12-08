@@ -2596,7 +2596,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
             }
         }
         std::uint64_t now_in = 0;
-        for (std::size_t k = 1; k < pieces.size(); ++k) now_in += inplace[k] ? 1 : 0;
+        for (std::size_t k = 1; k < pieces.size(); ++k) now_in += inplace[k] ? 1u : 0u;
         ip_in += now_in;
         const std::uint64_t j = ++ip_jobs;
         if ((j & (j - 1)) == 0)
