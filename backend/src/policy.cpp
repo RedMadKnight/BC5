@@ -16,6 +16,16 @@
 
 namespace bc5::policy {
 
+namespace { // exp 0448 (tag rm448): data-writing RELEASE_MEM given DST_SEL MEM (BC5_0439_REL_DST_MEM, on unless "0")
+std::atomic<std::uint64_t> g_rm448_n{0};
+struct Rm448Total {
+    ~Rm448Total() {
+        const std::uint64_t n = g_rm448_n.load();
+        if (n != 0) std::fprintf(stderr, "[bc5] exp 0448 (tag rm448): %llu RELEASE_MEM data writes given DST_SEL MEM in all\n", static_cast<unsigned long long>(n));
+    }
+} g_rm448_total;
+} // namespace
+
 namespace {
 
 bool parse_hex(std::string_view s, std::uint32_t &out) {
@@ -440,6 +450,28 @@ void note_ctx_reg_rmw(bool dropped, std::uint32_t len, std::uint32_t reg_offset)
 }
 } // namespace
 
+// exp 0448 (tag pm448): BC5_0448_PM4_PASS, on unless "0": CONTEXT_REG_RMW 0x51, PREAMBLE_CNTL 0x4a and SET_SH_REG of the single
+// register 0x2e80 pass instead of the table's drop (mkbe448m.py)
+static bool pm448_pass() {
+    static const bool v = [] {
+        const char *e = std::getenv("BC5_0448_PM4_PASS");
+        const bool b = !(e != nullptr && e[0] == '0' && e[1] == 0);
+        std::fprintf(stderr, "[bc5] exp 0448 (tag pm448): BC5_0448_PM4_PASS=%d (1: CONTEXT_REG_RMW, PREAMBLE_CNTL and SH register 0x2e80 pass)\n", b ? 1 : 0);
+        return b;
+    }();
+    return v;
+}
+// exp 0448 (tag rl448): BC5_0448_REL_L2: RELEASE_MEM keeps the guest's DST_SEL (TC_L2) (mkbe448m.py); tag rl448w
+// (mkbe448w.py): off unless "1", so data-writing releases go to memory (rm448) by default again
+static bool rl448_keep_l2() {
+    static const bool v = [] {
+        const char *e = std::getenv("BC5_0448_REL_L2");
+        const bool b = e != nullptr && e[0] == '1' && e[1] == 0;
+        std::fprintf(stderr, "[bc5] exp 0448 (tag rl448): BC5_0448_REL_L2=%d (1: RELEASE_MEM data writes keep DST_SEL TC_L2)\n", b ? 1 : 0);
+        return b;
+    }();
+    return v;
+}
 std::size_t filter(const Policy &policy, std::span<const std::uint32_t> src,
                    std::span<std::uint32_t> out, const FilterOptions &opt, FilterStats &stats) {
     const std::size_t n = src.size();
@@ -514,6 +546,11 @@ std::size_t filter(const Policy &policy, std::span<const std::uint32_t> src,
         }
         Verdict v = policy.packet(&src[i], len);
         const auto opcode3 = static_cast<std::uint8_t>((header >> 8) & 0xff);
+        if (v == Verdict::Drop && type == 3 && pm448_pass()) { // exp 0448 (tag pm448)
+            std::uint32_t set_base = 0;
+            if (opcode3 == 0x51 || opcode3 == 0x4a) v = Verdict::Pass;
+            else if (len == 3 && is_plain_set(opcode3, set_base) && set_base + (src[i + 1] & 0xffffu) == 0x2e80u) v = Verdict::Pass;
+        }
         bool sample_here = false;
         if (type == 3 && v != Verdict::Drop) {
             if (opt.drop_draws && is_draw_or_dispatch(opcode3)) {
@@ -719,6 +756,14 @@ std::size_t filter(const Policy &policy, std::span<const std::uint32_t> src,
                 // shape that passes everywhere else — keeps the flush and the ordering.
                 out[i + 1] = (out[i + 1] & ~0xf3fu) | 0x28u | (5u << 8);
                 stats.cs_done_rewrites++;
+            }
+            if (opcode == kOpReleaseMem && len >= 3) { // exp 0439 (tag uc439), default since exp 0448 (tag rm448): BC5_0439_REL_DST_MEM, on unless "0"
+                static const bool dst_mem = [] { const char *e = std::getenv("BC5_0439_REL_DST_MEM"); const bool b = !(e != nullptr && e[0] == '0' && e[1] == 0); if (b) std::fprintf(stderr, "[bc5] exp 0439 (tag uc439): RELEASE_MEM data writes DST_SEL MEM instead of TC_L2\n"); return b; }();
+                if (dst_mem && !rl448_keep_l2() && ((out[i + 2] >> 29) & 7) != 0 && ((out[i + 2] >> 16) & 3) == 1) { // exp 0448 (tag rl448)
+                    out[i + 2] &= ~(3u << 16);
+                    const std::uint64_t k = g_rm448_n++;
+                    if ((k & (k - 1)) == 0) std::fprintf(stderr, "[bc5] exp 0439 (tag uc439): %llu RELEASE_MEM data writes given DST_SEL MEM\n", static_cast<unsigned long long>(k + 1));
+                }
             }
             if ((opcode == kOpReleaseMem || opcode == kOpEventWriteEop) && opt.clear_int_sel &&
                 len >= 4) {

@@ -21,7 +21,8 @@ namespace bc5::direct {
 // ADR 0009: the kernel ring a job goes to: the GFX ring, or compute ring n (AMDGPU_HW_IP_COMPUTE,
 // 0 <= n < kComputeRings; the BC-250 offers four to user space, experiment 0127).
 inline constexpr int kGfxRing = -1;
-inline constexpr int kComputeRings = 4;
+inline constexpr int kComputeRings = 8;      // exp 0439 (tag p443k, from exp 0443): 8 indices with the pinned module
+inline constexpr int kStockComputeRings = 4; // the stock module's four (experiment 0127); a caller uses at most these unless p443_pinned()
 
 struct SubmitResult {
     // FilterOptions::job_timestamps (experiment 0124): GPU clock at the job's start and end, 0 if none.
@@ -81,6 +82,12 @@ struct Mapping {
 } // namespace bc5::direct
 #include "bc5/mapping_index.hpp" // exp 0438 (tag a2): needs Mapping complete
 namespace bc5::direct {
+
+// exp 0448 (tag xq448): with BC5_0439_XQ_GFX / BC5_0439_XQ_ACB on, a memory wait in a chained or called piece stays
+// for the GPU only if this test, set once by the host before its first submit, says its writer is already on a ring
+// ahead of it (or the wait is met now): (the WAIT_REG_MEM[64] packet, 64-bit form, the job's ring). The other waits
+// of a piece go by the piece filter's own rule, as with the words off. Unset: every piece wait stays (exp 0439's rule).
+void set_xq448_wait_ahead(std::function<bool(const std::uint32_t *, bool, int)> f);
 
 // Diagnostic knobs (experiment 0016 bisection); the defaults are the intended configuration.
 struct OpenOptions {
@@ -183,6 +190,14 @@ public:
     // when it did not finish within the timeout. For a host that is about to change mappings a
     // running job may be using.
     bool wait_idle(std::uint64_t timeout_ns);
+    // exp 0439 (tag xw439): the watchdog's record: has the kernel fence of job `seq_no` on `ring` signalled (no wait),
+    // and the last seq submitted on a ring (kGfxRing or a compute index; 0 = none)
+    bool fence_signaled(int ring, std::uint64_t seq_no);
+    // exp 0439 (tag uc439): BC5_0439_LABEL_UC: mark the 2 MiB chunk of a label (from its next mapping on it is mapped
+    // MTYPE_UC); returns true when the chunk is newly marked (the caller counts it late if a mapping already covered it). uc_counts: marks, late, UC maps.
+    static bool uc_mark(std::uint64_t va);
+    static void uc_counts(std::uint64_t *marks, std::uint64_t *late, std::uint64_t *uc_maps);
+    std::uint64_t last_submitted(int ring) const;
     std::uint64_t submits() const { return submits_; }
 
     // Staging knob: when false, submits carry only the scratch IB in their BO list (the userptr
@@ -211,7 +226,7 @@ public:
     // Experiment 0430 (F4): one more CS dependency for the NEXT submit() made by the calling thread:
     // the kernel's scheduler starts that job only after the job seq_no on `ring` (kGfxRing or a
     // compute ring, as SubmitResult::ring names it) has finished. No CPU wait. The list is
-    // per thread and is consumed (cleared) by that submit(); at most 8 are kept.
+    // per thread and is consumed (cleared) by that submit(); at most 16 are kept (exp 0450, tag rd450: 8 before).
     static void add_next_submit_dependency(int ring, std::uint64_t seq_no);
     // ADR 0009, experiment 0129: order between the rings through the kernel's scheduler (a CS
     // dependency on the other ring's last job, no CPU wait). Bit 0: a compute-ring job starts after

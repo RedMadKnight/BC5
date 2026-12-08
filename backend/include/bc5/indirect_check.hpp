@@ -194,6 +194,8 @@ std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib, std::uint64_
 // Experiment 0442 bake 1c (D28, GC_NOCOPY): true when ib holds a packet apply() would check (the same test as its first
 // pass). With none apply() returns a copy of ib that equals it; Device::submit then skips the call and the copy.
 bool any_checked(std::span<const std::uint32_t> ib, bool compute_ring);
+// The same test for one packet (its header and its length in dwords), for Device::submit's survey.
+bool checked_packet(std::uint32_t header, std::size_t len, bool compute_ring);
 
 void patch(std::span<std::uint32_t> ib, const std::vector<std::size_t> &flag_refs,
            std::uint64_t flag_va);

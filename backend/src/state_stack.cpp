@@ -2,6 +2,7 @@
 #include "bc5/state_stack.hpp"
 
 #include "bc5/policy.hpp"
+#include "bc5/cs0439.hpp" // exp 0439 (tag cs439)
 
 #include <algorithm>
 
@@ -81,10 +82,16 @@ void Tracker::apply_in_place(std::span<const std::uint32_t> src, std::vector<std
                 const std::uint32_t cmd = p[1] & 0xfu;
                 if (conditional) {
                     stats.conditional++;
+                    if (cmd == 2 && cs439::env().cond_pop_nop) // exp 0439 (tag cs439): no clear for a pop under COND_EXEC
+                        for (std::size_t k = 0; k < len; ++k) io[i + k] = policy::kNop;
                 } else if (cmd == 1) {
                     if (stack_.size() < kMaxDepth) stack_.push_back(ctx_);
                     stats.pushes++;
-                    ctx_.valid.reset(); // the filter's cmd 0 runs: the kernel's clear state
+                    if (cs439::env().push_no_clear) { // exp 0439 (tag cs439): no clear at the push; `io` is read lazily below
+                        for (std::size_t k = 0; k < len; ++k) io[i + k] = policy::kNop;
+                    } else {
+                        ctx_.valid.reset(); // the filter's cmd 0 runs: the kernel's clear state
+                    }
                 } else if (cmd == 2 && !stack_.empty()) {
                     ctx_ = stack_.back();
                     stack_.pop_back();

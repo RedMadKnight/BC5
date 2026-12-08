@@ -79,6 +79,10 @@ bool any_checked(std::span<const std::uint32_t> ib, bool compute_ring) {
     return false;
 }
 
+bool checked_packet(std::uint32_t header, std::size_t len, bool compute_ring) {
+    return checked_dims(header, len, compute_ring) != 0;
+}
+
 std::vector<std::uint32_t> apply(std::span<const std::uint32_t> ib_in, std::uint64_t base_in,
                                  const std::uint32_t (&max)[3], const std::uint32_t (&draw_max)[2],
                                  std::vector<std::size_t> &flag_refs, Stats &stats,
