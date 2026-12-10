@@ -3,9 +3,9 @@
 # end of this file): one owner per APR queue.
 # usage: python3 -I mkap451.py <src/libs/libAmpr.cpp of kit u1> <out>
 # Found in the maintainer's run of 2026-12-05 11:58 (u4 normal, his test shortcut). After the menu the title stood on
-# the loading screen. The top's live read: thread guest-8 at 99 % CPU in KernelUsleep, called from eboot W2 (private);
+# the loading screen. The top's live read: thread guest-8 at 99 % CPU in KernelUsleep, called from eboot 0x83f97f4;
 # package reads about 0.6 MB/s.
-# The loop at W2 (private), read from the title's own code (diagnosis only, nothing of it is ported):
+# The loop at 0x83f97f4, read from the title's own code (diagnosis only, nothing of it is ported):
 #   Ampr CommandBufferSetBuffer (N-FSPA4S3nI) and CommandBufferReset (baQO9ez2gL4) on a static command buffer;
 #   a label at the staging buffer +0x10100 set to 0;
 #   AprCommandBufferReadFile (mQ16-QdKv7k) of up to 0x10000 bytes;

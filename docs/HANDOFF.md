@@ -1,6 +1,8 @@
-# HANDOFF — research state as of 2026-12-08
+# HANDOFF — research state as of 2026-12-10
 
 This is the working memory of the project: what has been established, from where, and what is still open. Update it whenever a question is answered. `README.md` is the public summary; this file is the detailed one.
+
+**Work paused on 2026-12-10, 12:00.** The shared builds are unchanged since 2026-12-08 02:30 (the paragraph below). The unfinished experiments are recorded as they stood: exp 0451 (the fourth title: the GPU hang was a jam in the replay-post queue; five fix words, off in code, not deployed), exp 0454 (split completion queues, the routed second-title series) and exp 0452 (direct display). Their code changes outside `experiments/` are not on main. State, findings and next steps: `experiments/0451-fourth-title/HANDOFF-20261210.md`. Open there: the experiment base makes the second title hang in a routed fight (the F946 slot pair), which the shared builds do not show in three runs.
 
 **State on 2026-12-08, 02:30 (the current state; everything dated earlier below it is history).** Shared builds since 02:30:09: bake 0453 = kit u1 of exp 0451 (2026-12-05 06:54: the fourth title's start fixes, the AnyPS5 and survey ports, ce451, F954; pins tree diff `9c696ac7`, unit `3996bf6c`, normal `aa32fc93`, lean `94d0f4d0`, archive `26d34fd0`) + experiment 0453's host copy cuts 1 3 4 7 p2 p5 a6 with no switch + exp 0451's mb451 (F961). Pins: tree diff `19ebcff4` (patch series through 0007), unit `81e2e825`, export `direct.cpp` `6b43109a`, `full_state.cpp` `1eea23e5`, `indirect_check.cpp` `5fd0ce58`, normal `32024220`, lean `b0c8428e`, archive `b2fc1766`. Undo `bash ~/bc5-work/exp0453/bake453-kit/undo453.sh` (to kit u1; old binaries beside the new as `*.before-0453`). Open: the exit fault (F950, four cases on 2026-12-08), p8's re-anchor (Q50).
 

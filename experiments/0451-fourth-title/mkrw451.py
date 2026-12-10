@@ -4,7 +4,7 @@
 # The crash hook in loader/runtimeLinker.cpp is mkrw451l.py (the same build needs both).
 # The top's order of 2026-12-05 (GO for build u11), after runs u8a and u10a. Two title threads read pointers at
 # 0x860b85c0d8 and 0x860b720418 and found ASCII text and floats, the same bytes in both runs. Run u10c's trace put
-# both addresses in one read (file id 3 +O2 (private), size 0x880000, to 0x860b000000), in a range the title had
+# both addresses in one read (file id 3 +0x3477d60, size 0x880000, to 0x860b000000), in a range the title had
 # turned to PRT 45 s before. This catcher decides between:
 #   (a) the right file read to the wrong place, or an AMM map aliasing two VAs onto one PA;
 #   (b) the wrong file or offset read;
