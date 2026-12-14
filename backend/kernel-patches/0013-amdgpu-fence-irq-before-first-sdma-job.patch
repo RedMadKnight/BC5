@@ -1,0 +1,37 @@
+amdgpu: enable the fence interrupts before the first SDMA job of init
+
+amdgpu_device_init() calls amdgpu_fence_driver_hw_init() after
+amdgpu_device_ip_init(), but ip_init already enables the buffer funcs and
+runs KFD init, which submit jobs on sdma0. Without the trap interrupt each
+waits for the 500 ms fallback timer: two "Fence fallback timer expired on
+ring sdma0" warnings and about one second at every driver start, on the
+unmodified module too. Move the call to right after hw_init phase 2.
+
+Applies to v7.3.5-ogc3 (after 0012; different file).
+---
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_device.c
+@@ -2477,6 +2477,14 @@
+ 		goto init_failed;
+ 
+ 	/*
++	 * Enable the rings' fence interrupts now, not after this function:
++	 * the buffer funcs and KFD init below submit SDMA jobs, and without
++	 * the interrupt each one waits for the 500 ms fence fallback timer
++	 * ("Fence fallback timer expired on ring sdma0" twice per start).
++	 */
++	amdgpu_fence_driver_hw_init(adev);
++
++	/*
+ 	 * retired pages will be loaded from eeprom and reserved here,
+ 	 * it should be called after amdgpu_device_ip_hw_init_phase2  since
+ 	 * for some ASICs the RAS EEPROM code relies on SMU fully functioning
+@@ -4124,8 +4132,6 @@
+ 		goto release_ras_con;
+ 	}
+ 
+-	amdgpu_fence_driver_hw_init(adev);
+-
+ 	dev_info(adev->dev,
+ 		"SE %d, SH per SE %d, CU per SH %d, active_cu_number %d\n",
+ 			adev->gfx.config.max_shader_engines,

@@ -1,0 +1,88 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: bc5_sh_mem_bases sets the graphics VMIDs' flat apertures (BC5 0011)
+
+On top of 0010. A module parameter, default 0 = amdgpu's apertures, so the
+module behaves as before unless it is set.
+
+Why. The console's shader compiler bakes its flat apertures into the code:
+the private aperture's top dword as the literal 0x70000000 and the shared
+one as s_brev_b32 of 1 (0x80000000). amdgpu programs the graphics VMIDs with
+private 0x1000 and shared 0x2000 (gmc_v10_0_vm_init: private_aperture_start
+0x1000000000000000, shared_aperture_start 0x2000000000000000; written in
+gfx_v10_0_constants_init). So every console program that builds a flat
+address into scratch or LDS faults (TRAPSTS MEM_VIOL, FATAL_HALT: F249, F908,
+BC5 exp 0190 and 0439). BC5 rewrites those programs on the CPU today (fp439,
+and fx451/fx452 for command tails it copies late); a tail the CP fetches by
+itself after a REWIND (BC5 exp 0451 rw451) is never seen by that rewrite.
+With the console's apertures in SH_MEM_BASES the programs run unchanged.
+
+What. gfx_v10_0_constants_init writes SH_MEM_BASES for VMIDs 1 to
+num_ids - 1 of the GFXHUB id manager (num_ids = first_kfd_vmid = 8,
+amdgpu_ids.c amdgpu_vmid_mgr_init and gmc_v10_0_sw_init). With
+bc5_sh_mem_bases != 0 it writes that value instead (PRIVATE_BASE 15:0,
+SHARED_BASE 31:16; BC5 uses 0x80007000). VMID 0 keeps 0, and the KFD VMIDs
+8 to 15 keep DEFAULT_SH_MEM_BASES (gfx_v10_0_init_compute_vmid) and whatever
+KFD programs for its processes. gmc.*_aperture_* are not changed.
+
+Scope. SH_MEM_BASES is per VMID, but graphics VMIDs are handed to any
+graphics process at each job (amdgpu_vmid_grab), so the value applies to
+every graphics client on the box (the compositor, RADV/radeonsi
+applications, BC5), not to BC5's VM alone. It is safe for a client whose
+shaders never form a flat address into the apertures themselves; a shader
+that reads the bases from the hardware (src_private_base / src_shared_base)
+follows the new values. See BC5 exp 0451 RUNS.md (0011 check) for what was
+checked and what is left to check at the build.
+
+Signed-off-by: BC5 <bc5@invalid>
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu.h b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu.h
+@@ -252,6 +252,7 @@
+ extern int amdgpu_num_kcq;
+ extern int amdgpu_compute_pin;
+ extern int amdgpu_bc5_vm_nohole;
++extern uint amdgpu_bc5_sh_mem_bases;
+ 
+ #define AMDGPU_VCNFW_LOG_SIZE (32 * 1024)
+ #define AMDGPU_UMSCHFW_LOG_SIZE (32 * 1024)
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -233,6 +233,7 @@
+ int amdgpu_num_kcq = -1;
+ int amdgpu_compute_pin;
+ int amdgpu_bc5_vm_nohole;
++uint amdgpu_bc5_sh_mem_bases;
+ int amdgpu_smartshift_bias;
+ int amdgpu_use_xgmi_p2p = 1;
+ int amdgpu_vcnfw_log;
+@@ -1001,6 +1002,16 @@
+ module_param_named(bc5_vm_nohole, amdgpu_bc5_vm_nohole, int, 0644);
+ 
+ /**
++ * DOC: bc5_sh_mem_bases (uint)
++ * BC5 0011: SH_MEM_BASES for the graphics VMIDs 1 to first_kfd_vmid - 1 (gfx10 only). 0 (default) keeps
++ * amdgpu's apertures (private 0x1000, shared 0x2000: gmc_v10_0_vm_init). Otherwise the register value itself:
++ * PRIVATE_BASE in bits 15:0, SHARED_BASE in bits 31:16 (the top 16 bits of each 64-bit aperture), e.g.
++ * 0x80007000 for private 0x7000 and shared 0x8000. VMID 0 and the KFD VMIDs keep their values.
++ */
++MODULE_PARM_DESC(bc5_sh_mem_bases, "BC5 0011: SH_MEM_BASES of the graphics VMIDs, PRIVATE_BASE in 15:0, SHARED_BASE in 31:16 (0 = amdgpu's apertures (default))");
++module_param_named(bc5_sh_mem_bases, amdgpu_bc5_sh_mem_bases, uint, 0444);
++
++/**
+  * DOC: vcnfw_log (int)
+  * Enable vcnfw log output for debugging, the default is disabled.
+  */
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c
+@@ -5441,6 +5441,8 @@
+ 				(adev->gmc.private_aperture_start >> 48));
+ 			tmp = REG_SET_FIELD(tmp, SH_MEM_BASES, SHARED_BASE,
+ 				(adev->gmc.shared_aperture_start >> 48));
++			if (amdgpu_bc5_sh_mem_bases) /* BC5 0011 */
++				tmp = amdgpu_bc5_sh_mem_bases;
+ 			WREG32_SOC15(GC, 0, mmSH_MEM_BASES, tmp);
+ 		}
+ 	}

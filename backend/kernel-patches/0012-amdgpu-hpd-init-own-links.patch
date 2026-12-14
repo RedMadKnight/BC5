@@ -1,0 +1,43 @@
+amdgpu: clear only the hpd interrupts of the links the chip has
+
+amdgpu_dm_hpd_init() clears HPD1..HPD6 and HPD1RX..HPD6RX on every chip.
+DCN201 (the BC-250) has two links; the other eight sources are dummy
+entries of its irq table, so every start logs eight "Failed to clear
+hpd(rx) source=N on init" errors and sixteen dal_irq_service_dummy_ack/set
+errors. Clear the sources of dc->links[] instead: the same four registers
+are written as before, and nothing is logged.
+
+Applies to v7.3.5-ogc3. Built and booted on 2026-12-14.
+---
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+@@ -976,11 +976,24 @@
+ 	int i;
+ 	bool use_polling = false;
+ 
+-	/* First, clear all hpd and hpdrx interrupts */
+-	for (i = DC_IRQ_SOURCE_HPD1; i <= DC_IRQ_SOURCE_HPD6RX; i++) {
+-		if (!amdgpu_dm_irq_set(adev, i, false))
+-			drm_err(dev, "Failed to clear hpd(rx) source=%d on init\n",
+-				i);
++	/*
++	 * First, clear the hpd and hpdrx interrupts of the links this chip
++	 * has. Clearing all six pairs logs errors on a chip with fewer (DCN201
++	 * has two): the others are dummy entries of its irq table.
++	 */
++	for (i = 0; i < adev->dm.dc->link_count; i++) {
++		const struct dc_link *link = adev->dm.dc->links[i];
++		enum dc_irq_source src[2] = { link->irq_source_hpd,
++					      link->irq_source_hpd_rx };
++		int j;
++
++		for (j = 0; j < 2; j++) {
++			if (src[j] == DC_IRQ_SOURCE_INVALID)
++				continue;
++			if (!amdgpu_dm_irq_set(adev, src[j], false))
++				drm_err(dev, "Failed to clear hpd(rx) source=%d on init\n",
++					src[j]);
++		}
+ 	}
+ 
+ 	drm_connector_list_iter_begin(dev, &iter);

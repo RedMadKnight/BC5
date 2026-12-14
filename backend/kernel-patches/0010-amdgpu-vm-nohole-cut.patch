@@ -1,0 +1,260 @@
+From: BC5 <bc5@invalid>
+Subject: [PATCH] drm/amdgpu: bc5_vm_nohole=4 cuts old mappings without the stock clear (BC5 0010)
+
+On top of 0008; 0 to 3 behave as before. At 3 a REPLACE that cuts an old
+mapping (the new range covers only part of it) takes the stock path for its
+whole range (bc5_vm_nohole_remainder): the covered part goes to vm->freed and
+amdgpu_vm_clear_freed clears it with a page-table job synced to every job of
+the VM (amdgpu_sync_resv(..., AMDGPU_SYNC_EQ_OWNER) on the root PD's resv,
+amdgpu_vm.c:1601 at v7.3.5-ogc3), and that job becomes vm->last_update. Every
+later CS of the VM waits for vm->last_update (amdgpu_cs_vm_handling,
+amdgpu_cs.c:1204).
+
+That makes a cycle the console cannot have. BC5 exp 0451 run u35b (kernel
+trace, the fourth title, 2026-12-07):
+ - gfx job 387:2074 runs and waits on the GPU for labels that the next compute
+   jobs write;
+ - BC5 maps BOs into a PRT window with REPLACEs that cut the PRT mapping (184
+   with the gfx job in flight); their clears are 199 sdma1 page-table jobs, each
+   held by the scheduler on 387:2074 (drm_sched_job_unschedulable);
+ - the next compute jobs (385:29, 383:30, 610:1 ... 618:1) are each held on one
+   of those clears (377:99230), never get a VMID and never run;
+ - so compute <- clear <- gfx <- compute, until the ring timeout.
+On the console a title's page-table change does not wait for its queued jobs:
+the title orders its own unmaps and reuse.
+
+With bc5_vm_nohole=4 (= 3 otherwise) such a REPLACE is no longer sent to the
+stock path when the cut mapping is a PRT mapping (no BO) or a per-VM BO that is
+resident and whose last update 0008 did not skip (amdgpu_vm_bc5_cut_safe):
+ - the covered part is held as at 1 to 3 (0006): its old BO stays referenced
+   until the covering update and every fence the stock clear would have waited
+   for (the root PD's fences up to READ) have signalled, so freed memory is
+   never reused under a running job;
+ - the cut mapping's head and tail, which the stock path leaves on the old
+   bo_va's invalids, are written in the same ioctl by amdgpu_vm_bo_update of the
+   old bo_va (amdgpu_vm_bc5_cut_update), which syncs only to that BO's moves
+   (AMDGPU_SYNC_EXPLICIT; nothing for PRT). No job of this path syncs to the
+   VM's jobs;
+ - the rewrite runs on the same page-table entity as the covering update and
+   before amdgpu_vm_update_pdes, so a page table that the covering update had
+   to allocate under a PDE-as-PTE (the reason 0008 sent cuts to the stock path)
+   holds the head and tail before any PDE points at it.
+A cut that is not safe (a native BO's mapping, or an evicted per-VM BO) still
+takes the stock path and counts in bc5_vm_nohole_remainder. Read-only counter
+bc5_vm_nohole_cuts: cut mappings taken on this path. Not built or booted when
+written; BC5 exp 0451, HANDOFF F956.
+---
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+index 1dd6c7f..29ec989 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c
+@@ -992,8 +992,12 @@ module_param_named(compute_pin, amdgpu_compute_pin, int, 0444);
+  * PTEs would lack VALID) its update is skipped: the old valid PTEs and BOs stay
+  * until that BO's first update that writes VALID (or the stock clear if the BO
+  * goes first). Counters: bc5_vm_nohole_pending, _skipped, _released.
++ * BC5 0010: 4 = 3, and a REPLACE that cuts an old mapping (a PRT mapping, or a
++ * resident per-VM BO) no longer takes the stock clear, which waits for every job
++ * of the VM: the covered part is held as at 1-3, and the cut mapping's head and
++ * tail are rewritten in the same ioctl, before the PDEs. Counter bc5_vm_nohole_cuts.
+  */
+-MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006/0007: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on, 2 = on + immediate TLB flush of the VM's VMIDs, 3 = 2 + old PTEs kept while the new BO is not resident)");
++MODULE_PARM_DESC(bc5_vm_nohole, "BC5 0006/0007: a VA REPLACE overwrites the covered PTEs without a clearing job (0 = stock (default), 1 = on, 2 = on + immediate TLB flush of the VM's VMIDs, 3 = 2 + old PTEs kept while the new BO is not resident, 4 = 3 + cutting REPLACEs of PRT mappings or resident per-VM BOs without the stock clear)");
+ module_param_named(bc5_vm_nohole, amdgpu_bc5_vm_nohole, int, 0644);
+ 
+ /**
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+index c7d0ee8..927d238 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gem.c
+@@ -805,8 +805,18 @@ amdgpu_gem_va_update_vm(struct amdgpu_device *adev,
+ 		}
+ 	}
+ 
++	/* BC5 0010: rewrite the cut mappings' heads and tails before the PDEs */
++	r = amdgpu_vm_bc5_cut_update(adev, vm, bo_va);
++	if (r) {
++		amdgpu_vm_bc5_covered_abort(adev, vm);
++		goto error;
++	}
++
+ 	/* BC5 0006: the new PTEs now cover what the REPLACE did not clear */
+ 	if (!list_empty(&vm->bc5_covered)) {
++		/* BC5 0010: all page-table jobs of this ioctl run on one entity in
++		 * order, so vm->last_update after the cut rewrite covers them too
++		 */
+ 		struct dma_fence *upd = dma_fence_unwrap_merge(vm->last_update,
+ 							       bo_va->last_pt_update);
+ 
+@@ -1007,19 +1017,22 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 		{
+ 			const int mode = READ_ONCE(amdgpu_bc5_vm_nohole);
+ 
+-			fpriv->vm.bc5_nohole_armed = (mode == 1 || mode == 2 || mode == 3) &&
++			fpriv->vm.bc5_nohole_armed = mode >= 1 && mode <= 4 &&
+ 				!fpriv->vm.is_compute_context && !adev->debug_vm &&
+ 				!(args->flags & AMDGPU_VM_DELAY_UPDATE);
+ 			/* BC5 0007: kept until the update below ran */
+ 			fpriv->vm.bc5_flush_armed = fpriv->vm.bc5_nohole_armed && mode >= 2;
+ 			/* BC5 0008: 3 = 2, and a non-resident new BO keeps the old PTEs */
+-			fpriv->vm.bc5_defer_armed = fpriv->vm.bc5_nohole_armed && mode == 3;
++			fpriv->vm.bc5_defer_armed = fpriv->vm.bc5_nohole_armed && mode >= 3;
++			/* BC5 0010: 4 = 3, and a cut mapping's remainder is rewritten */
++			fpriv->vm.bc5_cut_armed = fpriv->vm.bc5_defer_armed && mode == 4;
+ 			/* ... unless an old BO there could be swapped: stock path */
+ 			if (fpriv->vm.bc5_defer_armed &&
+ 			    !amdgpu_vm_bc5_defer_safe(&fpriv->vm, abo, args->va_address,
+ 						      args->map_size))
+ 				fpriv->vm.bc5_nohole_armed = fpriv->vm.bc5_flush_armed =
+-					fpriv->vm.bc5_defer_armed = false;
++					fpriv->vm.bc5_defer_armed =
++					fpriv->vm.bc5_cut_armed = false;
+ 		}
+ 		r = amdgpu_vm_bo_replace_map(adev, bo_va, args->va_address,
+ 					     args->offset_in_bo, args->map_size,
+@@ -1062,6 +1075,9 @@ int amdgpu_gem_va_ioctl(struct drm_device *dev, void *data,
+ 	amdgpu_vm_bc5_covered_abort(adev, &fpriv->vm);
+ 	fpriv->vm.bc5_flush_armed = false;
+ 	fpriv->vm.bc5_defer_armed = false;
++	/* BC5 0010: no noted cut outlives the ioctl (DELAY_UPDATE or an error) */
++	fpriv->vm.bc5_cut_armed = false;
++	fpriv->vm.bc5_cut_va[0] = fpriv->vm.bc5_cut_va[1] = NULL;
+ 
+ error:
+ 	dma_fence_chain_free(timeline_chain);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+index 091fb6f..20f2dfb 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.c
+@@ -2186,6 +2186,80 @@ module_param_cb(bc5_vm_nohole_remainder, &amdgpu_bc5_counter_ops, &amdgpu_bc5_re
+ MODULE_PARM_DESC(bc5_vm_nohole_remainder, "BC5 0008: REPLACEs at 3 sent to the stock path because they cut an old mapping (read-only)");
+ module_param_cb(bc5_vm_nohole_native, &amdgpu_bc5_counter_ops, &amdgpu_bc5_native, 0444);
+ MODULE_PARM_DESC(bc5_vm_nohole_native, "BC5 0008: REPLACEs at 3 sent to the stock path: new BO not resident over an old BO whose pages TTM may swap (read-only)");
++static atomic_long_t amdgpu_bc5_cuts = ATOMIC_LONG_INIT(0);
++module_param_cb(bc5_vm_nohole_cuts, &amdgpu_bc5_counter_ops, &amdgpu_bc5_cuts, 0444);
++MODULE_PARM_DESC(bc5_vm_nohole_cuts, "BC5 0010: cut old mappings at 4 whose remainder was rewritten without the stock clear (read-only)");
++
++/*
++ * BC5 0010 (bc5_vm_nohole=4): may this REPLACE cut @bo_va's mapping without the
++ * stock clear? Its head and tail are rewritten in this ioctl by
++ * amdgpu_vm_bc5_cut_update, which must not touch a BO this ioctl has not
++ * locked or whose pages are not there: a PRT mapping (no BO), or a per-VM BO
++ * (its resv is the root PD's, reserved here) that is resident and whose last
++ * update was not skipped by 0008.
++ */
++static bool amdgpu_vm_bc5_cut_safe(struct amdgpu_vm *vm, struct amdgpu_bo_va *bo_va)
++{
++	struct amdgpu_bo *bo = bo_va ? bo_va->base.bo : NULL;
++
++	if (!bo_va)
++		return false;
++	if (!bo)
++		return true;
++	return amdgpu_vm_is_bo_always_valid(vm, bo) && !bo_va->bc5_skipped &&
++	       bo->tbo.resource && bo->tbo.resource->mem_type != TTM_PL_SYSTEM;
++}
++
++/* BC5 0010: remember a cut bo_va; a REPLACE range cuts at most two mappings */
++static bool amdgpu_vm_bc5_cut_note(struct amdgpu_vm *vm, struct amdgpu_bo_va *bo_va)
++{
++	int i;
++
++	for (i = 0; i < 2; ++i) {
++		if (vm->bc5_cut_va[i] == bo_va)
++			return true;
++		if (!vm->bc5_cut_va[i]) {
++			vm->bc5_cut_va[i] = bo_va;
++			return true;
++		}
++	}
++	return false;
++}
++
++/**
++ * amdgpu_vm_bc5_cut_update - write the cut mappings' heads and tails (BC5 0010)
++ *
++ * @adev: amdgpu_device pointer
++ * @vm: the VM, root PD reserved, from the VA ioctl's update
++ * @bo_va: the REPLACE's own bo_va, already updated
++ *
++ * The stock path clears the covered range of a cut mapping with a job synced to
++ * every job of the VM (AMDGPU_SYNC_EQ_OWNER) and leaves the head and tail on
++ * the old bo_va's invalids until that BO's next update. A CS of the VM then
++ * waits for that clear through vm->last_update, so a job that waits on the GPU
++ * for a later CS's work never lets the later CS start (exp 0451 F956). Here the
++ * covered part is held as at 1-3, and the head and tail are rewritten now with
++ * amdgpu_vm_bo_update, which syncs only to the BO's moves (none for PRT). The
++ * rewrite runs on the same entity as the covering update and before
++ * amdgpu_vm_update_pdes, so a page table that the covering update allocated
++ * under a PDE-as-PTE holds the head and tail before any PDE points at it.
++ */
++int amdgpu_vm_bc5_cut_update(struct amdgpu_device *adev, struct amdgpu_vm *vm,
++			     struct amdgpu_bo_va *bo_va)
++{
++	int i, r = 0;
++
++	for (i = 0; i < 2; ++i) {
++		struct amdgpu_bo_va *cut = vm->bc5_cut_va[i];
++
++		vm->bc5_cut_va[i] = NULL;
++		/* the REPLACE's own bo_va had its invalids written already */
++		if (!cut || cut == bo_va || r)
++			continue;
++		r = amdgpu_vm_bo_update(adev, cut, false);
++	}
++	return r;
++}
+ 
+ /**
+  * amdgpu_vm_bc5_defer_safe - may a REPLACE at bc5_vm_nohole=3 defer (BC5 0008)
+@@ -2461,8 +2535,14 @@ static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 		 */
+ 		if (bc5_cover && vm->bc5_defer_armed &&
+ 		    (tmp->start < saddr || tmp->last > eaddr)) {
+-			bc5_cover = false;
+-			atomic_long_inc(&amdgpu_bc5_remainder);
++			/* BC5 0010: at 4 the remainder is rewritten in this ioctl */
++			if (vm->bc5_cut_armed && amdgpu_vm_bc5_cut_safe(vm, tmp->bo_va) &&
++			    amdgpu_vm_bc5_cut_note(vm, tmp->bo_va)) {
++				atomic_long_inc(&amdgpu_bc5_cuts);
++			} else {
++				bc5_cover = false;
++				atomic_long_inc(&amdgpu_bc5_remainder);
++			}
+ 		}
+ 
+ 		/* Remember mapping split at the start */
+@@ -2492,6 +2572,10 @@ static int __amdgpu_vm_bo_clear_mappings(struct amdgpu_device *adev,
+ 		tmp = amdgpu_vm_it_iter_next(tmp, saddr, eaddr);
+ 	}
+ 
++	/* BC5 0010: the stock path after all: nothing to rewrite in this ioctl */
++	if (!bc5_cover)
++		vm->bc5_cut_va[0] = vm->bc5_cut_va[1] = NULL;
++
+ 	/* And free them up */
+ 	list_for_each_entry_safe(tmp, next, &removed, list) {
+ 		amdgpu_vm_it_remove(tmp, &vm->va);
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+index ee35b46..203fcda 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
+@@ -401,6 +401,10 @@ struct amdgpu_vm {
+ 	bool			bc5_flush_armed;
+ 	/* BC5 0008: set by the VA ioctl for bc5_vm_nohole=3, until its update ran */
+ 	bool			bc5_defer_armed;
++	/* BC5 0010: set by the VA ioctl for bc5_vm_nohole=4, until its update ran */
++	bool			bc5_cut_armed;
++	/* BC5 0010: the bo_vas whose mapping this REPLACE cut (at most two) */
++	struct amdgpu_bo_va	*bc5_cut_va[2];
+ 	/* BC5 0007: the newest covering update to flush after; work flushes it */
+ 	spinlock_t		bc5_flush_lock;
+ 	struct dma_fence	*bc5_flush_fence;
+@@ -583,6 +587,8 @@ void amdgpu_vm_bc5_covered_done(struct amdgpu_device *adev,
+ 				struct dma_fence *update);
+ bool amdgpu_vm_bc5_defer_safe(struct amdgpu_vm *vm, struct amdgpu_bo *bo,
+ 			      uint64_t saddr, uint64_t size);
++int amdgpu_vm_bc5_cut_update(struct amdgpu_device *adev, struct amdgpu_vm *vm,
++			     struct amdgpu_bo_va *bo_va);
+ void amdgpu_vm_bc5_covered_abort(struct amdgpu_device *adev,
+ 				 struct amdgpu_vm *vm);
+ struct amdgpu_bo_va_mapping *amdgpu_vm_bo_lookup_mapping(struct amdgpu_vm *vm,
