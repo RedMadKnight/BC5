@@ -2589,3 +2589,29 @@ c18m's play-cmd exported `BC5_MOUNT_BIN=…/mount454/bc5-mount-454` (8a3fc107), 
 
 - Titles 1-3 hold a steady per-job count. Title 4 has none most seconds and then bursts, before its hang.
 - The 60-s shots of titles 2 and 3 are black (mean 0.0).
+
+## s1215: titles 1-3 on the shared lean build after the driver fixes (2026-12-15 08:57-09:43)
+
+The first series after the pause. Build: the shared lean build (md5 0aacc4f4), the shortcut's environment
+(`bc5-run.env`, none of the experiment words), the lean session path, runner `tnc24r.sh` through the queue
+`s1215.sh`. One run per title, stopped 420 s after the first frame (no frame log in the shared build: the first
+frame is taken at 12 s). New before every run, the pre-flight ordered on 2026-12-14: no amdgpu/drm kernel line at
+warning level or above on the boot, the monitor's EDID read, first mode 1920x1080.
+
+| run | driver module | pre-flight | result | shots (overlay fps) |
+|---|---|---|---|---|
+| s1215t1a (08:57) | af23fee9 (0012, 0013) | pass | 420 s, GPU lines 0, gamescope exit 0 | 5 of 5 with a picture |
+| s1215t2a | af23fee9 | FAIL: 1 driver warning | not started | |
+| s1215t1b (09:17) | 09ca0303 (0007 corrected) | pass | 420 s, GPU lines 0, gamescope exit 139 at the stop | 60 s black (mean 1.1), then the title screen, 60 fps |
+| s1215t2b (09:26) | 09ca0303 | pass | 420 s, GPU lines 0, route keys done 11 | 150 s black (loading), the fight from 240 s, 24 fps |
+| s1215t3b (09:35) | 09ca0303 | pass | 420 s, GPU lines 0, gamescope exit 134 at the stop | in the world from 60 s, 25 fps |
+
+- The warning that stopped the first queue: "workqueue: work func amdgpu_vm_bc5_flush_work enqueued on deprecated
+  workqueue", logged once per boot at the first flush, on every boot since at least 2026-12-07 (113 of them). It
+  came from our patch 0007 (`system_unbound_wq`); the patch now uses `system_dfl_wq`. Module 09ca0303 is built
+  from the corrected series; the whole boot of the second queue has no amdgpu/drm line at warning level or above.
+- Title 1 has no route: it stays on its title screen, so this run shows presentation, not play.
+- The fps values are the overlay's numbers on single shots, not a measurement (no MangoHud log in this build).
+- gamescope dumped core at the timed stop of titles 1 and 3 ("double free detected in tcache 2", after the
+  runner ends the launcher). The emulator was already gone and no GPU line followed. Not examined.
+- Disk: 66 GB free during the series (51 GB before the cleanup of that morning).

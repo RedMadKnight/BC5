@@ -2,7 +2,8 @@
 # tools/scripts/bc5-driver/bc5-driver.sh build (through experiments/0443-gpu-decides-waits/kit/build-pin.sh)
 # on OpenGamingCollective/linux at the tag of the running kernel. Each line: file, md5 (checked before a build).
 # The module built from the first five on 7.3.5-ogc3.1.fc45 was PIN 45644fd523cdc20214c3b7b37f2dd4ae (exp 0443, k11-0008).
-# The module built from all nine is PIN af23fee9175e1de034ae5292a62bfbfb; the box runs it since 2026-12-14.
+# The module built from all nine is PIN 09ca030313a9272448a36fc9e05099f4; the box runs it since 2026-12-15
+# (af23fee9 from 2026-12-14 was the same series before 0007 moved from system_unbound_wq to system_dfl_wq).
 # 0010 and 0011 come from exp 0451. 0012 and 0013 change no behaviour of ours: they remove the error and warning
 # lines the unmodified driver logs at every start on this chip (8 + 16 hpd-init errors, 2 sdma0 fence fallbacks).
 # Install it with the parameters the box uses (bc5-pin's defaults are older):
@@ -12,7 +13,7 @@
 0001-amdgpu-compute-pin.patch c4e7133cb38ce9a0ff3fb3aa0a6c7ef4
 0003-amdgpu-32-compute-rings.patch 4fa2fd99b85b5a883c165ad44205bb35
 0006-amdgpu-vm-nohole-replace.patch 7e8e304ebb5d0280f67cbf53a04baa08
-0007-amdgpu-vm-nohole-flush.patch e817d5b555be4baacf37696be6d33d7d
+0007-amdgpu-vm-nohole-flush.patch 183566fd4711025bae84700ef41ec82f
 0008-amdgpu-vm-nohole-defer.patch a88d73d56a418821ee384588d37a7410
 0010-amdgpu-vm-nohole-cut.patch 600e571136130411097d58a7cd85e873
 0011-amdgpu-bc5-sh-mem-bases.patch bd8bfddaba475ab4d0a92b5ef6c42c0d

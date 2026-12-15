@@ -3,7 +3,7 @@ Subject: [PATCH] drm/amdgpu: bc5_vm_nohole=2 flushes the VM's VMIDs after a cove
 
 On top of 0006. bc5_vm_nohole=2 behaves as 1, and in addition, once the page-
 table update that overwrote a REPLACE's covered PTEs has signalled, a work item
-(system_unbound_wq) invalidates the GFX hub TLB of every VMID the VM holds at
+(system_dfl_wq; system_unbound_wq until 2026-12-15, deprecated in 7.3 and warned once per boot) invalidates the GFX hub TLB of every VMID the VM holds at
 that moment, through amdgpu_gmc_flush_gpu_tlb by VMID (a PASID flush does not
 reach a graphics VM's VMIDs on GFX10: BC5 0005). For a graphics VM the stock
 update only raises tlb_seq, which a later job's preamble flushes; a job already
@@ -152,7 +152,7 @@ index 0609f28..27d0554 100644
 +	spin_unlock(&vm->bc5_flush_lock);
 +	/* page-table updates land in order (one entity): the newest covers the older */
 +	dma_fence_put(old);
-+	queue_work(system_unbound_wq, &vm->bc5_flush_work);
++	queue_work(system_dfl_wq, &vm->bc5_flush_work);
 +}
 +
  static void amdgpu_vm_bc5_hold_work(struct work_struct *work)
