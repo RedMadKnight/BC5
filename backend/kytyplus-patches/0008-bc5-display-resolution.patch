@@ -1,0 +1,70 @@
+diff --git a/src/common/emulatorConfig.h b/src/common/emulatorConfig.h
+--- a/src/common/emulatorConfig.h
++++ b/src/common/emulatorConfig.h
+@@ -59,8 +59,10 @@
+ constexpr uint32_t MAX_CONSOLE_LANGUAGE     = 29;
+ 
+ struct ConfigOptions {
+-	uint32_t               screen_width                = 1280;
+-	uint32_t               screen_height               = 720;
++	// BC5 (2026-12-15): 0 = the host display's resolution, read at start (agc.cpp); --screen-width and
++	// --screen-height still choose a size. Was 1280x720.
++	uint32_t               screen_width                = 0;
++	uint32_t               screen_height               = 0;
+ 	bool                   fullscreen_enabled          = false;
+ 	uint32_t               vblank_frequency            = 60;
+ 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
+diff --git a/src/graphics/presentation/window/window.cpp b/src/graphics/presentation/window/window.cpp
+--- a/src/graphics/presentation/window/window.cpp
++++ b/src/graphics/presentation/window/window.cpp
+@@ -1069,6 +1069,20 @@
+ 	g_fullscreen_pending.store(-1); // applied by the flags above
+ }
+ 
++bool WindowHostDisplaySize(uint32_t* width, uint32_t* height) {
++	if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
++		return false;
++	}
++	SDL_DisplayMode mode{};
++	const bool ok = SDL_GetDesktopDisplayMode(0, &mode) == 0 && mode.w >= 640 && mode.h >= 480;
++	if (ok) {
++		*width  = static_cast<uint32_t>(mode.w);
++		*height = static_cast<uint32_t>(mode.h);
++	}
++	SDL_QuitSubSystem(SDL_INIT_VIDEO); // WindowCreate starts it again
++	return ok;
++}
++
+ Presenter& WindowInit(uint32_t width, uint32_t height) {
+ 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+ 	EXIT_IF(g_window != nullptr);
+diff --git a/src/graphics/presentation/window.h b/src/graphics/presentation/window.h
+--- a/src/graphics/presentation/window.h
++++ b/src/graphics/presentation/window.h
+@@ -9,6 +9,9 @@
+ class Presenter;
+ 
+ [[nodiscard]] Presenter& WindowInit(uint32_t width, uint32_t height);
++// BC5 (2026-12-15): the host display's current mode, for a start with no --screen-width/--screen-height:
++// the console outputs at its display's resolution. False when the display cannot be asked.
++bool WindowHostDisplaySize(uint32_t* width, uint32_t* height);
+ void                     WindowRun();
+ void                     WindowShutdown();
+ // BC5 (experiment 0048): borderless fullscreen at the display's current resolution, while the
+diff --git a/src/libs/agc.cpp b/src/libs/agc.cpp
+--- a/src/libs/agc.cpp
++++ b/src/libs/agc.cpp
+@@ -56,6 +56,13 @@
+ 
+ 	auto width  = Config::GetScreenWidth();
+ 	auto height = Config::GetScreenHeight();
++	// BC5 (2026-12-15): no size given = the host display's resolution (1280x720 when it cannot be asked).
++	if (width == 0 || height == 0) {
++		if (!WindowHostDisplaySize(&width, &height)) {
++			width  = 1280;
++			height = 720;
++		}
++	}
+ 
+ 	auto& presenter = WindowInit(width, height);
+ 	auto& video_out = VideoOut::VideoOutInit(width, height, presenter);

@@ -2615,3 +2615,30 @@ warning level or above on the boot, the monitor's EDID read, first mode 1920x108
 - gamescope dumped core at the timed stop of titles 1 and 3 ("double free detected in tcache 2", after the
   runner ends the launcher). The emulator was already gone and no GPU line followed. Not examined.
 - Disk: 66 GB free during the series (51 GB before the cleanup of that morning).
+
+## s1215 e: the game presents at the monitor's resolution (2026-12-15 10:02-10:52)
+
+The maintainer saw "Resolution 1280x720" on the overlay of a Full HD monitor. Two causes, both removed:
+
+1. The play session started gamescope with no `-w/-h`, so gamescope gave the game a 1280x720 display and scaled it to
+   the 1920x1080 output. The session script now reads the first (preferred) mode of the connected connector at every
+   start and passes it as `-W -H -w -h` (kit copy: `experiments/0448-relevance-audit/kit/play448/bc5-play-session`).
+2. The emulator's screen size was a fixed 1280x720. With emulator patch 0008 a start with no `--screen-width` and
+   `--screen-height` takes the host display's current mode (1280x720 only when the display cannot be asked).
+
+| Run | Build (lean) | Change | Shot size | Result |
+| --- | --- | --- | --- | --- |
+| s1215t2c | 0aacc4f4 | session only | 1280x720 | 420 s, GPU lines 0: the session alone is not enough |
+| s1215t2d | 0aacc4f4 | session + `--screen-width 1920 --screen-height 1080` | 1920x1080 | 420 s, GPU lines 0, route keys 11 |
+| s1215t1e | fe616b9e | session + patch 0008 | 1920x1080 | 420 s, GPU lines 0 |
+| s1215t2e | fe616b9e | session + patch 0008 | 1920x1080 | 420 s, GPU lines 0, route keys 11, in the fight |
+| s1215t3e | fe616b9e | session + patch 0008 | 1920x1080 | 420 s, GPU lines 0, in the world |
+
+- Pre-flight before every run: no amdgpu or drm kernel line at warning level or above, EDID 128 bytes, first mode
+  1920x1080. The whole boot stayed without such a line.
+- Shared builds since 10:26: lean fe616b9e, normal 49875374 (before: 0aacc4f4, c819ca08, kept as a backup on the box).
+  Tree diff 59e8cd47.
+- Not measured: the frame-rate cost of 1920x1080 against 1280x720. The overlay figures on the shots are not
+  measurements; a lean MangoHud log comparison is still owed.
+- Open as before: gamescope ends with a core dump at the runner's timed stop in some runs (exit 139 or 134).
+- The picture on the monitor itself is for the maintainer to confirm; the shots only prove what gamescope composed.
