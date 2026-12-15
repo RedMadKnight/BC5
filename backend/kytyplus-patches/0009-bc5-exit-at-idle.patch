@@ -1,0 +1,186 @@
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -9935,6 +9935,39 @@
+ 	static const bool v = ex448f_word("BC5_0448_EXIT_QUEUED_DRAIN");
+ 	return v;
+ }
++// exp 0454 (tag xg454, F950): BC5_0454_EXIT_GATE_OPEN (lean too; on unless "0"). A thread that the exit gate parks
++// inside an open submit call never returns from that call, so the call's submit gate (tag sg448) would never open and
++// the call's jobs already on a ring would stand at their prologue wait for good (the kernel's ring timeout at the
++// exit). The park is a CPU wait like any other: the thread opens its call's gate first. When the flag goes up every
++// gate word is opened as well (a chain another thread submitted for its owner).
++static bool xg454_on() {
++	static const bool v = ex448f_word("BC5_0454_EXIT_GATE_OPEN");
++	return v;
++}
++static std::atomic<uint64_t> g_xg454_parked {0}; // threads parked at the exit gate with their call's submit gate still closed
++static void xg454_park_open();                    // defined with the submit gate
++static void xg454_open_all();
++// exp 0454 (tag xi454, F950): BC5_0454_EXIT_IDLE (lean too; on unless "0"). The exit gate closes only at a moment when
++// no job is left on any ring. Until then the title plays on. The exit thread holds new submits at the gate for a short
++// trial; if every ring goes idle within it the gate closes for good (nothing was waiting on work not yet submitted), if
++// not the held submits go on and the next trial comes at the title's next flip. So no job is left on a ring at a wait
++// whose writer the gate parked, and the exit releases nothing and submits nothing.
++static bool xi454_on() {
++	static const bool v = ex448f_word("BC5_0454_EXIT_IDLE");
++	return v;
++}
++static std::atomic<bool>     g_xi454_hold {false};   // a trial: every new submit waits at the gate until it ends
++static std::atomic<bool>     g_xi454_closed {false}; // the gate closed with every ring idle: nothing passes it again
++static std::atomic<bool>     g_xi454_req {false};    // the exit asked: the title's flip returns are counted
++static std::atomic<uint64_t> g_xi454_flips {0};
++static void xi454_flip_returned() { // at every return of the title's flip call: its frame's submits are made
++	if (!g_xi454_req.load(std::memory_order_relaxed)) return; // in play: this one read
++	g_xi454_flips.fetch_add(1);
++	// the trial starts here, before this thread's next submit: the return waits for the exit thread's hold (it polls
++	// every 100 us), 2 ms at most; the flip thread itself sets nothing
++	const uint64_t t = SoftCp::now_ns();
++	while (g_xi454_req.load() && !g_xi454_hold.load() && !g_xi454_closed.load() && SoftCp::now_ns() - t < 2'000'000ull) std::this_thread::sleep_for(std::chrono::microseconds(50));
++}
+ // exp 0448 (tag ex448g): BC5_0448_WALK_RAW (on unless "0"): pl439_walk counts a wait as standing exactly when the CP's
+ // compare fails, with no "above" skip (record 20261204-020228: an owner value read as a passed counter)
+ static bool ex448g_raw_on() {
+@@ -10158,10 +10191,21 @@
+ static thread_local bool t_ex113_bypass = false; // exp 0439 (tag ex113): the exit drain's own GPU ladder job passes the gate
+ static void pl439_gate() { // at submit_now: nothing new goes once the exit drain has begun
+ 	pl439_exit_arm();
+-	g_pl_inflight.fetch_add(1); // tag pl439b: counted before the flag is read (the guard below takes it off at the return)
++	for (;;) { // exp 0454 (tag xi454): a trial holds every submit here, host jobs too; it goes on when the trial ends
++		g_pl_inflight.fetch_add(1); // tag pl439b: counted before the flag is read (the guard below takes it off at the return)
++		if (!g_xi454_hold.load()) break;
++		g_pl_inflight.fetch_sub(1);
++		sg448_hold_point(); // a CPU wait: this call's earlier work goes now (as at every hold point), or no trial could end idle
++		while (g_xi454_hold.load()) std::this_thread::sleep_for(std::chrono::microseconds(50));
++	}
+ #ifndef BC5_LEAN // exp 0448 (tag ln448b): a diagnostic, not in lean
+ 	g_ex448_tid.store(static_cast<long>(syscall(SYS_gettid))); // exp 0448 (tag ex448b)
+ #endif
++	if (g_xi454_closed.load()) { // exp 0454 (tag xi454): closed with every ring idle: nothing goes, no pass below applies
++		g_pl_inflight.fetch_sub(1);
++		xg454_park_open();
++		for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
++	}
+ 	if (t_ex113_bypass) return; // tag ex113
+ 	if (t_ex448f_pass) { // exp 0448 (tag ex448f): bc5-ring's work, queued by the title before the flag
+ 		g_ex448f_passed++;
+@@ -10170,6 +10214,7 @@
+ 	if (g_pl_exit.load() && pl439e_placed(t_queue_idx)) return; // tag pl439e: placed before the flag: its releases are waited for
+ 	if (g_pl_exit.load()) {
+ 		g_pl_inflight.fetch_sub(1);
++		xg454_park_open(); // exp 0454 (tag xg454): this call never returns: its jobs on the rings must not wait for its return
+ 		for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+ 	}
+ }
+@@ -10794,6 +10839,46 @@
+ }
+ #endif
+ static void pl439_exit_drain_ladder();
++// exp 0454 (tag xi454): the gate closes at a moment when every ring is idle; true when it did. A trial: new submits are
++// held at the gate (pl439_gate), the submits already past it return, and every ring's last job is asked for
++// (Device::wait_idle(0): the kernel's fences, also jobs the record does not hold). All done within the trial: the gate
++// closes for good under the hold, so nothing can slip in between. Not done: a job stands at a wait whose writer is among
++// the held submits (or it is long work); the hold ends, the title goes on, and the next trial comes at its next flip
++// return (100 ms without one: then). A trial is 250 ms at most, far below the completion wait (2 s) and the kernel's
++// lockup timeout; all trials end 3 s after the request, and then the old drain below takes over as before.
++static bool xi454_close_at_idle(int* trials, uint64_t* flips_seen) {
++	if (!xi454_on() || !g_dev || g_dev->wedged() || g_pl_exit.load()) return false;
++	constexpr uint64_t kTrialNs = 250'000'000ull, kFlipWaitNs = 100'000'000ull, kBudgetNs = 3'000'000'000ull;
++	const uint64_t     t0 = SoftCp::now_ns();
++	g_xi454_req.store(true);
++	uint64_t flips = g_xi454_flips.load();
++	while (SoftCp::now_ns() - t0 < kBudgetNs && !g_dev->wedged()) {
++		const uint64_t w0 = SoftCp::now_ns(); // the title's next flip call returns, or 100 ms pass without one
++		while (g_xi454_flips.load() == flips && SoftCp::now_ns() - w0 < kFlipWaitNs) std::this_thread::sleep_for(std::chrono::microseconds(100));
++		g_xi454_hold.store(true); // the flip's return waits for this (xi454_flip_returned)
++		flips = g_xi454_flips.load();
++		(*trials)++;
++		const uint64_t h0   = SoftCp::now_ns();
++		bool           idle = false;
++		for (;;) {
++			idle = g_pl_inflight.load() == 0 && g_dev->wait_idle(0);
++			if (idle || SoftCp::now_ns() - h0 >= kTrialNs || g_dev->wedged()) break;
++			std::this_thread::sleep_for(std::chrono::microseconds(500));
++		}
++		if (idle) {
++			g_xi454_closed.store(true); // before the hold ends: the held submits find the gate closed
++			g_pl_exit.store(true);      // the CPU-side waits end, as at the old flag
++			g_xi454_hold.store(false);
++			g_xi454_req.store(false);
++			*flips_seen = flips;
++			return true;
++		}
++		g_xi454_hold.store(false);
++	}
++	g_xi454_req.store(false); // no flip waits from here; the old drain's flag follows
++	*flips_seen = g_xi454_flips.load();
++	return false;
++}
+ // exp 0448 (tag ex448): the exit as the console's process ends: nothing new is submitted, every job the title submitted
+ // completes, and what cannot (tag ex448c) is released as the OS would end the queues. A job the GPU does not finish
+ // otherwise is a fence timeout on the completion thread and its fault record.
+@@ -10804,7 +10889,25 @@
+ 	}
+ 	static std::atomic<bool> once {false};
+ 	if (once.exchange(true)) return;
++	{ // exp 0454 (tag xi454): the gate closes with every ring idle; then there is nothing to drain and nothing to release
++		int            xi_trials = 0;
++		uint64_t       xi_flips  = 0;
++		const uint64_t xi_t0     = SoftCp::now_ns();
++		const bool     xi_closed = xi454_close_at_idle(&xi_trials, &xi_flips);
++#ifndef BC5_LEAN // a diagnostic, not in lean
++		std::fprintf(stderr, "[bc5] exp 0454 (tag xi454): exit: BC5_0454_EXIT_IDLE=%d BC5_0454_EXIT_GATE_OPEN=%d; the gate %s, %.3f s after the request, %d trial(s), %" PRIu64 " flip return(s) seen\n",
++		             xi454_on() ? 1 : 0, xg454_on() ? 1 : 0, xi_closed ? "closed with every ring idle" : "did NOT close at idle (the old drain follows)", static_cast<double>(SoftCp::now_ns() - xi_t0) / 1e9, xi_trials, xi_flips);
++		std::fflush(stderr);
++#else
++		if (!xi_closed && xi454_on()) { // lean: one line, and only when the exit could not close at idle (a clean exit prints nothing)
++			std::fprintf(stderr, "[bc5] xi454: exit not at idle: %d trial(s), %" PRIu64 " flip(s), %.1f s\n", xi_trials, xi_flips, static_cast<double>(SoftCp::now_ns() - xi_t0) / 1e9);
++			std::fflush(stderr);
++		}
++#endif
++		if (xi_closed) return;
++	}
+ 	g_pl_exit.store(true); // the gate: no new submit from here
++	xg454_open_all();      // exp 0454 (tag xg454): no job waits for the return of a call the gate has parked
+ 	const uint64_t t0   = SoftCp::now_ns();
+ 	[[maybe_unused]] const int sub0 = g_pl_inflight.load();
+ 	const uint64_t lockup = ex448_lockup_ns(); // exp 0448 (tag ex448b): served CPU waits end at the flag; a submit past the kernel's own bound is stuck
+@@ -10921,6 +11024,7 @@
+ 	             g_ex448f_passed.load(), ex448f_queued_on() ? 1 : 0, g_ex448f_reaped.load(), ex448f_reap_on() ? 1 : 0);
+ 	std::fprintf(stderr, "[bc5] exp 0450 (tag ex448h): exit: BC5_0448_EXIT_QUEUED_DRAIN=%d; %" PRIu64 " bc5-ring pass(es) since the drain began%s\n", ex448h_on() ? 1 : 0,
+ 	             g_wf450_pass.load() - h_pass0, h_stalled ? "; no pass within the lockup bound (a stuck bc5-ring)" : "");
++	std::fprintf(stderr, "[bc5] exp 0454 (tag xg454): exit: %" PRIu64 " thread(s) were parked at the exit gate inside a submit call whose submit gate was still closed (opened at the park)\n", g_xg454_parked.load());
+ 	std::fflush(stderr);
+ }
+ #endif
+@@ -11399,6 +11503,20 @@
+ static void sg448_hold_point() {
+ 	if (g_chain_tl.sg448_t.load(std::memory_order_relaxed) != 0) sg448_open(g_chain_tl, 5);
+ }
++// exp 0454 (tag xg454): the exit gate parks this thread for good: its open call's gate opens first
++static void xg454_park_open() {
++	if (!xg454_on()) return;
++	if (g_chain_tl.sg448_t.load(std::memory_order_relaxed) != 0) {
++		g_xg454_parked++;
++		sg448_open(g_chain_tl, 5);
++	}
++}
++// exp 0454 (tag xg454): at the exit flag no open call's rest will come: every gate word passes every ticket from here
++// (the waits are >= ticket). Also the slots whose chain another thread submitted, and owners parked elsewhere.
++static void xg454_open_all() {
++	if (!xg454_on() || !sg448_on() || !g_sg448_mapped.load()) return;
++	for (int i = 0; i < 512; i++) __atomic_store_n(&g_sg448_gate[i], ~0ull, __ATOMIC_RELEASE);
++}
+ struct Sg448Call { // exp 0448 (tag sg448): one game-thread submit ioctl, from after chain_begin to its return
+ 	ChainSlot* c = nullptr;
+ 	Sg448Call() {
+@@ -25958,6 +26076,9 @@
+ // TODO(bc5): the EOP part (flip when the GPU reaches the end of the submitted DCB).
+ static KYTY_SYSV_ABI int SubmitEopFlip(int handle, int index, int flip_mode, int64_t flip_arg,
+                                        void* unk) {
++	struct Xi454Guard { // exp 0454 (tag xi454): at every return, the frame's submits are made
++		~Xi454Guard() { Bc5Gc::Direct::xi454_flip_returned(); }
++	} xi454_guard;
+ #ifndef BC5_LEAN
+ 	bc5_tl439(10, static_cast<unsigned long long>(index)); // exp 0439 (tag tl108): the title's flip call (each entry)
+ #endif

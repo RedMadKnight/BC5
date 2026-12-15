@@ -2642,3 +2642,63 @@ The maintainer saw "Resolution 1280x720" on the overlay of a Full HD monitor. Tw
   measurements; a lean MangoHud log comparison is still owed.
 - Open as before: gamescope ends with a core dump at the runner's timed stop in some runs (exit 139 or 134).
 - The picture on the monitor itself is for the maintainer to confirm; the shots only prove what gamescope composed.
+
+## s1215 f/g: frame-rate cost of 1920x1080 against 1280x720 (2026-12-15 11:59-12:54)
+
+Shared lean fe616b9e, shortcut settings, MangoHud frame log (`log_interval=0`, 380 s), one run per cell, the same
+scripted route per title. 1280x720 = the same build started with `--screen-width 1280 --screen-height 720`.
+
+| Title | Size | 60-380 s: avg fps | median ms | p99 ms | 240-380 s: avg fps | median ms | p99 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 (title screen) | 1920x1080 | 58.6 | 16.7 | 26.1 | 59.6 | 16.7 | 22.3 |
+| 1 | 1280x720 | 59.3 | 16.7 | 19.5 | 59.7 | 16.7 | 17.4 |
+| 2 (the fight from ~240 s) | 1920x1080 | 34.8 | 33.1 | 83.3 | 37.5 | 32.3 | 66.7 |
+| 2 | 1280x720 | 36.6 | 32.5 | 83.3 | 40.5 | 16.9 | 66.6 |
+| 3 (in the world) | 1920x1080 | 24.6 | 33.4 | 50.4 | 25.0 | 33.4 | 50.3 |
+| 3 | 1280x720 | 23.5 | 49.8 | 66.5 | 23.4 | 49.8 | 50.6 |
+
+- Reading: title 1 unchanged at its 60-fps cap (p99 a little worse); title 2 loses about 2 fps overall and 3 fps in
+  the fight (7 %); title 3 shows no cost (the 1080p run was the faster one, so the difference is inside the
+  run-to-run spread). One run per cell: differences of 1-2 fps are not established.
+- **Exit fault (F950 class) on both second-title runs**: `ring gfx_0.0.0 timeout`, thread `bc5-pl-exit`, one job
+  outstanding (emitted = signaled + 1), 10 s after the stop; ring reset succeeded; devcoredumps
+  `20261215-120647-devcd1` and `20261215-125419-devcd1`. The measurement windows end before the stop. The four
+  second-title runs of the day without the MangoHud layer in the emulator ended without it; titles 1 and 3 with the
+  layer ended without it (4 of 4). The box was rebooted after each fault.
+
+## xg454: the exit fault (F950), cause and fix (2026-12-15 13:07-15:10)
+
+**Cause (offline analysis of the code and five device coredumps).** Every kernel job submitted while a game-thread
+submit call is open begins with `WAIT_REG_MEM64 >= ticket` on that thread's submit-gate word (tag sg448); the word
+is written when the call returns or at a CPU wait. At the exit flag `pl439_gate` parked the thread for good and left
+the gate closed, so a job of that call already on a ring stood at its first packet for ever. The teardown's walk
+reads the title's buffer without the prologue, cannot see this wait and releases another; its release job is why the
+kernel names `bc5-pl-exit`. Evidence: in both coredumps of 12-15 and three of 12-10 the fetch stands 0x220 bytes
+into IB1 (`CP_IB1_CMD_BUFSZ - CP_IB1_BUFSZ`) although the jobs differ in size (0x3468, 0x7a28, 0x8030, 0x6bd8,
+0x6868), with one job out and the ME busy. Verified in code: the mechanism. Inferred: that the ME stood at the gate
+wait (the dumps hold no IB words). The MangoHud layer is not the cause: the 12-10 record has the same mark with it
+off.
+
+**Fix (kytyplus patch 0009, two words, on unless `0`, lean too).** `BC5_0454_EXIT_IDLE`: after the request the
+title plays on; at its next flip return the exit thread holds new submits for at most 250 ms, and if no submit is in
+progress and every ring is idle the gate closes for good; otherwise the held submits go on and the next trial
+follows; after 3 s the old drain runs. `BC5_0454_EXIT_GATE_OPEN`: a thread parked at the exit gate opens its call's
+submit gate first, and at the flag all gate words are opened.
+
+| Runs | Build | Title | Exits without a GPU line | Emulator gone after the stop |
+| --- | --- | --- | --- | --- |
+| s1215t2f, t2g (before the fix) | lean fe616b9e | 2 | 0 of 2 | 12 s (after the kernel's timeout) |
+| xg454t2a-f | lean test f90228bd | 2 | 6 of 6 | 2-3 s |
+| xg454t3a-d | lean test f90228bd | 3 | 4 of 4 | 2 s |
+| xg454t1a-b | lean test f90228bd | 1 | 2 of 2 | 2 s |
+| xg454t2n | normal test e26ff047 | 2 | 1 of 1 | 2 s |
+
+- All runs: 420 s after the first frame, the MangoHud layer loaded with a frame log (the set-up that faulted), the
+  pre-flight clean before each, the whole boot without an amdgpu or drm line at warning level or above.
+- The normal run's line: "the gate closed with every ring idle, 0.031 s after the request, 1 trial(s), 1 flip
+  return(s) seen".
+- Shared builds since 15:10: lean f90228bd, normal e26ff047 (the test binaries' checksums), tree diff 97c29046.
+- Not done: the two words apart (`BC5_0454_EXIT_IDLE=0`), a control run with both off on this binary, exits at other
+  moments than the 420-s stop, a SIGKILL exit. 13 runs do not prove the fault gone.
+- Open, seen by the analysis and not examined: two mid-game gfx hangs of 12-09 (thread `bc5-chainwd`) show the same
+  0x220 mark with small jobs; whether a submit gate can stay closed in play deserves a look.
