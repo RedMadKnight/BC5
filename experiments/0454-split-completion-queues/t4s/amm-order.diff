@@ -1,0 +1,181 @@
+--- a/src/libs/libAmpr.cpp
++++ b/src/libs/libAmpr.cpp
+@@ -2259,6 +2259,9 @@
+ 	std::vector<int32_t>              ra_rc;
+ 	uint64_t                          ls_t0    = bc5::load_stat::begin(); // experiment 0415 (ls415): queued at
+ 	bool                              ls_taken = false;
++#ifndef BC5_LEAN
++	bool                              ao454_amm = false; // exp 0454 (tag ao454): an AMM-only buffer parked with the switch off
++#endif
+ };
+ 
+ static std::recursive_mutex        g_apr_queue_mutex;
+@@ -2268,7 +2271,10 @@
+ // low-priority stream held the title's high-priority reads, and the GPU waits on their completion
+ // writes timed out.
+ constexpr size_t                                   APR_PRIORITIES = 8;
+-static std::array<std::deque<ParkedAprBuffer>, APR_PRIORITIES> g_apr_parked;
++// exp 0454 (tag ao454): one more queue, the AMM engine's own (AmmOrder below). No APR priority maps to it.
++constexpr size_t                                   APR_QUEUES     = APR_PRIORITIES + 1;
++constexpr size_t                                   APR_AMM_QUEUE  = APR_PRIORITIES;
++static std::array<std::deque<ParkedAprBuffer>, APR_QUEUES> g_apr_parked;
+ static size_t AprQueueIndex(uint32_t priority) {
+ 	return priority < APR_PRIORITIES ? priority : APR_PRIORITIES - 1;
+ }
+@@ -2660,12 +2666,55 @@
+ 	}();
+ 	return b;
+ }
+-static std::array<std::atomic<bool>, APR_PRIORITIES> g_apr_worker_live {}; // exp 0451 (tag ow451): set as a queue's worker starts
++static std::array<std::atomic<bool>, APR_QUEUES> g_apr_worker_live {}; // exp 0451 (tag ow451): set as a queue's worker starts
++
++// exp 0454 (tag ao454): BC5_0454_AMM_ORDER, on unless "0" (std::getenv: lean too). AMM buffers keep their submit
++// order: an AMM-only buffer runs on its submitter only while no earlier AMM buffer is pending; one that stops at a
++// wait, and every AMM buffer submitted while it waits, goes to the AMM queue, which its own worker runs in order.
++// Before, the later buffers ran at once and overtook the waiting one (an unmap + MapAsPrt landed after the
++// AllocatePaForPrt that was submitted after it, and the next read into the range faulted). After AnyPS5 fbb4d3771d
++// and KytyPS5 4644c529 (both GPL-2.0, read only): the AMM engine has its own queue, in submit order.
++static bool AmmOrder() {
++	static const bool b = [] {
++		const char* e = std::getenv("BC5_0454_AMM_ORDER");
++		const bool  v = !(e != nullptr && e[0] == '0' && e[1] == 0);
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): BC5_0454_AMM_ORDER=%d (%s)\n", v ? 1 : 0,
++		             v ? "AMM buffers keep their submit order: one behind a waiting AMM buffer goes to the AMM queue (queue 8)"
++		               : "off: an AMM-only buffer runs at once on its submitter, also past an earlier one that waits");
++#endif
++		return v;
++	}();
++	return b;
++}
++#ifndef BC5_LEAN // exp 0454 (tag ao454): the proof lines. Called under g_apr_queue_mutex.
++// what: 0 ran in place to its end, 1 stopped at a wait (its rest goes to a worker), 2 behind earlier AMM buffers:
++// queued whole (switch on) or run at once past them (switch off: the overtake).
++static void Ao454Note(int what, uint64_t cb, uint64_t earlier_cb, size_t earlier) {
++	static std::array<uint64_t, 3> n {};
++	const uint64_t                 k = ++n[what];
++	if (what == 0 || (k > 16 && (k & (k - 1)) != 0)) return;
++	if (what == 1) {
++		std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): AMM buffer 0x%016" PRIx64 " stopped at a wait on its submitter; AMM buffers so far: %" PRIu64
++		             " run in place, %" PRIu64 " stopped at a wait, %" PRIu64 " behind an earlier one\n", cb, n[0], n[1], n[2]);
++		return;
++	}
++	std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): AMM buffer 0x%016" PRIx64 " was submitted with %zu earlier AMM buffer(s) pending (first 0x%016" PRIx64
++	             "): %s; AMM buffers so far: %" PRIu64 " run in place, %" PRIu64 " stopped at a wait, %" PRIu64 " behind an earlier one\n",
++	             cb, earlier, earlier_cb, AmmOrder() ? "queued behind them (it would have overtaken them)" : "it runs at once and OVERTAKES them (switch off)",
++	             n[0], n[1], n[2]);
++}
++#define AO454_NOTE(what_, cb_, earlier_cb_, earlier_) Ao454Note(what_, cb_, earlier_cb_, earlier_)
++#else
++#define AO454_NOTE(what_, cb_, earlier_cb_, earlier_) \
++	do {                                             \
++	} while (0)
++#endif
+ 
+ static void PumpParkedAprBuffersLocked() {
+ 	for (size_t pq = 0; pq < g_apr_parked.size(); pq++) {
+ 		auto& queue = g_apr_parked[pq];
+-		if (AprOneOwner() && g_apr_worker_live[pq].load()) continue; // exp 0451 (tag ow451): the worker owns it
++		if ((AprOneOwner() || pq == APR_AMM_QUEUE) && g_apr_worker_live[pq].load()) continue; // exp 0451 (tag ow451): the worker owns it (exp 0454, tag ao454: the AMM queue's always)
+ 		while (!queue.empty()) {
+ 			auto&    front  = queue.front();
+ 			int32_t  result = OK;
+@@ -2674,10 +2723,10 @@
+ 			                           &offset)) {
+ #ifndef BC5_LEAN // exp 0451 (tag ar451): a front the pump holds 2 s
+ 				if (Ar451On()) {
+-					static std::array<uint64_t, APR_PRIORITIES> cb0s {}; // per queue, under g_apr_queue_mutex
+-					static std::array<size_t, APR_PRIORITIES>   at0s {};
+-					static std::array<std::chrono::steady_clock::time_point, APR_PRIORITIES> t0s {};
+-					static std::array<bool, APR_PRIORITIES>     saids {};
++					static std::array<uint64_t, APR_QUEUES> cb0s {}; // per queue, under g_apr_queue_mutex
++					static std::array<size_t, APR_QUEUES>   at0s {};
++					static std::array<std::chrono::steady_clock::time_point, APR_QUEUES> t0s {};
++					static std::array<bool, APR_QUEUES>     saids {};
+ 					auto& cb0 = cb0s[pq]; auto& at0 = at0s[pq]; auto& t0 = t0s[pq]; auto& said = saids[pq];
+ 					if (cb0 != front.command_buffer || at0 != front.next) {
+ 						cb0 = front.command_buffer, at0 = front.next, t0 = std::chrono::steady_clock::now(), said = false;
+@@ -2711,7 +2760,7 @@
+ 	return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
+ }
+ static std::condition_variable_any                g_apr_queue_cv;
+-static std::array<std::once_flag, APR_PRIORITIES> g_apr_worker_once;
++static std::array<std::once_flag, APR_QUEUES> g_apr_worker_once;
+ 
+ // BC5 (experiment 0203): KYTY_BC5_APR_READAHEAD=<n> (1-16, default 4) gives each priority's queue n reader
+ // threads beside its worker. In the second title's cutscene bursts (80-125 submissions a second) one serial worker
+@@ -3109,6 +3158,55 @@
+ 		g_apr_queue_cv.notify_all();
+ 		return OK;
+ 	}
++	if (amm_only && AmmOrder()) { // exp 0454 (tag ao454): the AMM engine's own queue, in submit order
++		auto&      aq           = g_apr_parked[APR_AMM_QUEUE];
++		const auto start_worker = [] {
++			std::call_once(g_apr_worker_once[APR_AMM_QUEUE], [] {
++				g_apr_worker_live[APR_AMM_QUEUE] = true;
++				std::thread(AprWorkerThread, APR_AMM_QUEUE).detach(); // no readers: an AMM-only buffer has no reads
++			});
++			g_apr_queue_cv.notify_all();
++		};
++		if (!aq.empty()) { // an earlier AMM buffer waits, or is queued behind one that does: this one goes behind it
++			AO454_NOTE(2, command_buffer, aq.front().command_buffer, aq.size());
++			aq.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
++			bc5::load_stat::apr_enter();
++			start_worker();
++			return OK;
++		}
++		size_t next = 0;
++		if (!RunOrderedAprCommands(command_buffer, state, ordered, &next, execution_result, error_offset)) {
++			AO454_NOTE(1, command_buffer, 0, 0);
++			aq.push_back({command_buffer, state, ordered, next, submission_id, result_ptr});
++			bc5::load_stat::apr_enter();
++			start_worker();
++			if (AmmTrace()) {
++				AmmTraceStamp(), std::fprintf(stderr, "amm trace: submission 0x%016" PRIx64 " waits at command %zu of %zu (AMM queue)\n", command_buffer, next,
++				             ordered.size());
++			}
++			return OK;
++		}
++		AO454_NOTE(0, command_buffer, 0, 0);
++		if (submission_id != 0) {
++			AprShared::SetSubmissionResult(submission_id, *execution_result, *error_offset);
++		}
++		if (state.bc5_journal) { // BC5 (experiment 0203)
++			AprJournal("finish cb 0x%016" PRIx64 " sub %u = 0x%08x at 0x%x (on the submitting thread)", command_buffer,
++			           submission_id, static_cast<unsigned>(*execution_result), *error_offset);
++		}
++		g_apr_queue_cv.notify_all(); // the maps or writes may satisfy a worker's wait
++		return OK;
++	}
++#ifndef BC5_LEAN // exp 0454 (tag ao454): the control arm (switch off) names each overtake
++	if (amm_only) {
++		size_t   earlier    = 0;
++		uint64_t earlier_cb = 0;
++		for (const auto& b: queue) {
++			if (b.ao454_amm && earlier++ == 0) earlier_cb = b.command_buffer;
++		}
++		if (earlier != 0) AO454_NOTE(2, command_buffer, earlier_cb, earlier);
++	}
++#endif
+ 	if (!amm_only && !queue.empty()) {
+ 		queue.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+@@ -3121,6 +3219,10 @@
+ 	size_t next = 0;
+ 	if (!RunOrderedAprCommands(command_buffer, state, ordered, &next, execution_result, error_offset)) {
+ 		queue.push_back({command_buffer, state, ordered, next, submission_id, result_ptr});
++#ifndef BC5_LEAN
++		queue.back().ao454_amm = amm_only; // exp 0454 (tag ao454)
++		if (amm_only) AO454_NOTE(1, command_buffer, 0, 0);
++#endif
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+ 		if (AprOneOwner() && AprAsync()) { // exp 0451 (tag ow451)
+ 			std::call_once(g_apr_worker_once[qi], [qi] {
+@@ -3146,6 +3248,7 @@
+ 		           submission_id, static_cast<unsigned>(*execution_result), *error_offset);
+ 	}
+ 	if (amm_only) {
++		if (next >= ordered.size()) AO454_NOTE(0, command_buffer, 0, 0); // exp 0454 (tag ao454): the control arm's count
+ 		if (AprAsync()) {
+ 			g_apr_queue_cv.notify_all(); // the maps may satisfy a worker's wait
+ 		} else {

@@ -1,0 +1,213 @@
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -17114,6 +17114,202 @@
+ 	ef_run_due(); // a request matched before the call (and anything due behind it) completes now
+ 	return true;
+ }
++#ifndef BC5_LEAN
++// exp 0454 (tag rw454): BC5_0454_REWIND_CATCH, on unless "0". A catcher, normal build only: it reads, it changes nothing
++// that is submitted. A graphics buffer of some titles is a chain of pieces joined by link stubs: a REWIND (0x59, VALID
++// in dword 1 bit 31) and then an INDIRECT_BUFFER chain packet. A stub the title has not joined yet has VALID clear and a
++// chain packet with no address and no size; the title writes the target and then sets VALID, also after the submit.
++// The console's CP stands at such a REWIND until VALID is set and then reads the link. The GPU path here drops REWIND
++// (the policy's default) and runs the copy of the pieces made at the submit, so what is joined later is never run.
++// At every dcb submit this walks the top-level chain and says where it ends: at a piece with no chain (closed), at an
++// open stub, or at a link whose target is not GPU-mapped. An open end is kept (at most 64); at the next dcb submits it
++// is read again, and when the title has joined it by then one line says what stands behind it now: pieces, dwords,
++// RELEASE_MEM packets and memory waits. That work was not in the job the GPU ran.
++namespace rw454 {
++struct End {
++	int             form = 0; // 0 closed, 1 open (a chain packet with no target), 2 a target that is not GPU-mapped, 3 the walk's bound
++	uint32_t        pieces = 0, dwords = 0, rewinds = 0, rewinds_clear = 0, releases = 0, waits = 0;
++	uint32_t        at_piece = 0, at_dword = 0, piece_n = 0;
++	const uint32_t* piece         = nullptr; // the piece that holds the last link packet
++	uint64_t        target        = 0;
++	uint32_t        target_n      = 0;
++	bool            rewind_before = false, rewind_valid = false;
++};
++struct Open {
++	uint64_t        walk = 0;
++	double          t    = 0;
++	const uint32_t* piece = nullptr;
++	uint32_t        piece_n = 0, at_dword = 0, at_piece = 0, sig = 0;
++	bool            rewind_before = false;
++};
++static std::mutex        g_rw_mutex;
++static std::vector<Open> g_rw_open;
++static uint64_t          g_rw_walked = 0, g_rw_closed = 0, g_rw_opened = 0, g_rw_unmapped = 0, g_rw_bound = 0, g_rw_late = 0, g_rw_reused = 0, g_rw_aged = 0, g_rw_clear_passed = 0;
++static bool on() {
++	static const bool v = [] {
++		const char* s = std::getenv("BC5_0454_REWIND_CATCH");
++		const bool  b = !(s != nullptr && s[0] == '0' && s[1] == 0);
++		std::fprintf(stderr, "[bc5] exp 0454 (tag rw454): BC5_0454_REWIND_CATCH=%d (%s)\n", b ? 1 : 0,
++		             b ? "every dcb submit's chain is walked: an end at an open REWIND stub is named, and what the title joins to it later is counted" : "off: no walk");
++		return b;
++	}();
++	return v;
++}
++static uint32_t pkt_len(uint32_t h) {
++	const uint32_t type = h >> 30u;
++	if (type != 3 && type != 0) return 1;
++	const uint32_t c = (h >> 16u) & 0x3fffu;
++	return c == 0x3fffu ? 1 : c + 2;
++}
++// The words of a piece in front of its link packet, without the REWIND's own dword (VALID changes it): the same stub
++// address is given out again in a later frame, and a kept end must not be read as joined then.
++static uint32_t sig_of(const uint32_t* piece, uint32_t at_dword, bool rewind_before) {
++	uint32_t       h   = 2166136261u;
++	const uint32_t end = rewind_before && at_dword >= 2 ? at_dword - 2 : at_dword;
++	for (uint32_t q = 0; q < end; q++) h = (h ^ piece[q]) * 16777619u;
++	return h;
++}
++static End walk(const uint32_t* ib, uint32_t num, const bc5::direct::MappingIndex& maps) {
++	End             r;
++	const uint32_t* cur = ib;
++	uint32_t        cn  = num;
++	for (uint32_t k = 0; k < 8192; k++) {
++		r.pieces++;
++		r.dwords += cn;
++		bool    linked   = false;
++		int64_t rw_at    = -1;
++		bool    rw_valid = false;
++		for (uint32_t q = 0; q < cn;) {
++			const uint32_t h   = cur[q];
++			const uint32_t len = pkt_len(h);
++			if (q + len > cn) break;
++			if ((h >> 30u) == 3) {
++				const uint32_t op = (h >> 8u) & 0xffu;
++				if (op == 0x59 && len >= 2) {
++					rw_at    = q;
++					rw_valid = (cur[q + 1] >> 31u) != 0;
++					r.rewinds++;
++					if (!rw_valid) r.rewinds_clear++;
++				} else if (op == 0x49) {
++					r.releases++;
++				} else if (op == 0x3c || op == 0x93) {
++					r.waits++;
++				} else if (op == 0x3f && len >= 4 && bc5::ib_chain::is_chain(cur[q + 3])) {
++					const uint64_t a  = (static_cast<uint64_t>(cur[q + 1]) & ~3ull) | (static_cast<uint64_t>(cur[q + 2] & 0xffu) << 32u);
++					const uint32_t tn = cur[q + 3] & 0xfffffu;
++					r.at_piece      = k;
++					r.at_dword      = q;
++					r.piece         = cur;
++					r.piece_n       = cn;
++					r.target        = a;
++					r.target_n      = tn;
++					r.rewind_before = rw_at >= 0 && static_cast<uint32_t>(rw_at) + 2 == q;
++					r.rewind_valid  = r.rewind_before && rw_valid;
++					if (a == 0 || tn == 0) {
++						r.form = 1;
++						return r;
++					}
++					if (!covered_sorted(maps, a, static_cast<uint64_t>(tn) * 4)) {
++						r.form = 2;
++						return r;
++					}
++					cur    = reinterpret_cast<const uint32_t*>(a);
++					cn     = tn;
++					linked = true;
++					break; // the CP leaves the piece at its chain
++				}
++			}
++			q += len;
++		}
++		if (!linked) return r; // a piece with no chain: the end of the buffer
++	}
++	r.form = 3;
++	return r;
++}
++static const char* form_name(int form) {
++	return form == 0 ? "closed" : (form == 1 ? "an open stub" : (form == 2 ? "a link that is not GPU-mapped" : "the walk's bound"));
++}
++static void at_dcb(const uint32_t* ib, uint32_t num) {
++	if (!on() || !g_dev || ib == nullptr || num == 0) return;
++	const std::shared_ptr<const bc5::direct::MappingIndex> maps = g_dev->sorted_mappings();
++	if (!maps) return;
++	const std::lock_guard<std::mutex> lock(g_rw_mutex);
++	const double                      now = timing_now();
++	for (size_t i = 0; i < g_rw_open.size();) { // the ends kept from earlier submits: joined since?
++		const Open o = g_rw_open[i];
++		if (!covered_sorted(*maps, reinterpret_cast<uint64_t>(o.piece), static_cast<uint64_t>(o.piece_n) * 4) || o.at_dword + 4 > o.piece_n ||
++		    sig_of(o.piece, o.at_dword, o.rewind_before) != o.sig || (o.piece[o.at_dword] >> 30u) != 3 || ((o.piece[o.at_dword] >> 8u) & 0xffu) != 0x3f) {
++			g_rw_reused++; // unmapped, or the stub's memory holds other words now
++			g_rw_open.erase(g_rw_open.begin() + static_cast<long>(i));
++			continue;
++		}
++		const uint32_t* p  = o.piece + o.at_dword;
++		const uint64_t  a  = (static_cast<uint64_t>(p[1]) & ~3ull) | (static_cast<uint64_t>(p[2] & 0xffu) << 32u);
++		const uint32_t  tn = p[3] & 0xfffffu;
++		if (a == 0 || tn == 0) { // still open
++			i++;
++			continue;
++		}
++		const bool valid  = o.rewind_before && o.at_dword >= 1 && (o.piece[o.at_dword - 1] >> 31u) != 0;
++		const bool mapped = covered_sorted(*maps, a, static_cast<uint64_t>(tn) * 4);
++		End        b;
++		if (mapped) b = walk(reinterpret_cast<const uint32_t*>(a), tn, *maps);
++		const uint64_t c = ++g_rw_late;
++		if (c <= 64 || (c & (c - 1)) == 0) {
++			std::fprintf(stderr,
++			             "[bc5] exp 0454 (tag rw454): the open end of dcb walk %" PRIu64 " (t %.3f s, piece %u, link packet at 0x%" PRIx64 ") was joined by the title after its submit, seen %.1f ms later: REWIND %s, "
++			             "link to 0x%" PRIx64 " of %u dwords (%s); behind it now: %u pieces, %u dwords, %u RELEASE_MEM, %u memory waits, %u REWINDs (%u with VALID clear), the end is %s. "
++			             "The GPU job of that submit was built without them; %" PRIu64 " such late joins so far\n",
++			             o.walk, o.t, o.at_piece, reinterpret_cast<uint64_t>(p), (now - o.t) * 1000.0, !o.rewind_before ? "none in front" : (valid ? "VALID set" : "VALID still clear"), a, tn,
++			             mapped ? "GPU-mapped" : "not GPU-mapped", b.pieces, b.dwords, b.releases, b.waits, b.rewinds, b.rewinds_clear, mapped ? form_name(b.form) : "not walked", c);
++		}
++		g_rw_open.erase(g_rw_open.begin() + static_cast<long>(i));
++	}
++	const End      e = walk(ib, num, *maps);
++	const uint64_t w = ++g_rw_walked;
++	const bool     own_clear = e.form == 1 && e.rewind_before && !e.rewind_valid;
++	g_rw_clear_passed += e.rewinds_clear - (own_clear ? 1u : 0u); // a REWIND with VALID clear whose link is already written
++	if (e.form == 0) g_rw_closed++;
++	if (e.form == 2) g_rw_unmapped++;
++	if (e.form == 3) g_rw_bound++;
++	if (e.form == 1) {
++		g_rw_opened++;
++		if (g_rw_open.size() >= 64) {
++			g_rw_aged++; // the oldest kept end was never joined while it was kept
++			g_rw_open.erase(g_rw_open.begin());
++		}
++		Open o;
++		o.walk          = w;
++		o.t             = now;
++		o.piece         = e.piece;
++		o.piece_n       = e.piece_n;
++		o.at_dword      = e.at_dword;
++		o.at_piece      = e.at_piece;
++		o.rewind_before = e.rewind_before;
++		o.sig           = sig_of(e.piece, e.at_dword, e.rewind_before);
++		g_rw_open.push_back(o);
++	}
++	if (e.form != 0) {
++		const uint64_t c = g_rw_opened + g_rw_unmapped + g_rw_bound;
++		if (c <= 64 || (c & (c - 1)) == 0) {
++			std::fprintf(stderr,
++			             "[bc5] exp 0454 (tag rw454): dcb walk %" PRIu64 " (t %.3f s, root %u dwords at %p): the chain ends at %s: piece %u (0 is the root; %u dwords at %p), link packet at +%u to 0x%" PRIx64
++			             " of %u dwords, REWIND %s; walked to there: %u pieces, %u dwords, %u RELEASE_MEM, %u memory waits, %u REWINDs (%u with VALID clear). The GPU job is built from these pieces only; "
++			             "so far %" PRIu64 " walks: %" PRIu64 " closed, %" PRIu64 " open, %" PRIu64 " not mapped, %" PRIu64 " at the bound\n",
++			             w, now, num, static_cast<const void*>(ib), form_name(e.form), e.at_piece, e.piece_n, static_cast<const void*>(e.piece), e.at_dword, e.target, e.target_n,
++			             !e.rewind_before ? "none in front" : (e.rewind_valid ? "VALID set" : "VALID clear"), e.pieces, e.dwords, e.releases, e.waits, e.rewinds, e.rewinds_clear, w, g_rw_closed, g_rw_opened,
++			             g_rw_unmapped, g_rw_bound);
++		}
++	}
++	if (w == 1 || (w >= 1024 && (w & (w - 1)) == 0)) {
++		std::fprintf(stderr,
++		             "[bc5] exp 0454 (tag rw454): %" PRIu64 " dcb submits walked: %" PRIu64 " closed, %" PRIu64 " ended at an open stub, %" PRIu64 " at a link that is not mapped, %" PRIu64 " at the bound; open ends joined later %" PRIu64
++		             ", stub memory reused or unmapped %" PRIu64 ", aged out %" PRIu64 ", kept now %zu; REWINDs with VALID clear and a written link %" PRIu64 "\n",
++		             w, g_rw_closed, g_rw_opened, g_rw_unmapped, g_rw_bound, g_rw_late, g_rw_reused, g_rw_aged, g_rw_open.size(), g_rw_clear_passed);
++	}
++}
++} // namespace rw454
++#endif
+ static void submit(const uint32_t* ib, uint32_t num_dwords, const char* kind) {
+ 	const EfAtEnd ef_end; // exp 0439 (tag ef439): the flips whose marker this submit carried
+ 	mem_line_start(); // experiment 0401 series e3
+@@ -17122,6 +17318,7 @@
+ 	const ChainInSubmit in_submit(chain_cross()); // ADR 0010 section B
+ #ifndef BC5_LEAN
+ 	if (std::strcmp(kind, "dcb") == 0) wl_note(-1, ib, num_dwords); // exp 0439 (tag wl439)
++	if (std::strcmp(kind, "dcb") == 0) rw454::at_dcb(ib, num_dwords); // exp 0454 (tag rw454): a catcher, it changes nothing
+ #endif
+ 	if (std::strcmp(kind, "dcb") == 0) ef_scan(ib, num_dwords); // exp 0439 (tag ef439)
+ 	piece_check(ib, num_dwords, kind);

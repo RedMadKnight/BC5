@@ -1,0 +1,758 @@
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -35,6 +35,9 @@
+ #include "common/common.h"
+ #include "common/logging/log.h"
+ #include "graphics/presentation/videoOut.h"
++namespace Libs::VideoOut {
++void Bc5VideoOutWaitFlipRoom(); // exp 0451 (tag fr451): defined in videoOut.cpp (mkvo451b.py)
++} // namespace Libs::VideoOut
+ #include "kernel/eventQueue.h"
+ #include "kernel/fileSystem.h"
+ #include "kernel/memory.h"
+@@ -16684,6 +16687,10 @@
+ 	int64_t  a = 0;
+ 	uint64_t t_call = 0;
+ 	bool     matched = false, before = false;
++#ifndef BC5_LEAN
++	uint64_t lv = 0;  // exp 0451 (tag nm451): the label's value at the call
++	int      pc = 0;  // exp 0451 (tag nm451): the buffer's pending count at the call (this one included)
++#endif
+ };
+ static std::mutex          g_ef_mu;
+ static std::deque<EfReq>   g_ef_reqs;      // open requests in call order (under g_ef_mu)
+@@ -16723,6 +16730,21 @@
+ 		g_ef_none++;
+ 		if (g_ef_none <= 16) journal("ef439: no marker for the EOP flip of buffer %d within 1 s: completed as before the switch (%" PRIu64 " such; the detection fallback)\n", r.i, g_ef_none);
+ #endif
++#ifndef BC5_LEAN // exp 0451 (tag nm451): the catcher's line for a flip with no marker
++		{
++			static const bool nm = [] {
++				const char* e = std::getenv("BC5_0451_NM_CATCH");
++				return e != nullptr && e[0] == '1' && e[1] == 0;
++			}();
++			static uint64_t n_nm = 0;
++			if (nm) {
++				const uint64_t k = ++n_nm;
++				if (k <= 64 || (k & (k - 1)) == 0)
++					std::fprintf(stderr, "[bc5] exp 0451 (tag nm451): no marker #%" PRIu64 ": buffer %d, label 0x%" PRIx64 ", value at the call 0x%" PRIx64 ", now 0x%" PRIx64 ", pending at the call %d, %.0f ms after the call, flip arg 0x%" PRIx64 "\n",
++					             k, r.i, reinterpret_cast<uint64_t>(&g_labels[r.i]), r.lv, g_labels[r.i], r.pc, static_cast<double>(SoftCp::now_ns() - r.t_call) / 1e6, static_cast<uint64_t>(r.a));
++			}
++		}
++#endif
+ 		t_ef_due.push_back(r);
+ 		g_ef_reqs.pop_front();
+ 		ef_take_front();
+@@ -17012,9 +17034,48 @@
+ 	~EfAtEnd() { ef_run_due(); }
+ };
+ // the title's EOP flip with the switch on: true = registered (the caller returns 0)
++static void ef_run_due(); // exp 0451 (tag fg451): defined above or below
+ static bool ef_request(int h, int i, int m, int64_t a, void (*complete)(int, int, int, int64_t)) {
+ 	if (!ef_on() || t_ef_completing || i < 0 || i >= 64) return false;
+ 	g_ef_complete = complete;
++	{ // exp 0451 (tag fg451): BC5_0451_FLIP_GATE, the call waits while the flips in flight fill the flip queue's depth
++		static const bool gate = [] {
++			const char* e = std::getenv("BC5_0451_FLIP_GATE");
++			const bool  b = !(e != nullptr && e[0] == '0' && e[1] == 0);
++			std::fprintf(stderr, "[bc5] exp 0451 (tag fg451): BC5_0451_FLIP_GATE=%d (%s)\n", b ? 1 : 0,
++			             b ? "an EOP flip call waits while 16 flips are in flight (VideoOut's queue depth)" : "off: no gate");
++			return b;
++		}();
++		constexpr int kDepth = 16; // KytyPlus videoOut.cpp:61 VIDEO_OUT_FLIP_QUEUE_CAPACITY (f266548); TODO(verify) the PS5's
++		auto in_flight = [] {
++			int s = 0;
++			for (int b = 0; b < 64; b++) s += std::max(0, g_flip_pending[b].load());
++			return s;
++		};
++		if (gate && in_flight() >= kDepth) {
++			const uint64_t t0 = SoftCp::now_ns();
++			while (in_flight() >= kDepth && !g_pl_exit.load()) {
++				ec451_claim();
++				{
++					std::lock_guard lk(g_ef_mu);
++					ef_take_front();
++					ef_timeouts();
++				}
++				ef_run_due();
++				std::this_thread::sleep_for(std::chrono::microseconds(200));
++			}
++#ifndef BC5_LEAN // exp 0451 (tag fg451): a diagnostic line
++			static std::atomic<uint64_t> n_g {0}, worst {0};
++			const uint64_t               ns = SoftCp::now_ns() - t0;
++			uint64_t                     w  = worst.load();
++			while (ns > w && !worst.compare_exchange_weak(w, ns)) {}
++			const uint64_t k = ++n_g;
++			if ((k & (k - 1)) == 0)
++				std::fprintf(stderr, "[bc5] exp 0451 (tag fg451): %" PRIu64 " EOP flip calls waited at the gate (this one %.1f ms, the longest %.1f ms, buffer %d)\n", k,
++				             static_cast<double>(ns) / 1e6, static_cast<double>(worst.load()) / 1e6, i);
++#endif
++		}
++	}
+ 	g_flip_pending[i]++; // experiment 0069: the buffer's flip is pending from the call, as today
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 	fl439_note('F', i, g_flip_pending[i].load(), false, 0.0f, false, false); // exp 0439 (tag fl439)
+@@ -17025,6 +17086,16 @@
+ 		r.h = h, r.i = i, r.m = m, r.a = a, r.t_call = SoftCp::now_ns();
+ #ifndef BC5_LEAN
+ 		g_ef_n++;
++		r.lv = g_labels[i], r.pc = g_flip_pending[i].load(); // exp 0451 (tag nm451)
++		{
++			static const bool nm = [] {
++				const char* e = std::getenv("BC5_0451_NM_CATCH");
++				return e != nullptr && e[0] == '1' && e[1] == 0;
++			}();
++			if (nm && g_ef_n <= 64)
++				std::fprintf(stderr, "[bc5] exp 0451 (tag nm451): call #%" PRIu64 ": buffer %d, label 0x%" PRIx64 " reads 0x%" PRIx64 ", pending %d, early markers %d, open requests %zu, flip arg 0x%" PRIx64 "\n",
++				             g_ef_n, i, reinterpret_cast<uint64_t>(&g_labels[i]), r.lv, r.pc, g_ef_early[i], g_ef_reqs.size(), static_cast<uint64_t>(a));
++		}
+ #endif
+ 		if (g_ef_early[i] > 0) { // its marker was submitted before the call: the flip as today
+ 			g_ef_early[i]--;
+@@ -26120,19 +26191,35 @@
+ 			bc5_tl439(4, static_cast<unsigned long long>(index)); // exp 0439 (tag tl108)
+ #endif
+ 			Bc5Gc::Direct::cs448_catch_up(); // exp 0448 (tag cs448b): the compute jobs the GPU has finished are processed first
+-			Bc5Gc::Direct::t_fm448_mark = fm448b_seq != 0 ? Bc5Gc::Direct::fm448b_get(fm448b_seq) : -2; // exp 0448 (tag fm448b)
+-			const int vo_rc = VideoOut::VideoOutSubmitFlip(handle, index, flip_mode, flip_arg);
+-			Bc5Gc::Direct::t_fm448_mark = -2;
+-#ifndef BC5_LEAN
+-			if (vo_rc != 0) { // exp 0439 (tag vo439): the deferred flip refused by VideoOut (its result was ignored)
+-				static std::atomic<uint64_t> n_ref {0};
+-				const uint64_t               k = ++n_ref;
+-				if (k <= 8 || (k & 0x3ffu) == 0) Bc5Gc::Direct::journal("vo439: a deferred flip refused by VideoOut: rc 0x%x, buffer %d (%" PRIu64 " so far)\n", static_cast<unsigned>(vo_rc), index, k);
+-			}
++			const int fm_mark = fm448b_seq != 0 ? Bc5Gc::Direct::fm448b_get(fm448b_seq) : -2; // exp 0448 (tag fm448b); tag fr451: taken here
++			static const bool room = [] { // exp 0451 (tag fr451 v2): BC5_0451_FLIP_ROOM, on unless "0"
++				const char* e = std::getenv("BC5_0451_FLIP_ROOM");
++				const bool  b = !(e != nullptr && e[0] == '0' && e[1] == 0);
++				std::fprintf(stderr, "[bc5] exp 0451 (tag fr451): BC5_0451_FLIP_ROOM=%d (%s)\n", b ? 1 : 0,
++				             b ? "bc5-flipdone submits the deferred flips in order and waits for room in the flip queue" : "off: a deferred flip refused with a full queue is dropped");
++				return b;
++			}();
++			const bool by_flipdone = room && index >= 0 && index < 64; // tag fr451: bc5-flipdone submits it
++			if (!by_flipdone) {
++				Bc5Gc::Direct::t_fm448_mark = fm_mark;
++				const int vo_rc = VideoOut::VideoOutSubmitFlip(handle, index, flip_mode, flip_arg);
++				Bc5Gc::Direct::t_fm448_mark = -2;
++#ifndef BC5_LEAN
++				if (vo_rc != 0) { // exp 0439 (tag vo439): the deferred flip refused by VideoOut (its result was ignored)
++					static std::atomic<uint64_t> n_ref {0};
++					const uint64_t               k = ++n_ref;
++					if (k <= 8 || (k & 0x3ffu) == 0) Bc5Gc::Direct::journal("vo439: a deferred flip refused by VideoOut: rc 0x%x, buffer %d (%" PRIu64 " so far)\n", static_cast<unsigned>(vo_rc), index, k);
++				}
+ #else
+-			(void)vo_rc;
++				(void)vo_rc;
+ #endif
++			}
+ 			if (index >= 0 && index < 64) {
++				struct FlipItem { // exp 0451 (tag fr451): the flip, submitted by bc5-flipdone when post is set
++					int     h = 0, i = 0, m = 0, mark = -2;
++					int64_t a = 0;
++					bool    post = false;
++				};
+ 				// Experiment 0069: the flip only queues the request; the buffer is read by the
+ 				// presentation thread later, at the display's refresh. Experiment 0070: the label is
+ 				// cleared (and the next frame may render into the buffer) once the flip has been
+@@ -26143,19 +26230,49 @@
+ 				// shown instead gave 30 fps in the later level, run 303.)
+ 				static std::mutex                           m;
+ 				static std::condition_variable              cv;
+-				static std::deque<std::pair<int, int>>      q;
++				static std::deque<FlipItem>                 q;
+ 				static std::once_flag                       started;
+ 				std::call_once(started, [] {
+ 					std::thread([] {
+ 						pthread_setname_np(pthread_self(), "bc5-flipdone");
+ 						for (;;) {
+-							std::pair<int, int> it;
++							FlipItem f;
+ 							{
+ 								std::unique_lock lk(m);
+ 								cv.wait(lk, [] { return !q.empty(); });
+-								it = q.front();
++								f = q.front();
+ 								q.pop_front();
+ 							}
++							const std::pair<int, int> it {f.h, f.i};
++							if (f.post) { // exp 0451 (tag fr451 v2): the deferred flip, submitted here in order; a full queue is waited for
++								Bc5Gc::Direct::t_fm448_mark = f.mark;
++								int            vo_rc = VideoOut::VideoOutSubmitFlip(f.h, f.i, f.m, f.a);
++								const uint64_t t0    = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
++								bool           waited = false;
++								while (vo_rc == VideoOut::VIDEO_OUT_ERROR_FLIP_QUEUE_FULL && !Bc5Gc::Direct::g_pl_exit.load()) {
++									waited = true;
++									VideoOut::Bc5VideoOutWaitFlipRoom();
++									vo_rc = VideoOut::VideoOutSubmitFlip(f.h, f.i, f.m, f.a);
++								}
++								Bc5Gc::Direct::t_fm448_mark = -2;
++#ifndef BC5_LEAN // exp 0451 (tag fr451): diagnostic lines
++								static uint64_t n_wait = 0, n_ref = 0, worst = 0;
++								if (waited) {
++									const uint64_t ns = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) - t0;
++									worst             = std::max(worst, ns);
++									const uint64_t k  = ++n_wait;
++									if ((k & (k - 1)) == 0)
++										std::fprintf(stderr, "[bc5] exp 0451 (tag fr451): %" PRIu64 " deferred flips waited for room in the flip queue (this one %.1f ms, the longest %.1f ms)\n", k,
++										             static_cast<double>(ns) / 1e6, static_cast<double>(worst) / 1e6);
++								}
++								if (vo_rc != 0) {
++									const uint64_t k = ++n_ref;
++									if ((k & (k - 1)) == 0) std::fprintf(stderr, "[bc5] exp 0451 (tag fr451): %" PRIu64 " deferred flips refused by VideoOut (this one rc 0x%x, buffer %d)\n", k, static_cast<unsigned>(vo_rc), f.i);
++								}
++#else
++								(void)t0, (void)waited;
++#endif
++							}
+ 							VideoOut::Bc5VideoOutWaitFlipCopied(it.first, it.second);
+ #ifndef BC5_LEAN // exp 0448 (tag ln448): a diagnostic, not in lean
+ 							Bc5Gc::Direct::fo439_copied(it.second); // exp 0439 (tag fo439)
+@@ -26173,7 +26290,9 @@
+ 				});
+ 				{
+ 					std::lock_guard lk(m);
+-					q.emplace_back(handle, index);
++					FlipItem f;
++					f.h = handle, f.i = index, f.m = flip_mode, f.a = flip_arg, f.mark = fm_mark, f.post = by_flipdone;
++					q.push_back(f);
+ 				}
+ 				cv.notify_one();
+ 			}
+diff --git a/src/libs/libAmpr.cpp b/src/libs/libAmpr.cpp
+--- a/src/libs/libAmpr.cpp
++++ b/src/libs/libAmpr.cpp
+@@ -2259,6 +2259,9 @@
+ 	std::vector<int32_t>              ra_rc;
+ 	uint64_t                          ls_t0    = bc5::load_stat::begin(); // experiment 0415 (ls415): queued at
+ 	bool                              ls_taken = false;
++#ifndef BC5_LEAN
++	bool                              ao454_amm = false; // exp 0454 (tag ao454): an AMM-only buffer parked with the switch off
++#endif
+ };
+ 
+ static std::recursive_mutex        g_apr_queue_mutex;
+@@ -2268,7 +2271,10 @@
+ // low-priority stream held the title's high-priority reads, and the GPU waits on their completion
+ // writes timed out.
+ constexpr size_t                                   APR_PRIORITIES = 8;
+-static std::array<std::deque<ParkedAprBuffer>, APR_PRIORITIES> g_apr_parked;
++// exp 0454 (tag ao454): one more queue, the AMM engine's own (AmmOrder below). No APR priority maps to it.
++constexpr size_t                                   APR_QUEUES     = APR_PRIORITIES + 1;
++constexpr size_t                                   APR_AMM_QUEUE  = APR_PRIORITIES;
++static std::array<std::deque<ParkedAprBuffer>, APR_QUEUES> g_apr_parked;
+ static size_t AprQueueIndex(uint32_t priority) {
+ 	return priority < APR_PRIORITIES ? priority : APR_PRIORITIES - 1;
+ }
+@@ -2374,12 +2380,51 @@
+ 
+ // BC5 (experiment 0035): runs a submission's commands in record order from *next. Returns false
+ // when a WaitOnAddress is not met yet (*next then names it), true when the buffer is done.
++#ifndef BC5_LEAN // exp 0451 (tag ar451): see mkap451.py
++static bool Ar451On() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0451_AR_CATCH");
++		const bool  b = e != nullptr && e[0] == '1' && e[1] == 0;
++		if (b) std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): BC5_0451_AR_CATCH=1 (an APR buffer that stops before its end is logged)\n");
++		return b;
++	}();
++	return v;
++}
++// The three arguments are the failing command's own (what names them): a read's file id, offset and size; an event's
++// queue handle and id; a write's address and value; an AMM command's kind, va and size. A parallel run of reads
++// fails somewhere in [pos, its end): pos is where the run starts.
++template <class Ordered>
++static void Ar451Stop(uint64_t cb, const Ordered& ordered, size_t pos, size_t write_kind_count, const char* what, uint64_t a0, uint64_t a1, uint64_t a2, int result,
++                      const char* path) {
++	static std::atomic<uint64_t> n {0};
++	const uint64_t               k = ++n;
++	if (k > 32 && (k & (k - 1)) != 0) return;
++	std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR buffer 0x%016" PRIx64 " stopped at command %zu of %zu (%s): args 0x%" PRIx64 " 0x%" PRIx64 " 0x%" PRIx64
++	             " -> 0x%08x; %zu commands after it not run, %zu of them address writes; path %s (stop #%" PRIu64 ")\n",
++	             cb, pos, ordered.size(), what, a0, a1, a2, static_cast<unsigned>(result), ordered.size() - pos - 1, write_kind_count, path != nullptr ? path : "-", k);
++}
++#define AR451_STOP(w_, f_, o_, s_, r_, p_)                                                                                         \
++	do {                                                                                                                              \
++		if (Ar451On()) { /* the review of 2026-12-05: nothing is counted with the catcher off */                                 \
++			size_t ar451_w = 0;                                                                                                       \
++			for (size_t q = pos + 1; q < ordered.size(); q++)                                                                         \
++				if (ordered[q].kind == CommandKind::WriteAddress) ar451_w++;                                                          \
++			Ar451Stop(command_buffer, ordered, pos, ar451_w, w_, static_cast<uint64_t>(f_), static_cast<uint64_t>(o_),               \
++			          static_cast<uint64_t>(s_), r_, p_);                                                                             \
++		}                                                                                                                             \
++	} while (0)
++#else
++#define AR451_STOP(w_, f_, o_, s_, r_, p_) \
++	do {                                                \
++	} while (0)
++#endif
+ static bool RunOrderedAprCommands(uint64_t command_buffer, const CommandBufferState& state,
+                                   const std::vector<OrderedCommand>& ordered, size_t* next,
+                                   int32_t* execution_result, uint32_t* error_offset,
+                                   const std::vector<std::vector<uint8_t>>* ra_data = nullptr,
+                                   const std::vector<int32_t>*              ra_rc   = nullptr) {
+ 	(void)command_buffer;
++	// exp 0451 (tag ar451): AR451_STOP below logs where a buffer stops
+ 	// BC5 (experiment 0203): with ra_data (KYTY_BC5_APR_READAHEAD) the file ranges were read into host memory
+ 	// ahead of time; each read copies its data into the guest here, at its turn, instead of reading the file.
+ 	const bool prefetched = ra_data != nullptr && ra_rc != nullptr && ra_data->size() == state.read_file_commands.size() &&
+@@ -2408,6 +2453,7 @@
+ 				// n threads; the commands after the run (events, address writes) still follow it.
+ 				if (const size_t run_end = AprParallelReadRun(state, ordered, pos); !prefetched && run_end > pos + 1) {
+ 					if (!RunAprReadsInParallel(state, ordered, pos, run_end, execution_result, error_offset)) {
++						AR451_STOP("a parallel run of reads from here; args: none", 0, 0, 0, *execution_result, nullptr);
+ 						*next = ordered.size();
+ 						return true;
+ 					}
+@@ -2417,6 +2463,7 @@
+ 				const auto& command = state.read_file_commands[entry.index];
+ 				std::string host_path;
+ 				if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
++					AR451_STOP("unknown file id; args: file, offset, size", command.file_id, command.file_offset, command.size, LibKernel::KERNEL_ERROR_ENOENT, nullptr);
+ 					LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n",
+ 					     command.file_id);
+ 					*execution_result = LibKernel::KERNEL_ERROR_ENOENT;
+@@ -2462,6 +2509,7 @@
+ 					             static_cast<unsigned>(result), bytes_read, bytes_read >= 8 ? *reinterpret_cast<const uint64_t*>(command.destination) : 0);
+ 				}
+ 				if (result != OK) {
++					AR451_STOP("read failed; args: file, offset, size", command.file_id, command.file_offset, command.size, result, host_path.c_str());
+ 					LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32
+ 					     ", path=%s\n",
+ 					     command.file_id, static_cast<uint32_t>(result), host_path.c_str());
+@@ -2481,6 +2529,7 @@
+ 					           command.eq, command.id, command.data, static_cast<unsigned>(result));
+ 				}
+ 				if (result != OK) {
++					AR451_STOP("event failed; args: queue, id, 0", command.eq, static_cast<uint64_t>(command.id), 0, result, nullptr);
+ 					LOGF("\tAPR submit event failed: eq=0x%016" PRIx64 ", id=%" PRId32
+ 					     ", result=0x%08" PRIx32 "\n",
+ 					     command.eq, command.id, static_cast<uint32_t>(result));
+@@ -2498,6 +2547,7 @@
+ 					           command.address, command.value, written ? "ok" : "FAILED");
+ 				}
+ 				if (!written) {
++					AR451_STOP("write-address failed; args: address, value, 0", command.address, command.value, 0, LibKernel::KERNEL_ERROR_EFAULT, nullptr);
+ 					LOGF("\tAMPR submit write-address failed: address=0x%016" PRIx64
+ 					     " value=0x%016" PRIx64 "\n",
+ 					     command.address, command.value);
+@@ -2546,6 +2596,7 @@
+ 				}
+ 				if (result != OK) {
+ 					bc5_mem_firstfail_note("AMM command failed and its buffer stops (args: kind, va, size, 0)", result, static_cast<uint64_t>(command.kind), command.va, command.size, 0); // exp 0412 (tag ff412)
++					AR451_STOP("AMM command failed; args: kind, va, size", static_cast<uint32_t>(command.kind), command.va, command.size, result, nullptr);
+ 					LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64
+ 					     " dmem=0x%016" PRIx64 " size=0x%016" PRIx64 " type=%" PRId32
+ 					     " prot=0x%08" PRIx32 " result=0x%08" PRIx32 "\n",
+@@ -2602,14 +2653,90 @@
+ 	}
+ }
+ 
++// exp 0451 (tag ow451): BC5_0451_APR_ONE_OWNER, on unless "0" (std::getenv: lean too). See mkap451.py.
++static bool AprOneOwner() {
++	static const bool b = [] {
++		const char* e = std::getenv("BC5_0451_APR_ONE_OWNER");
++		const bool  v = !(e != nullptr && e[0] == '0' && e[1] == 0);
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0451 (tag ow451): BC5_0451_APR_ONE_OWNER=%d (%s)\n", v ? 1 : 0,
++		             v ? "one owner per APR queue: a waiting AMM-only buffer goes to its queue's worker, and no pump runs a worker's queue" : "off: bc5-apr-wait pumps the queues beside the workers");
++#endif
++		return v;
++	}();
++	return b;
++}
++static std::array<std::atomic<bool>, APR_QUEUES> g_apr_worker_live {}; // exp 0451 (tag ow451): set as a queue's worker starts
++
++// exp 0454 (tag ao454): BC5_0454_AMM_ORDER, on unless "0" (std::getenv: lean too). AMM buffers keep their submit
++// order: an AMM-only buffer runs on its submitter only while no earlier AMM buffer is pending; one that stops at a
++// wait, and every AMM buffer submitted while it waits, goes to the AMM queue, which its own worker runs in order.
++// Before, the later buffers ran at once and overtook the waiting one (an unmap + MapAsPrt landed after the
++// AllocatePaForPrt that was submitted after it, and the next read into the range faulted). After AnyPS5 fbb4d3771d
++// and KytyPS5 4644c529 (both GPL-2.0, read only): the AMM engine has its own queue, in submit order.
++static bool AmmOrder() {
++	static const bool b = [] {
++		const char* e = std::getenv("BC5_0454_AMM_ORDER");
++		const bool  v = !(e != nullptr && e[0] == '0' && e[1] == 0);
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): BC5_0454_AMM_ORDER=%d (%s)\n", v ? 1 : 0,
++		             v ? "AMM buffers keep their submit order: one behind a waiting AMM buffer goes to the AMM queue (queue 8)"
++		               : "off: an AMM-only buffer runs at once on its submitter, also past an earlier one that waits");
++#endif
++		return v;
++	}();
++	return b;
++}
++#ifndef BC5_LEAN // exp 0454 (tag ao454): the proof lines. Called under g_apr_queue_mutex.
++// what: 0 ran in place to its end, 1 stopped at a wait (its rest goes to a worker), 2 behind earlier AMM buffers:
++// queued whole (switch on) or run at once past them (switch off: the overtake).
++static void Ao454Note(int what, uint64_t cb, uint64_t earlier_cb, size_t earlier) {
++	static std::array<uint64_t, 3> n {};
++	const uint64_t                 k = ++n[what];
++	if (what == 0 || (k > 16 && (k & (k - 1)) != 0)) return;
++	if (what == 1) {
++		std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): AMM buffer 0x%016" PRIx64 " stopped at a wait on its submitter; AMM buffers so far: %" PRIu64
++		             " run in place, %" PRIu64 " stopped at a wait, %" PRIu64 " behind an earlier one\n", cb, n[0], n[1], n[2]);
++		return;
++	}
++	std::fprintf(stderr, "[bc5] exp 0454 (tag ao454): AMM buffer 0x%016" PRIx64 " was submitted with %zu earlier AMM buffer(s) pending (first 0x%016" PRIx64
++	             "): %s; AMM buffers so far: %" PRIu64 " run in place, %" PRIu64 " stopped at a wait, %" PRIu64 " behind an earlier one\n",
++	             cb, earlier, earlier_cb, AmmOrder() ? "queued behind them (it would have overtaken them)" : "it runs at once and OVERTAKES them (switch off)",
++	             n[0], n[1], n[2]);
++}
++#define AO454_NOTE(what_, cb_, earlier_cb_, earlier_) Ao454Note(what_, cb_, earlier_cb_, earlier_)
++#else
++#define AO454_NOTE(what_, cb_, earlier_cb_, earlier_) \
++	do {                                             \
++	} while (0)
++#endif
++
+ static void PumpParkedAprBuffersLocked() {
+-	for (auto& queue: g_apr_parked) {
++	for (size_t pq = 0; pq < g_apr_parked.size(); pq++) {
++		auto& queue = g_apr_parked[pq];
++		if ((AprOneOwner() || pq == APR_AMM_QUEUE) && g_apr_worker_live[pq].load()) continue; // exp 0451 (tag ow451): the worker owns it (exp 0454, tag ao454: the AMM queue's always)
+ 		while (!queue.empty()) {
+ 			auto&    front  = queue.front();
+ 			int32_t  result = OK;
+ 			uint32_t offset = 0;
+ 			if (!RunOrderedAprCommands(front.command_buffer, front.state, front.ordered, &front.next, &result,
+ 			                           &offset)) {
++#ifndef BC5_LEAN // exp 0451 (tag ar451): a front the pump holds 2 s
++				if (Ar451On()) {
++					static std::array<uint64_t, APR_QUEUES> cb0s {}; // per queue, under g_apr_queue_mutex
++					static std::array<size_t, APR_QUEUES>   at0s {};
++					static std::array<std::chrono::steady_clock::time_point, APR_QUEUES> t0s {};
++					static std::array<bool, APR_QUEUES>     saids {};
++					auto& cb0 = cb0s[pq]; auto& at0 = at0s[pq]; auto& t0 = t0s[pq]; auto& said = saids[pq];
++					if (cb0 != front.command_buffer || at0 != front.next) {
++						cb0 = front.command_buffer, at0 = front.next, t0 = std::chrono::steady_clock::now(), said = false;
++					} else if (!said && std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(2)) {
++						said = true;
++						std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): the pump (bc5-apr-wait or a submit) holds buffer 0x%016" PRIx64 " at command %zu of %zu for 2 s; %zu buffers in its queue\n",
++						             front.command_buffer, front.next, front.ordered.size(), queue.size());
++					}
++				}
++#endif
+ 				break;
+ 			}
+ 			FinishAprSubmission(front, result, offset);
+@@ -2633,7 +2760,7 @@
+ 	return true; // exp 0448 (tag dc448c): its word was taken out of the environment at start
+ }
+ static std::condition_variable_any                g_apr_queue_cv;
+-static std::array<std::once_flag, APR_PRIORITIES> g_apr_worker_once;
++static std::array<std::once_flag, APR_QUEUES> g_apr_worker_once;
+ 
+ // BC5 (experiment 0203): KYTY_BC5_APR_READAHEAD=<n> (1-16, default 4) gives each priority's queue n reader
+ // threads beside its worker. In the second title's cutscene bursts (80-125 submissions a second) one serial worker
+@@ -2804,7 +2931,8 @@
+ 			// BC5 (experiment 0216): sleep until notified. Every change that can make a buffer pickable notifies
+ 			// under g_apr_queue_mutex: a submit, and the worker's pop_front, which frees read-ahead budget and
+ 			// moves the window. The 5-ms poll it replaces cost the idle readers about 1.6 % of one core (exp 0214).
+-			// The 1-s limit is a safety net: the wait thread's pump (StartAprWaitThread) pops without a notify.
++			// The 1-s limit is a safety net: the wait thread's pump (StartAprWaitThread) pops without a notify. Since
++			// exp 0451 (tag ow451) that thread starts only with BC5_0451_APR_ONE_OWNER=0; the limit stays for that.
+ 			g_apr_queue_cv.wait_for(lock, std::chrono::seconds(1));
+ 			continue;
+ 		}
+@@ -2861,11 +2989,51 @@
+ 			front.ls_taken = true;
+ 			bc5::load_stat::end(bc5::load_stat::kAprQueueWait, front.ls_t0);
+ 		}
++#ifndef BC5_LEAN // exp 0451 (tag ar451): the front this worker runs, to check it after the lock is taken again
++		const ParkedAprBuffer* ar451_front = &front;
++		const uint64_t         ar451_cb    = front.command_buffer;
++#endif
+ 		lock.unlock();
+ 		const bool done = RunOrderedAprCommands(front.command_buffer, front.state, front.ordered, &front.next, &result, &offset,
+ 		                                        prefetched ? &front.ra_data : nullptr, prefetched ? &front.ra_rc : nullptr);
+ 		lock.lock();
++#ifndef BC5_LEAN // exp 0451 (tag ar451)
++		if (Ar451On() && (queue.empty() || &queue.front() != ar451_front || queue.front().command_buffer != ar451_cb)) {
++			static std::atomic<uint64_t> n_moved {0};
++			const uint64_t               k = ++n_moved;
++			if (k <= 32 || (k & (k - 1)) == 0)
++				std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR queue %zu: the front this worker ran (buffer 0x%016" PRIx64 ") was popped by another thread meanwhile (#%" PRIu64 ")\n", qi,
++				             ar451_cb, k);
++		}
++#endif
+ 		if (!done) {
++#ifndef BC5_LEAN // exp 0451 (tag ar451): a front that has waited 2 s
++			if (Ar451On()) {
++				static thread_local uint64_t cb0 = 0;
++				static thread_local size_t   at0 = SIZE_MAX;
++				static thread_local auto     t0  = std::chrono::steady_clock::now();
++				static thread_local bool     said = false;
++				if (cb0 != front.command_buffer || at0 != front.next) {
++					cb0 = front.command_buffer, at0 = front.next, t0 = std::chrono::steady_clock::now(), said = false;
++				} else if (!said && std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(2)) {
++					said = true;
++					uint64_t a = 0, v = 0, now = 0;
++					unsigned op = 0, kind = 99;
++					if (front.next < front.ordered.size()) {
++						const auto& e = front.ordered[front.next];
++						kind          = static_cast<unsigned>(e.kind);
++						if (e.kind == CommandKind::WaitAddress) {
++							const auto& w = front.state.wait_address_commands[e.index];
++							a = w.address, v = w.value, op = static_cast<unsigned>(w.op);
++							if (a != 0 && !AprShared::ReadGuest(a, &now)) now = ~0ull; // the review of 2026-12-05: a checked read
++						}
++					}
++					std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR queue %zu: buffer 0x%016" PRIx64 " has waited 2 s at command %zu of %zu (kind %u; wait addr 0x%016" PRIx64
++					             " value 0x%" PRIx64 " op %u, reads 0x%" PRIx64 "); %zu buffers in the queue\n",
++					             qi, front.command_buffer, front.next, front.ordered.size(), kind, a, v, op, now, queue.size());
++				}
++			}
++#endif
+ 			g_apr_queue_cv.wait_for(lock, std::chrono::microseconds(500));
+ 			continue;
+ 		}
+@@ -2981,6 +3149,7 @@
+ 		queue.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+ 		std::call_once(g_apr_worker_once[qi], [qi] {
++			g_apr_worker_live[qi] = true; // exp 0451 (tag ow451)
+ 			std::thread(AprWorkerThread, qi).detach();
+ 			for (size_t k = 0; k < AprReadahead(); k++) { // BC5 (experiment 0203): KYTY_BC5_APR_READAHEAD
+ 				std::thread(AprReaderThread, qi, k).detach();
+@@ -2989,6 +3158,55 @@
+ 		g_apr_queue_cv.notify_all();
+ 		return OK;
+ 	}
++	if (amm_only && AmmOrder()) { // exp 0454 (tag ao454): the AMM engine's own queue, in submit order
++		auto&      aq           = g_apr_parked[APR_AMM_QUEUE];
++		const auto start_worker = [] {
++			std::call_once(g_apr_worker_once[APR_AMM_QUEUE], [] {
++				g_apr_worker_live[APR_AMM_QUEUE] = true;
++				std::thread(AprWorkerThread, APR_AMM_QUEUE).detach(); // no readers: an AMM-only buffer has no reads
++			});
++			g_apr_queue_cv.notify_all();
++		};
++		if (!aq.empty()) { // an earlier AMM buffer waits, or is queued behind one that does: this one goes behind it
++			AO454_NOTE(2, command_buffer, aq.front().command_buffer, aq.size());
++			aq.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
++			bc5::load_stat::apr_enter();
++			start_worker();
++			return OK;
++		}
++		size_t next = 0;
++		if (!RunOrderedAprCommands(command_buffer, state, ordered, &next, execution_result, error_offset)) {
++			AO454_NOTE(1, command_buffer, 0, 0);
++			aq.push_back({command_buffer, state, ordered, next, submission_id, result_ptr});
++			bc5::load_stat::apr_enter();
++			start_worker();
++			if (AmmTrace()) {
++				AmmTraceStamp(), std::fprintf(stderr, "amm trace: submission 0x%016" PRIx64 " waits at command %zu of %zu (AMM queue)\n", command_buffer, next,
++				             ordered.size());
++			}
++			return OK;
++		}
++		AO454_NOTE(0, command_buffer, 0, 0);
++		if (submission_id != 0) {
++			AprShared::SetSubmissionResult(submission_id, *execution_result, *error_offset);
++		}
++		if (state.bc5_journal) { // BC5 (experiment 0203)
++			AprJournal("finish cb 0x%016" PRIx64 " sub %u = 0x%08x at 0x%x (on the submitting thread)", command_buffer,
++			           submission_id, static_cast<unsigned>(*execution_result), *error_offset);
++		}
++		g_apr_queue_cv.notify_all(); // the maps or writes may satisfy a worker's wait
++		return OK;
++	}
++#ifndef BC5_LEAN // exp 0454 (tag ao454): the control arm (switch off) names each overtake
++	if (amm_only) {
++		size_t   earlier    = 0;
++		uint64_t earlier_cb = 0;
++		for (const auto& b: queue) {
++			if (b.ao454_amm && earlier++ == 0) earlier_cb = b.command_buffer;
++		}
++		if (earlier != 0) AO454_NOTE(2, command_buffer, earlier_cb, earlier);
++	}
++#endif
+ 	if (!amm_only && !queue.empty()) {
+ 		queue.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+@@ -3001,8 +3219,23 @@
+ 	size_t next = 0;
+ 	if (!RunOrderedAprCommands(command_buffer, state, ordered, &next, execution_result, error_offset)) {
+ 		queue.push_back({command_buffer, state, ordered, next, submission_id, result_ptr});
++#ifndef BC5_LEAN
++		queue.back().ao454_amm = amm_only; // exp 0454 (tag ao454)
++		if (amm_only) AO454_NOTE(1, command_buffer, 0, 0);
++#endif
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+-		StartAprWaitThread();
++		if (AprOneOwner() && AprAsync()) { // exp 0451 (tag ow451)
++			std::call_once(g_apr_worker_once[qi], [qi] {
++				g_apr_worker_live[qi] = true;
++				std::thread(AprWorkerThread, qi).detach();
++				for (size_t k = 0; k < AprReadahead(); k++) {
++					std::thread(AprReaderThread, qi, k).detach();
++				}
++			});
++			g_apr_queue_cv.notify_all();
++		} else {
++			StartAprWaitThread();
++		}
+ 		if (AmmTrace()) {
+ 			AmmTraceStamp(), std::fprintf(stderr, "amm trace: submission 0x%016" PRIx64 " waits at command %zu of %zu\n", command_buffer, next,
+ 			             ordered.size());
+@@ -3015,6 +3248,7 @@
+ 		           submission_id, static_cast<unsigned>(*execution_result), *error_offset);
+ 	}
+ 	if (amm_only) {
++		if (next >= ordered.size()) AO454_NOTE(0, command_buffer, 0, 0); // exp 0454 (tag ao454): the control arm's count
+ 		if (AprAsync()) {
+ 			g_apr_queue_cv.notify_all(); // the maps may satisfy a worker's wait
+ 		} else {
+diff --git a/src/graphics/presentation/videoOut.cpp b/src/graphics/presentation/videoOut.cpp
+--- a/src/graphics/presentation/videoOut.cpp
++++ b/src/graphics/presentation/videoOut.cpp
+@@ -213,6 +213,7 @@
+ 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
+ 	void Complete(uint64_t request_id);
+ 	void WaitForSubmitSlot();
++	void Bc5WaitRoom(); // exp 0451 (tag fr451): one wait of at most 2 ms while the queue is full
+ 	bool Flip(uint32_t micros);
+ 	void GetFlipStatus(VideoOutConfig& cfg, VideoOutFlipStatus& out);
+ 	void Wait(VideoOutConfig& cfg, int index);
+@@ -1253,6 +1254,13 @@
+ 	}
+ }
+ 
++void FlipQueue::Bc5WaitRoom() { // exp 0451 (tag fr451)
++	Common::LockGuard lock(m_mutex);
++	if (m_requests.size() + m_cpu_requests.size() >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
++		m_submit_slot_cond_var.WaitFor(&m_mutex, 2000);
++	}
++}
++
+ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
+ 	Common::LockGuard lock(m_mutex);
+ 
+@@ -1786,6 +1794,13 @@
+ 
+ // BC5 (experiment 0070): returns once every queued flip of that buffer has been copied into its
+ // presenter frame; the guest may then render into the buffer again.
++// exp 0451 (tag fr451): see mkvo451b.py
++void Bc5VideoOutWaitFlipRoom() {
++	if (g_video_out_driver != nullptr) {
++		DriverState().GetFlipQueue().Bc5WaitRoom();
++	}
++}
++
+ void Bc5VideoOutWaitFlipCopied(int handle, int index) {
+ 	if (g_video_out_driver != nullptr && IsValidBufferIndex(index) && !IsSpecialBufferIndex(index)) {
+ 		g_video_out_driver->WaitFlipCopied(handle, index);
+diff --git a/src/graphics/presentation/hostMenu.cpp b/src/graphics/presentation/hostMenu.cpp
+--- a/src/graphics/presentation/hostMenu.cpp
++++ b/src/graphics/presentation/hostMenu.cpp
+@@ -63,12 +63,16 @@
+ std::atomic<bool> g_hud_lost {false};  // no MangoHud to talk to: the switch keeps the counter only
+ int               g_hud_fd = -1;       // presenter thread
+ char              g_hud_socket[64] = {}; // empty: the environment was the caller's, MangoHud is not ours to drive
++// exp 0454 (tag hm454): KYTY_BC5_MANGOHUD=0 keeps the title's own frame-rate counter and its overlay pass out as
++// well: the title's saved MangoHud.<id>=on must not turn them on in a run that asked for none.
++bool              g_hud_never = false;
+ 
+ // Before main and before any Vulkan call: the loader and the layer read the environment at
+ // vkCreateInstance.
+ __attribute__((constructor)) void MangoHudEnvironment() {
+ 	const char* sw = std::getenv("KYTY_BC5_MANGOHUD");
+ 	if (sw != nullptr && std::strcmp(sw, "0") == 0) {
++		g_hud_never = true;
+ 		return;
+ 	}
+ 	if (sw != nullptr && std::strcmp(sw, "1") == 0) {
+@@ -651,7 +655,7 @@
+ }
+ 
+ void HostMenuMangoHudSet(bool on) {
+-	g_hud_on.store(on, std::memory_order_release);
++	g_hud_on.store(on && !g_hud_never, std::memory_order_release);
+ }
+ 
+ bool HostMenuMangoHudOn() noexcept {
+diff --git a/src/loader/runtimeLinker.cpp b/src/loader/runtimeLinker.cpp
+--- a/src/loader/runtimeLinker.cpp
++++ b/src/loader/runtimeLinker.cpp
+@@ -1774,6 +1774,56 @@
+ 	return on;
+ }
+ 
++// exp 0451 (tag ts451): BC5_0451_TLS_NOPUSH (on unless "0"), see mkts451l.py. Read once.
++static constexpr uint64_t kTs451Size = 4u * 1024u * 1024u; // the trampoline region after the TLS handler
++static bool Ts451On() {
++	static const bool on = [] {
++		const char* e = std::getenv("BC5_0451_TLS_NOPUSH");
++		const bool  b = e == nullptr || e[0] != '0'; // exp 0454 t4s: on unless "0" (kept at step 6)
++		std::fprintf(stderr, "[bc5] exp 0451 (tag ts451): BC5_0451_TLS_NOPUSH=%d (%s)\n", b ? 1 : 0,
++		             b ? "patched fs:[0] loads jump to a trampoline that steps over the red zone before its call" : "off: a patched load is a call at the guest's rsp");
++		return b;
++	}();
++	return on;
++}
++// Replaces the 9-byte load at `site` with a jump to a new trampoline that calls `fn`. False when off or out of room.
++static bool Ts451Patch(uint8_t* site, uint64_t fn, uint64_t handler_vaddr) {
++	if (!Ts451On()) return false;
++	static uint64_t area = 0, used = 0, count = 0;
++	if (area == 0) area = (handler_vaddr + Jit::SafeCall::GetSize() + 63u) & ~63ull;
++	constexpr uint64_t kOne = 32;
++	if (used + kOne > kTs451Size - 64u) {
++		static bool said = false;
++		if (!said) std::fprintf(stderr, "[bc5] exp 0451 (tag ts451): the trampoline region is full after %llu loads; the rest stay calls\n", static_cast<unsigned long long>(count));
++		said = true;
++		return false;
++	}
++	const auto rel = [](uint64_t from_next, uint64_t to, int32_t* out) {
++		const int64_t d = static_cast<int64_t>(to) - static_cast<int64_t>(from_next);
++		if (d < INT32_MIN || d > INT32_MAX) return false;
++		*out = static_cast<int32_t>(d);
++		return true;
++	};
++	auto*          tr  = reinterpret_cast<uint8_t*>(area + used);
++	const uint64_t trv = area + used;
++	int32_t        r_call = 0, r_back = 0, r_site = 0;
++	if (!rel(trv + 10, fn, &r_call) || !rel(trv + 23, reinterpret_cast<uint64_t>(site) + 9, &r_back) || !rel(reinterpret_cast<uint64_t>(site) + 6, trv, &r_site)) return false;
++	uint32_t p = 0;
++	const uint8_t lea_down[5] = {0x48, 0x8D, 0x64, 0x24, 0x80};                   // lea rsp,[rsp-0x80]
++	const uint8_t lea_up[8]   = {0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00}; // lea rsp,[rsp+0x80]
++	std::memcpy(tr + p, lea_down, 5), p += 5;
++	tr[p++] = 0xE8, std::memcpy(tr + p, &r_call, 4), p += 4; // call fn
++	std::memcpy(tr + p, lea_up, 8), p += 8;
++	tr[p++] = 0xE9, std::memcpy(tr + p, &r_back, 4), p += 4; // jmp back
++	while (p < kOne) tr[p++] = 0xCC;
++	site[0] = 0x48, site[1] = 0xE9, std::memcpy(site + 2, &r_site, 4); // rex.w jmp trampoline
++	site[6] = 0x0F, site[7] = 0x1F, site[8] = 0x00;                    // 3-byte nop
++	used += kOne;
++	count++;
++	if ((count & (count - 1)) == 0) std::fprintf(stderr, "[bc5] exp 0451 (tag ts451): %llu fs:[0] loads now jump to a trampoline\n", static_cast<unsigned long long>(count));
++	return true;
++}
++
+ // KL02 on: KytyPS5 dfec14a src/loader/runtimeLinker.cpp:968-1016, the TLS scan of PatchProgram, with Bc5TlsCall9.
+ static void Bc5TlsPatchTlsLoadsKl02(uint64_t address, uint64_t size, uint64_t handler_vaddr) {
+ 	if (size < Bc5TlsCall9::GetSize()) {
+@@ -1811,9 +1861,11 @@
+ 
+ 			// A raw scan can meet a 0x66 of the instruction before, so the call does not overwrite one; its REX.W keeps a real
+ 			// 0x66 prefix from making it a 16-bit call on AMD (KytyPS5's comment, runtimeLinker.cpp:1007-1009).
+-			auto* code = new (inst_ptr) Bc5TlsCall9;
+-			code->SetFunc(reg == 0 ? handler_vaddr
+-			                       : handler_vaddr + Jit::TlsRegStub::GetOffset(static_cast<uint8_t>(reg)));
++			const uint64_t fn = reg == 0 ? handler_vaddr : handler_vaddr + Jit::TlsRegStub::GetOffset(static_cast<uint8_t>(reg));
++			if (!Ts451Patch(inst_ptr, fn, handler_vaddr)) { // exp 0451 (tag ts451)
++				auto* code = new (inst_ptr) Bc5TlsCall9;
++				code->SetFunc(fn);
++			}
+ 			ptr += prefix_count + Bc5TlsCall9::GetSize() - 1;
+ 		}
+ 	}
+@@ -2951,6 +3003,7 @@
+ 	uint64_t tls_handler_size = is_shared ? 0 : Jit::SafeCall::GetSize();
+ 	EXIT_IF(tls_handler_size > UINT64_MAX - program->base_size_aligned);
+ 	program->mapped_size = program->base_size_aligned + tls_handler_size;
++	if (!is_shared && Ts451On()) program->mapped_size += kTs451Size; // exp 0451 (tag ts451): the trampolines
+ 
+ #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+ 	const bool         use_red_zone_protection  = Config::RedZoneProtectionEnabled();

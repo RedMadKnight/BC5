@@ -1,4 +1,6 @@
 # <KytyPlus base commit> <first 8 hex of md5 of `git diff --no-color <base>` in the patched tree>
+# The shared builds' tree since 2026-12-15 22:50 (bake 0454 t4s, the fourth title's first fixes, patch 0010): the series
+# below through 0010; before it 97c29046 (patch 0009, 15:10).
 # The shared builds' tree since 2026-12-15 15:10 (the exit closes at idle, patch 0009, F950): the series below through
 # 0009; before it 59e8cd47 (patch 0008, the display's resolution, 2026-12-15 10:26).
 # The shared builds' tree since 2026-12-15 10:26 (the display's resolution instead of a fixed 1280x720, patch 0008):
@@ -14,4 +16,4 @@
 # The shared builds' tree since bake 0448a (experiment 0448): the series below, regenerated with the bake folded in;
 # before it 5440a94c. A bake that changes a patch updates this line in the same commit;
 # tools/scripts/kytyplus-tree.sh check fails on any other tree.
-f266548 71e2cb26
+f266548 7739746b

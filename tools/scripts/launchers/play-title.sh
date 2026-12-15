@@ -56,7 +56,7 @@ PLAY_ARGS="$PLAY_ARGS ${BC5_PLAY_ARGS:-}"  # extra emulator arguments for this s
 unset BC5_GC_DUMP_DIR
 [ "${BC5_LEAN:-0}" = 1 ] && unset KYTY_BC5_INPUT_RECORD PLAY_CAPTURE  # lean: no input recorder, no journal
 # A property of mounting a PACKAGE, not of a title: decoded blocks kept between starts (exp 0113, at most 8 GiB).
-[ "$KIND" = pkg ] && export BC5_MOUNT_DISK_CACHE=${BC5_MOUNT_DISK_CACHE:-$HOME/bc5-data/cache/bc5-mount}
+[ "$KIND" = pkg ] && export BC5_MOUNT_DISK_CACHE=${BC5_MOUNT_DISK_CACHE:-$HOME/bc5-data/cache/bc5-mount} && export BC5_MOUNT_DISK_CACHE_FLOOR_MIB=${BC5_MOUNT_DISK_CACHE_FLOOR_MIB:-81920}  # 2026-12-16, the maintainer: the cache leaves 80 GiB free
 # The normal build's diagnostics, the same for every title (none with BC5_LEAN=1):
 #   at a fence timeout, the buffer the GPU ran is dumped and its draws journalled (exp 0160; BC5_NO_TIMEOUT_PROBE=1: off)
 #   PLAY_CAPTURE=1 in the settings file: the direct path's journal with the frame profile, under

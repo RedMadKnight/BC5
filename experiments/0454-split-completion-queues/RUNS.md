@@ -2702,3 +2702,110 @@ submit gate first, and at the flag all gate words are opened.
   moments than the 420-s stop, a SIGKILL exit. 13 runs do not prove the fault gone.
 - Open, seen by the analysis and not examined: two mid-game gfx hangs of 12-09 (thread `bc5-chainwd`) show the same
   0x220 mark with small jobs; whether a submit gate can stay closed in play deserves a look.
+
+## t4s: fourth-title fixes onto the current shared version, one at a time (from 2026-12-15 16:20)
+
+The maintainer's order: add exp 0451's fourth-title fixes to the current version one by one, one check each; each
+fix must be shown to be the cause of the change (not chance), and titles 1-3 run at once on the same binary: a fix
+that breaks them is wrong. Base: shared normal e26ff047 (series through 0009). Each step is a private normal binary
+built from the shared tree plus the step's files; the shared build is rebuilt to e26ff047 after each (checked).
+Runner: the lean session, shortcut settings, MangoHud off, route keys, 400 s.
+
+| Step | Fix (script in exp 0451) | Fourth title, fix on | Control (same binary, fix off) | Titles 1-3 | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| base | none | 30 flips/s, picture with black bands; `double free` abort at 143 s; 6,127 of 8,786 flip calls refused (queue full) | | | |
+| 1 | el451 (mkr451k.py): a set flip label completes the EOP flips up to its request | AMM-unmap exit at 159 s | not run | not run | **rejected**: its own counter line never printed (0 claims); the stall it was written for (flips stop at ~50 s) does not occur on this base |
+| 2 | fr451 v2 + fg451 (mkr451r.py, mkvo451b.py, mkr451t.py): a deferred flip refused with a full queue is not dropped; the flip call waits at a gate | refused 0 of 3,145; 2,048+ calls waited at the gate; access violation at 111 s | refused 5,781 of 6,822; access violation at 76 s | 420 s each, no GPU line, refused 0 | **kept** (cause shown by the on/off pair; lean frame-rate check owed before a bake) |
+| 3 | ts451 (mkts451l.py): a patched fs:[0] load must not write the guest's red zone (`BC5_0451_TLS_NOPUSH=1`) | 65,536+ loads through the trampoline; the same access violation at 131 s | the same access violation at 106 s | 420 s each with the word on, no GPU line | **rejected for this crash**: its path runs and the crash stays |
+
+- **The access violation, analysed offline (2026-12-15 17:50).** The host stack resolves to
+  `AprShared::WriteGuestBytes` in `Ampr::RunOrderedAprCommands`, called from `Ampr::AprWorkerThread`: an APR worker
+  stores through a non-canonical address (reported as "Read [0]"). The register dumps show the queue element and its
+  command storage already freed (glibc's tcache next pointer and key in their first two words): `bc5-apr-wait`'s pump
+  popped and freed the front the worker was running. The old race of F295, F808 and F956; its fix (ow451) never
+  reached the shared tree. The `double free` end of the base run is probably the same race. The "AJM ... MP3" and
+  "recent stubbed import" lines are the handler's standing dump, not the cause.
+
+| Step | Fix (script in exp 0451) | Fourth title, fix on | Control (same binary, fix off) | Titles 1-3 | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 4 | ow451 (mkap451.py, `BC5_0451_APR_ONE_OWNER`, on unless 0): one thread owns each APR queue; libAmpr.cpp b4389ada -> fdba8bf9, the file reviewed as u6 | its line printed; no "popped by another thread" line; ends at 107 s with "AMM virtual-memory unmap is unsupported" | 4 "popped by another thread" lines, then `free(): invalid pointer` at 112 s | 420 s each, no GPU line | **kept** |
+
+
+| Step | Fix | Fourth title, fix on | Control (same binary, fix off) | Titles 1-3 | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 5 | ao454 (new, `t4s/amm-order.diff`, `BC5_0454_AMM_ORDER`, on unless 0): AMM-only buffers keep their submit order in their own queue (index 8); APR buffers untouched | 3 "queued behind" lines; no AMM-unmap exit; ends at 131 s with an access violation in title code | 1 "OVERTAKES" line, then the AMM-unmap exit at 106 s | 420 s each, no GPU line, no ao454 event line | **kept** |
+| 6 | ts451 again (mkts451l.py, `BC5_0451_TLS_NOPUSH=1`), now on steps 2+4+5 | 65,536+ loads through the trampoline; no access violation; the first correct picture (shot at 150 s); gfxhub page faults (ring 24, TCP client) at 173 s, then `comp_1.2.0` timeout, ring reset failed, the watch rebooted the box | not run (see below) | not run | **open**: the control arm and titles 1-3 are owed |
+
+- Step 5's model (an AMM engine of its own, submit order within it) agrees with two open-source emulators read for
+  it: AnyPS5 fbb4d3771d (`Apr.cpp`, two queues) and KytyPS5 4644c529 (`libAmpr.cpp`, `CommandEngine`). Nothing was
+  copied; q451 of exp 0451 was not used (it also moved APR reads to the title thread and dropped the priority queues).
+- The access violation after step 5 is a different one from steps 2-3: rip in the title's own code on two threads,
+  a value kept at [rsp-8], a loop reading text as a pointer. Crash site C1 of exp 0451, which ts451 was written for.
+- **Stopped at 19:20.** After the watch's reboot, and after one more reboot, the monitor gives no EDID (DP-1
+  connected, first mode 640x480) and the boot has "Failed to clear hpd" and "Fence fallback timer" lines: the
+  pre-flight fails, no run until the maintainer has dealt with the monitor.
+- Stack: steps 2, 4, 5 kept (test normal 90914bb9); step 6 built as 0472fd0a.
+
+### t4s, continued (2026-12-15 21:40)
+
+- **The 640x480 after the stop was mostly my doing.** I rebooted at 19:19, before the pinned boot of 19:17 had its
+  health verdict; the pin turned itself off and the next boots ran the stock driver (hpd errors, 640x480). The
+  first boot after the hang (pinned) did read no EDID; the maintainer dealt with the monitor. `bc5-pin enable`, one
+  reboot: ten-ring module, healthy, EDID 128 bytes, 1920x1080, no GPU line. Rule from now on: after a watch reboot
+  wait for the pin's "healthy" flag before any reboot or run.
+- **The fps box in the fourth title's shots** was the emulator's own counter, not MangoHud: the title's saved
+  `MangoHud.<id>=on` turned it (and the overlay pass) on although `KYTY_BC5_MANGOHUD=0` kept the layer out.
+  hm454 (3 lines in `hostMenu.cpp`): with the word at 0 the saved setting no longer turns the counter on. Shot of
+  t4s7 at 150 s: no counter (t4s6's has it).
+
+| Step | Fix | Fourth title, fix on | Control (same binary, fix off) | Titles 1-3 | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| 6 | ts451 (`BC5_0451_TLS_NOPUSH=1`) on steps 2+4+5, binary 8dc6b12e (with hm454) | two starts (t4s6, t4s7): no access violation in title code, correct picture at 150 s, gfxhub page faults at 173 s / 157 s | access violation in title code on two threads at 115 s | 420 s each with the word on, no GPU line | **kept** (the word is still off by default: to be turned on at the bake) |
+
+- **The page fault, analysed offline** (not proven): the compute nodes of several of the title's frames run
+  together (a BVH update over a BVH still being built), and a shader reads junk as addresses. The title joins
+  further pieces to a frame's graphics stream after its submit (each piece ends in a REWIND with VALID clear and an
+  empty chain); the console's CP waits there, BC5 copies the stream at submit, drops REWIND and NOPs the empty chain,
+  so the GPU runs a cut frame (213 of 346 pieces in one record). exp 0451's u20b form; its partial words (ck451,
+  rc451, pk451, `GATE_REWIND`, rs454) never closed it. No fix yet: the faithful one is a continuation (submit the
+  rest when VALID is set, hold later graphics submits behind it) and touches the backend.
+- Next: rw454, a read-only catcher (`t4s/gpu-fault-catcher.diff`, normal build, `BC5_0454_REWIND_CATCH`), one start.
+- `bc5-run.env` carries `BC5_0451_APR_PRIO=1`, a word no code in the shared tree reads.
+- exp 0451's record of kit u1 alone (flips stop at ~50 s, watchdog exit at ~95 s) is not what this base does.
+- Disk: the fourth title's package cache regrew by 4 GB and took the volume to 58 GB during step 2's title runs
+  (under the 60-GB floor); the runner now passes the cache floor word and the queue's pre-flight checks 60 GB.
+- **rw454, one start (t4s8, GPU fault at 144 s):** 143 lines. From the first seconds every second dcb submit ends
+  at an open stub and the title joins it 0.6-34 ms later (2,046 of 2,047 open ends joined by walk 4096); the joined
+  pieces hold RELEASE_MEM packets and memory waits (5 and 1 early, 11 and 8 later) that BC5 never submits. The
+  mechanism holds, also through the loading picture (the analysis had expected none there). Fix not written yet.
+
+### bk454: the kept steps baked into the shared builds (2026-12-15 22:50)
+
+Patch 0010 (`0010-bc5-bake0454-t4s.patch`): steps 2, 4, 5, 6 and hm454; `BC5_0451_TLS_NOPUSH` now on unless 0; the
+catcher rw454 stays out. Shared normal c63370fc, lean f5e56e40, tree 73d93c30 (before: e26ff047, f90228bd, 97c29046;
+copies in `~/bc5-work/shared-backup-20261215b`).
+
+Titles 1-3 on shared lean, 1920x1080, MangoHud frame log, 420 s each, no GPU line in any run. Average fps:
+
+| Run | Title | New words | Free space | 60-380 s | 240-380 s |
+| --- | --- | --- | --- | --- | --- |
+| bk454t1 | 1 | on | 61 GB | 58.4 | 59.9 |
+| bk454t2 | 2 | on | 61 GB | 21.6 | 23.4 |
+| bk454t3 | 3 | on | 61 GB | 22.9 | 23.1 |
+| bk454t2b | 2 | on | 59 GB | 28.5 | 32.7 |
+| bk454t2A1 | 2 | all five off | 69 GB | 34.1 | 34.4 |
+| bk454t2c | 2 | on | 67 GB | 33.9 | 34.5 |
+| bk454t2A2 | 2 | all five off | 66 GB | 32.3 | 32.1 |
+| bk454t2d | 2 | on | 66 GB | 33.2 | 32.8 |
+
+- Morning figures on the build before the bake (s1215 f): 58.6 / 34.8 / 24.6. The second title's two slow runs had
+  collapses in 40-s windows (9-14 fps) with the drive at 59-61 GB free and the package cache at its limit; after
+  10 GB were freed the words on and off give the same (33.9, 33.2 against 34.1, 32.3). Read: no cost from the bake;
+  the slow runs go with the drive's free space (a correlation, the drive itself was not examined). The queue's new
+  60-GB check stopped one run at 59 GB.
+- The package cache's floor was 32 GiB by default (the 61440 word of 12-05 was in no launcher); since 2026-12-16
+  `play-title.sh` sets 81920 (the maintainer's word).
+- The fourth title on shared normal c63370fc (t4bk, no extra word): no access violation, refused flips 0 of 7,716,
+  correct loading picture at 150 s, a second loading picture with black bands at 250 s, then `gfx_0.0.0` and
+  `comp_1.3.0` timeouts with a page fault at 285 s (the open-stub defect above). Base of the day: bands from the
+  start and an abort at 143 s.
