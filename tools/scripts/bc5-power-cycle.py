@@ -57,8 +57,15 @@ def main() -> None:
         return
     if ssh_alive(a.host) and not a.force:
         sys.exit(f"{a.host} answers ssh: not cutting its power (--force only if it is hung with ssh still up)")
+    st = plug.status() or {}
+    if "dps" not in st:
+        sys.exit(f"the plug does not answer, nothing was switched: {st.get('Error')} (is the laptop on the plug's LAN?)")
     print(f"{time.strftime('%H:%M:%S')} power off")
     plug.turn_off()
+    st = plug.status() or {}
+    if st.get("dps", {}).get("1") is not False:
+        plug.turn_on()
+        sys.exit(f"the plug did not confirm that it is off; power-on sent, check the box: {st.get('Error')}")
     time.sleep(a.off_seconds)
     print(f"{time.strftime('%H:%M:%S')} power on")
     plug.turn_on()

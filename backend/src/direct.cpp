@@ -1953,6 +1953,8 @@ struct Piece {
     std::size_t padded = 0; // n rounded up to 8
     int depth = 0;
     std::size_t out_n = 0; // exp 0439 (tag cs439): the size after the piece's state stack grew it (0: n)
+    std::size_t link_n = 0; // exp 0454 (tag rc454d): the size its link names, when the piece ends at an open REWIND (0: n)
+    std::size_t named() const { return link_n != 0 ? link_n : n; }
 };
 
 // INDIRECT_BUFFER / INDIRECT_BUFFER_CNST targets of an IB that lie inside the mapped ranges.
@@ -2023,6 +2025,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
         return r;
     }
     r.ring = ring;
+    const ib_chain::RewindView::Suspend rc454_compute(comp); // exp 0454 (tag rc454d): the REWIND rule is the graphics stream's
     if (async_) {
         int &next = comp ? impl_->next_comp[ring] : impl_->next_gfx;
         impl_->cur = next;
@@ -2052,12 +2055,13 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
     std::vector<ib_chain::FlatSeg> flat_segs;
     if (const int fm = ib_chain::flat_mode(); fm == 2 || (fm == 1 && comp)) {
         const char *why = nullptr;
-        const ib_chain::FlatResult fr = ib_chain::flatten(ib, opt.mapped, flat_local, flat_segs, &why);
+        const ib_chain::FlatResult fr = ib_chain::flatten(ib, opt.mapped, flat_local, flat_segs, &why, &r.stop); // exp 0454 (tag rc454d): stop
         static std::atomic<std::uint64_t> n_flat{0}, n_flat_refused{0};
         if (fr == ib_chain::FlatResult::Flattened) {
             ++n_flat;
             ib = std::span<const std::uint32_t>(flat_local.data(), flat_local.size());
         } else if (fr == ib_chain::FlatResult::Refused) {
+            r.stop = {}; // exp 0454 (tag rc454d): the collect below says it
             ++n_flat_refused; // a refused chain keeps today's layout
         }
     }
@@ -2303,7 +2307,9 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
         for (std::size_t k = 1; k < cr.pieces.size(); ++k) {
             const Piece &last = pieces.back();
             pieces.push_back({cr.pieces[k].src, cr.pieces[k].n, last.off + last.padded, (cr.pieces[k].n + 7) & ~std::size_t{7}, cr.pieces[k].depth});
+            if (cr.pieces[k].link_n != cr.pieces[k].n) pieces.back().link_n = cr.pieces[k].link_n; // exp 0454 (tag rc454d): the job ends in this piece
         }
+        if (cr.stop.open()) r.stop = cr.stop; // exp 0454 (tag rc454d)
         if (cr.chains != 0) ++n_chained;
     }
     for (std::size_t k = 0; !ib_chain::enabled() && k < pieces.size() && pieces.size() < 64; ++k) {
@@ -2343,7 +2349,12 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
             }
     }
     // exp 0439 (tag cs439): counts over the guest's IBs; room for the pieces' restores (PIECE_STATE_STACK)
-    const bool cs_stack = cs439::env().piece_stack && state_stack_ && opt.mapped && !comp;
+    // exp 0454 (tag rc454e): on unless "0", and only for a job with a pop in a piece: every other job stays as it was. The
+    // tracker's context at the root is the full-state prefix the host lays in front of every buffer that draws.
+    bool cs_pop = false;
+    if (cs439::env().piece_stack && state_stack_ && opt.mapped && !comp)
+        for (std::size_t k = 1; k < pieces.size() && !cs_pop; ++k) cs_pop = cs439::pops_in(pieces[k].src, pieces[k].n) != 0;
+    const bool cs_stack = cs_pop;
     if (!comp && cs439::env().count) {
         for (std::size_t k = 0; k < pieces.size(); ++k)
             cs439::count_ib(pieces[k].src, pieces[k].n, k == 0 ? 0 : 1 + std::min(pieces[k].depth, 3));
@@ -2353,7 +2364,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
         for (std::size_t k = 1; k < pieces.size(); ++k) {
             const std::size_t room = cs439::pops_in(pieces[k].src, pieces[k].n) * 2048;
             pieces[k].off = pieces[k - 1].off + pieces[k - 1].padded;
-            pieces[k].padded = (pieces[k].n + room + 7) & ~std::size_t{7};
+            pieces[k].padded = (pieces[k].n + sc439_pb[k].size() + room + 7) & ~std::size_t{7}; // the block: exp 0454 (tag rc454e)
         }
     }
     if (!comp) {
@@ -2539,7 +2550,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
         const std::vector<std::uint32_t> &b = sc439_pb[k];
         if (b.empty()) continue;
         std::uint32_t *d = dst + pieces[k].off;
-        const std::size_t n = pieces[k].n, bn = b.size();
+        const std::size_t n = pieces[k].out_n != 0 ? pieces[k].out_n : pieces[k].n, bn = b.size(); // out_n: exp 0454 (tag rc454e)
         bool chain = false;
         const std::size_t c = bc5::sr439c::last_packet(d, n, chain);
         if (chain) {
@@ -2565,7 +2576,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
     if (ip448 && opt.mapped && pieces.size() > 1) {
         for (std::size_t k = 1; k < pieces.size(); ++k) {
             const Piece &pc = pieces[k];
-            if (pc.out_n != 0 || !sc439_pb[k].empty()) { ip_extra++; continue; }
+            if (pc.out_n != 0 || pc.link_n != 0 || !sc439_pb[k].empty()) { ip_extra++; continue; } // link_n: exp 0454 (tag rc454d), the guest's piece goes on behind the stop
             if (std::memcmp(dst + pc.off, pc.src, pc.n * sizeof(std::uint32_t)) != 0) { ip_changed++; continue; }
             if (!opt.mapped(reinterpret_cast<std::uint64_t>(pc.src), static_cast<std::uint64_t>(pc.n) * 4u)) { ip_unmapped++; continue; }
             inplace[k] = 1;
@@ -2588,7 +2599,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
                         const std::size_t tn = s[i + 3] & 0xfffffu;
                         bool ok = false;
                         for (std::size_t t = 1; t < pieces.size(); ++t)
-                            if (reinterpret_cast<std::uint64_t>(pieces[t].src) == a && pieces[t].n == tn) { ok = inplace[t] != 0; break; }
+                            if (reinterpret_cast<std::uint64_t>(pieces[t].src) == a && pieces[t].named() == tn) { ok = inplace[t] != 0; break; }
                         if (!ok) { inplace[k] = 0; ip_called++; again = true; break; }
                     }
                     i += len;
@@ -2610,7 +2621,8 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
         const Piece &pc = pieces[k];
         if (k == 0 && sv.plain && !sv.any_ib) continue; // the main buffer holds no INDIRECT_BUFFER, and no pass adds one
         std::uint32_t *d = k == 0 && main_direct ? main_out.data() : dst + pc.off;
-        const std::size_t pc_n = k == 0 ? main_n : pc.n + sc439_pb[k].size(); // exp 0439 (tag sr439c): with its block
+        const std::size_t pc_n = k == 0 ? main_n : (pc.out_n != 0 ? pc.out_n : pc.n) + sc439_pb[k].size(); // exp 0439 (tag sr439c): with its block; exp 0454 (tag rc454e): to the end
+        // of a piece its restores grew (its chain moved back with them and was left unpatched: the CP went on in the guest's own words)
         for (std::size_t i = 0; i < pc_n;) {
             const std::uint32_t h = d[i];
             const std::uint32_t type = h >> 30;
@@ -2627,7 +2639,7 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
                 const std::size_t n = d[i + 3] & 0xfffffu;
                 bool found = false;
                 for (const Piece &q : pieces) {
-                    if (reinterpret_cast<std::uint64_t>(q.src) == a && q.n == n) {
+                    if (reinterpret_cast<std::uint64_t>(q.src) == a && q.named() == n) {
                         if (inplace[static_cast<std::size_t>(&q - pieces.data())]) { // exp 0448 (tag ip448): the guest's own address stays
                             found = true;
                             break;
@@ -2635,9 +2647,10 @@ SubmitResult Device::submit_impl(std::span<const std::uint32_t> ib, const policy
                         const std::uint64_t va = impl_->slots[impl_->cur].va + q.off * 4;
                         d[i + 1] = static_cast<std::uint32_t>(va & 0xffffffffu);
                         d[i + 2] = static_cast<std::uint32_t>((va >> 32) & 0xffffu);
+                        if (q.link_n != 0) d[i + 3] = (d[i + 3] & ~0xfffffu) | static_cast<std::uint32_t>(q.n); // exp 0454 (tag rc454d): the job's part of the piece
                         if (q.out_n != 0) d[i + 3] = (d[i + 3] & ~0xfffffu) | static_cast<std::uint32_t>(q.out_n); // exp 0439 (tag cs439)
                         if (const std::size_t ext = sc439_pb[static_cast<std::size_t>(&q - pieces.data())].size(); ext != 0) // exp 0439 (tag sr439c)
-                            d[i + 3] = (d[i + 3] & ~0xfffffu) | static_cast<std::uint32_t>(q.n + ext);
+                            d[i + 3] = (d[i + 3] & ~0xfffffu) | static_cast<std::uint32_t>((q.out_n != 0 ? q.out_n : q.n) + ext);
                         found = true;
                         break;
                     }

@@ -1,0 +1,241 @@
+--- a/src/libs/libAmpr.cpp	2026-12-15 17:48:28.439985800 +0100
++++ b/src/libs/libAmpr.cpp	2026-12-15 17:50:37.732428000 +0100
+@@ -2374,12 +2374,51 @@
+ 
+ // BC5 (experiment 0035): runs a submission's commands in record order from *next. Returns false
+ // when a WaitOnAddress is not met yet (*next then names it), true when the buffer is done.
++#ifndef BC5_LEAN // exp 0451 (tag ar451): see mkap451.py
++static bool Ar451On() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0451_AR_CATCH");
++		const bool  b = e != nullptr && e[0] == '1' && e[1] == 0;
++		if (b) std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): BC5_0451_AR_CATCH=1 (an APR buffer that stops before its end is logged)\n");
++		return b;
++	}();
++	return v;
++}
++// The three arguments are the failing command's own (what names them): a read's file id, offset and size; an event's
++// queue handle and id; a write's address and value; an AMM command's kind, va and size. A parallel run of reads
++// fails somewhere in [pos, its end): pos is where the run starts.
++template <class Ordered>
++static void Ar451Stop(uint64_t cb, const Ordered& ordered, size_t pos, size_t write_kind_count, const char* what, uint64_t a0, uint64_t a1, uint64_t a2, int result,
++                      const char* path) {
++	static std::atomic<uint64_t> n {0};
++	const uint64_t               k = ++n;
++	if (k > 32 && (k & (k - 1)) != 0) return;
++	std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR buffer 0x%016" PRIx64 " stopped at command %zu of %zu (%s): args 0x%" PRIx64 " 0x%" PRIx64 " 0x%" PRIx64
++	             " -> 0x%08x; %zu commands after it not run, %zu of them address writes; path %s (stop #%" PRIu64 ")\n",
++	             cb, pos, ordered.size(), what, a0, a1, a2, static_cast<unsigned>(result), ordered.size() - pos - 1, write_kind_count, path != nullptr ? path : "-", k);
++}
++#define AR451_STOP(w_, f_, o_, s_, r_, p_)                                                                                         \
++	do {                                                                                                                              \
++		if (Ar451On()) { /* the review of 2026-12-05: nothing is counted with the catcher off */                                 \
++			size_t ar451_w = 0;                                                                                                       \
++			for (size_t q = pos + 1; q < ordered.size(); q++)                                                                         \
++				if (ordered[q].kind == CommandKind::WriteAddress) ar451_w++;                                                          \
++			Ar451Stop(command_buffer, ordered, pos, ar451_w, w_, static_cast<uint64_t>(f_), static_cast<uint64_t>(o_),               \
++			          static_cast<uint64_t>(s_), r_, p_);                                                                             \
++		}                                                                                                                             \
++	} while (0)
++#else
++#define AR451_STOP(w_, f_, o_, s_, r_, p_) \
++	do {                                                \
++	} while (0)
++#endif
+ static bool RunOrderedAprCommands(uint64_t command_buffer, const CommandBufferState& state,
+                                   const std::vector<OrderedCommand>& ordered, size_t* next,
+                                   int32_t* execution_result, uint32_t* error_offset,
+                                   const std::vector<std::vector<uint8_t>>* ra_data = nullptr,
+                                   const std::vector<int32_t>*              ra_rc   = nullptr) {
+ 	(void)command_buffer;
++	// exp 0451 (tag ar451): AR451_STOP below logs where a buffer stops
+ 	// BC5 (experiment 0203): with ra_data (KYTY_BC5_APR_READAHEAD) the file ranges were read into host memory
+ 	// ahead of time; each read copies its data into the guest here, at its turn, instead of reading the file.
+ 	const bool prefetched = ra_data != nullptr && ra_rc != nullptr && ra_data->size() == state.read_file_commands.size() &&
+@@ -2408,6 +2447,7 @@
+ 				// n threads; the commands after the run (events, address writes) still follow it.
+ 				if (const size_t run_end = AprParallelReadRun(state, ordered, pos); !prefetched && run_end > pos + 1) {
+ 					if (!RunAprReadsInParallel(state, ordered, pos, run_end, execution_result, error_offset)) {
++						AR451_STOP("a parallel run of reads from here; args: none", 0, 0, 0, *execution_result, nullptr);
+ 						*next = ordered.size();
+ 						return true;
+ 					}
+@@ -2417,6 +2457,7 @@
+ 				const auto& command = state.read_file_commands[entry.index];
+ 				std::string host_path;
+ 				if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
++					AR451_STOP("unknown file id; args: file, offset, size", command.file_id, command.file_offset, command.size, LibKernel::KERNEL_ERROR_ENOENT, nullptr);
+ 					LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n",
+ 					     command.file_id);
+ 					*execution_result = LibKernel::KERNEL_ERROR_ENOENT;
+@@ -2462,6 +2503,7 @@
+ 					             static_cast<unsigned>(result), bytes_read, bytes_read >= 8 ? *reinterpret_cast<const uint64_t*>(command.destination) : 0);
+ 				}
+ 				if (result != OK) {
++					AR451_STOP("read failed; args: file, offset, size", command.file_id, command.file_offset, command.size, result, host_path.c_str());
+ 					LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32
+ 					     ", path=%s\n",
+ 					     command.file_id, static_cast<uint32_t>(result), host_path.c_str());
+@@ -2481,6 +2523,7 @@
+ 					           command.eq, command.id, command.data, static_cast<unsigned>(result));
+ 				}
+ 				if (result != OK) {
++					AR451_STOP("event failed; args: queue, id, 0", command.eq, static_cast<uint64_t>(command.id), 0, result, nullptr);
+ 					LOGF("\tAPR submit event failed: eq=0x%016" PRIx64 ", id=%" PRId32
+ 					     ", result=0x%08" PRIx32 "\n",
+ 					     command.eq, command.id, static_cast<uint32_t>(result));
+@@ -2498,6 +2541,7 @@
+ 					           command.address, command.value, written ? "ok" : "FAILED");
+ 				}
+ 				if (!written) {
++					AR451_STOP("write-address failed; args: address, value, 0", command.address, command.value, 0, LibKernel::KERNEL_ERROR_EFAULT, nullptr);
+ 					LOGF("\tAMPR submit write-address failed: address=0x%016" PRIx64
+ 					     " value=0x%016" PRIx64 "\n",
+ 					     command.address, command.value);
+@@ -2546,6 +2590,7 @@
+ 				}
+ 				if (result != OK) {
+ 					bc5_mem_firstfail_note("AMM command failed and its buffer stops (args: kind, va, size, 0)", result, static_cast<uint64_t>(command.kind), command.va, command.size, 0); // exp 0412 (tag ff412)
++					AR451_STOP("AMM command failed; args: kind, va, size", static_cast<uint32_t>(command.kind), command.va, command.size, result, nullptr);
+ 					LOGF("\tAMM submit command failed: kind=%u va=0x%016" PRIx64
+ 					     " dmem=0x%016" PRIx64 " size=0x%016" PRIx64 " type=%" PRId32
+ 					     " prot=0x%08" PRIx32 " result=0x%08" PRIx32 "\n",
+@@ -2602,14 +2647,47 @@
+ 	}
+ }
+ 
++// exp 0451 (tag ow451): BC5_0451_APR_ONE_OWNER, on unless "0" (std::getenv: lean too). See mkap451.py.
++static bool AprOneOwner() {
++	static const bool b = [] {
++		const char* e = std::getenv("BC5_0451_APR_ONE_OWNER");
++		const bool  v = !(e != nullptr && e[0] == '0' && e[1] == 0);
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0451 (tag ow451): BC5_0451_APR_ONE_OWNER=%d (%s)\n", v ? 1 : 0,
++		             v ? "one owner per APR queue: a waiting AMM-only buffer goes to its queue's worker, and no pump runs a worker's queue" : "off: bc5-apr-wait pumps the queues beside the workers");
++#endif
++		return v;
++	}();
++	return b;
++}
++static std::array<std::atomic<bool>, APR_PRIORITIES> g_apr_worker_live {}; // exp 0451 (tag ow451): set as a queue's worker starts
++
+ static void PumpParkedAprBuffersLocked() {
+-	for (auto& queue: g_apr_parked) {
++	for (size_t pq = 0; pq < g_apr_parked.size(); pq++) {
++		auto& queue = g_apr_parked[pq];
++		if (AprOneOwner() && g_apr_worker_live[pq].load()) continue; // exp 0451 (tag ow451): the worker owns it
+ 		while (!queue.empty()) {
+ 			auto&    front  = queue.front();
+ 			int32_t  result = OK;
+ 			uint32_t offset = 0;
+ 			if (!RunOrderedAprCommands(front.command_buffer, front.state, front.ordered, &front.next, &result,
+ 			                           &offset)) {
++#ifndef BC5_LEAN // exp 0451 (tag ar451): a front the pump holds 2 s
++				if (Ar451On()) {
++					static std::array<uint64_t, APR_PRIORITIES> cb0s {}; // per queue, under g_apr_queue_mutex
++					static std::array<size_t, APR_PRIORITIES>   at0s {};
++					static std::array<std::chrono::steady_clock::time_point, APR_PRIORITIES> t0s {};
++					static std::array<bool, APR_PRIORITIES>     saids {};
++					auto& cb0 = cb0s[pq]; auto& at0 = at0s[pq]; auto& t0 = t0s[pq]; auto& said = saids[pq];
++					if (cb0 != front.command_buffer || at0 != front.next) {
++						cb0 = front.command_buffer, at0 = front.next, t0 = std::chrono::steady_clock::now(), said = false;
++					} else if (!said && std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(2)) {
++						said = true;
++						std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): the pump (bc5-apr-wait or a submit) holds buffer 0x%016" PRIx64 " at command %zu of %zu for 2 s; %zu buffers in its queue\n",
++						             front.command_buffer, front.next, front.ordered.size(), queue.size());
++					}
++				}
++#endif
+ 				break;
+ 			}
+ 			FinishAprSubmission(front, result, offset);
+@@ -2804,7 +2882,8 @@
+ 			// BC5 (experiment 0216): sleep until notified. Every change that can make a buffer pickable notifies
+ 			// under g_apr_queue_mutex: a submit, and the worker's pop_front, which frees read-ahead budget and
+ 			// moves the window. The 5-ms poll it replaces cost the idle readers about 1.6 % of one core (exp 0214).
+-			// The 1-s limit is a safety net: the wait thread's pump (StartAprWaitThread) pops without a notify.
++			// The 1-s limit is a safety net: the wait thread's pump (StartAprWaitThread) pops without a notify. Since
++			// exp 0451 (tag ow451) that thread starts only with BC5_0451_APR_ONE_OWNER=0; the limit stays for that.
+ 			g_apr_queue_cv.wait_for(lock, std::chrono::seconds(1));
+ 			continue;
+ 		}
+@@ -2861,11 +2940,51 @@
+ 			front.ls_taken = true;
+ 			bc5::load_stat::end(bc5::load_stat::kAprQueueWait, front.ls_t0);
+ 		}
++#ifndef BC5_LEAN // exp 0451 (tag ar451): the front this worker runs, to check it after the lock is taken again
++		const ParkedAprBuffer* ar451_front = &front;
++		const uint64_t         ar451_cb    = front.command_buffer;
++#endif
+ 		lock.unlock();
+ 		const bool done = RunOrderedAprCommands(front.command_buffer, front.state, front.ordered, &front.next, &result, &offset,
+ 		                                        prefetched ? &front.ra_data : nullptr, prefetched ? &front.ra_rc : nullptr);
+ 		lock.lock();
++#ifndef BC5_LEAN // exp 0451 (tag ar451)
++		if (Ar451On() && (queue.empty() || &queue.front() != ar451_front || queue.front().command_buffer != ar451_cb)) {
++			static std::atomic<uint64_t> n_moved {0};
++			const uint64_t               k = ++n_moved;
++			if (k <= 32 || (k & (k - 1)) == 0)
++				std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR queue %zu: the front this worker ran (buffer 0x%016" PRIx64 ") was popped by another thread meanwhile (#%" PRIu64 ")\n", qi,
++				             ar451_cb, k);
++		}
++#endif
+ 		if (!done) {
++#ifndef BC5_LEAN // exp 0451 (tag ar451): a front that has waited 2 s
++			if (Ar451On()) {
++				static thread_local uint64_t cb0 = 0;
++				static thread_local size_t   at0 = SIZE_MAX;
++				static thread_local auto     t0  = std::chrono::steady_clock::now();
++				static thread_local bool     said = false;
++				if (cb0 != front.command_buffer || at0 != front.next) {
++					cb0 = front.command_buffer, at0 = front.next, t0 = std::chrono::steady_clock::now(), said = false;
++				} else if (!said && std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(2)) {
++					said = true;
++					uint64_t a = 0, v = 0, now = 0;
++					unsigned op = 0, kind = 99;
++					if (front.next < front.ordered.size()) {
++						const auto& e = front.ordered[front.next];
++						kind          = static_cast<unsigned>(e.kind);
++						if (e.kind == CommandKind::WaitAddress) {
++							const auto& w = front.state.wait_address_commands[e.index];
++							a = w.address, v = w.value, op = static_cast<unsigned>(w.op);
++							if (a != 0 && !AprShared::ReadGuest(a, &now)) now = ~0ull; // the review of 2026-12-05: a checked read
++						}
++					}
++					std::fprintf(stderr, "[bc5] exp 0451 (tag ar451): APR queue %zu: buffer 0x%016" PRIx64 " has waited 2 s at command %zu of %zu (kind %u; wait addr 0x%016" PRIx64
++					             " value 0x%" PRIx64 " op %u, reads 0x%" PRIx64 "); %zu buffers in the queue\n",
++					             qi, front.command_buffer, front.next, front.ordered.size(), kind, a, v, op, now, queue.size());
++				}
++			}
++#endif
+ 			g_apr_queue_cv.wait_for(lock, std::chrono::microseconds(500));
+ 			continue;
+ 		}
+@@ -2981,6 +3100,7 @@
+ 		queue.push_back({command_buffer, state, ordered, 0, submission_id, result_ptr});
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+ 		std::call_once(g_apr_worker_once[qi], [qi] {
++			g_apr_worker_live[qi] = true; // exp 0451 (tag ow451)
+ 			std::thread(AprWorkerThread, qi).detach();
+ 			for (size_t k = 0; k < AprReadahead(); k++) { // BC5 (experiment 0203): KYTY_BC5_APR_READAHEAD
+ 				std::thread(AprReaderThread, qi, k).detach();
+@@ -3002,7 +3122,18 @@
+ 	if (!RunOrderedAprCommands(command_buffer, state, ordered, &next, execution_result, error_offset)) {
+ 		queue.push_back({command_buffer, state, ordered, next, submission_id, result_ptr});
+ 		bc5::load_stat::apr_enter(); // experiment 0415 (ls415)
+-		StartAprWaitThread();
++		if (AprOneOwner() && AprAsync()) { // exp 0451 (tag ow451)
++			std::call_once(g_apr_worker_once[qi], [qi] {
++				g_apr_worker_live[qi] = true;
++				std::thread(AprWorkerThread, qi).detach();
++				for (size_t k = 0; k < AprReadahead(); k++) {
++					std::thread(AprReaderThread, qi, k).detach();
++				}
++			});
++			g_apr_queue_cv.notify_all();
++		} else {
++			StartAprWaitThread();
++		}
+ 		if (AmmTrace()) {
+ 			AmmTraceStamp(), std::fprintf(stderr, "amm trace: submission 0x%016" PRIx64 " waits at command %zu of %zu\n", command_buffer, next,
+ 			             ordered.size());

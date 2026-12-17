@@ -241,7 +241,7 @@ void Tracker::apply_level(std::span<const std::uint32_t> ib, const Reader &read,
             } else {
                 stats.nested++;
                 if (ib_chain::enabled()) t_ib439_budget--;
-                apply_level(std::span<const std::uint32_t>(t, n), read, stats, ib_chain::child_depth(depth, p[3], ib_chain::enabled()));
+                apply_level(std::span<const std::uint32_t>(t, ib_chain::rewind_piece(t, n, chain && depth == 0)), read, stats, ib_chain::child_depth(depth, p[3], ib_chain::enabled())); // exp 0454 (tag rc454d)
                 if (chain) return;
             }
         } else if (op == 0x11 && len >= 2) { // SET_BASE: base_index in dword 1 bits 3:0
@@ -411,7 +411,7 @@ void walk_draws(Tracker &t, std::span<const std::uint32_t> ib, const Tracker::Re
                                     (static_cast<std::uint64_t>(ib[i + 2] & 0xffffu) << 32);
             if (const std::uint32_t *nested = n != 0 ? read(a, n * 4ull) : nullptr; nested != nullptr) {
                 if (chain) t_ib439_walk--;
-                walk_draws(t, std::span<const std::uint32_t>(nested, n), read, ib_chain::child_depth(depth, ib[i + 3], ib_chain::enabled()), f);
+                walk_draws(t, std::span<const std::uint32_t>(nested, ib_chain::rewind_piece(nested, n, chain && depth == 0)), read, ib_chain::child_depth(depth, ib[i + 3], ib_chain::enabled()), f); // exp 0454 (tag rc454d)
                 if (chain) return; // the chain replaced the rest of this buffer
             }
         }

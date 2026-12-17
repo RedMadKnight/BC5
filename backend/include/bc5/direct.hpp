@@ -6,6 +6,7 @@
 #pragma once
 
 #include "bc5/cu_tables.hpp"
+#include "bc5/ib_chain.hpp" // exp 0454 (tag rc454d): RewindStop
 #include "bc5/policy.hpp"
 #include "bc5/state_stack.hpp"
 
@@ -71,6 +72,10 @@ struct SubmitResult {
         std::vector<std::uint32_t> executed_offsets;
     };
     std::vector<Nested> nested;
+    // exp 0454 (tag rc454d): the job's stream ends at this REWIND, its VALID clear when this submit read it (once): nothing
+    // behind it is in the job. Guest addresses: rewind(), and rest(), the packet behind it (a title's link). Not open()
+    // when the stream ran to its end, or when the host opened no ib_chain::RewindView.
+    ib_chain::RewindStop stop;
 };
 
 struct Mapping {

@@ -1,0 +1,202 @@
+diff --git a/src/libs/bc5LleAgc.cpp b/src/libs/bc5LleAgc.cpp
+index ec242bc..a0a1f03 100644
+--- a/src/libs/bc5LleAgc.cpp
++++ b/src/libs/bc5LleAgc.cpp
+@@ -1,4 +1,14 @@
+ #include <sys/eventfd.h> // exp 0439 (tag pl439)
++#ifndef BC5_LEAN // exp 0454 (tag lw454): the soft CP's CPU writes into lp439's labels
++inline void (*g_lw454_hook)(uint64_t, uint64_t, uint32_t, const char*) = nullptr;
++inline thread_local const uint32_t* t_lw454_pkt  = nullptr; // the packet execute() is at
++inline thread_local const uint32_t* t_lw454_buf  = nullptr; // the buffer the soft CP replays
++inline thread_local uint32_t        t_lw454_n    = 0;
++inline thread_local int             t_lw454_gpu  = 2;       // 1 marked GPU-run, 0 mark 0, 2 no marks
++inline thread_local uint64_t        t_lw454_sub  = 0;
++inline thread_local const char*     t_lw454_kind = nullptr;
++inline thread_local bool            t_lw454_chg  = false;   // exp 0454 (tag rs454): the packet's guest words differ from the job's
++#endif
+ #include "bc5/env_rule.hpp" // exp 0419 (build W): BC5_DIAG_ENV, BC5_FIXED_ENV, BC5_LEAN_OR
+ // SPDX-License-Identifier: GPL-2.0-only
+ //
+@@ -1821,6 +1831,7 @@ static inline void cw107(uint64_t addr, uint64_t value, uint32_t site) {
+ 	Cw107&         e = g_cw107[k & 1023u];
+ 	e.addr = addr; e.value = value; e.t = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); e.site = site;
+ 	pthread_getname_np(pthread_self(), e.thr, sizeof(e.thr));
++	if (g_lw454_hook != nullptr) { char tn[16] = {}; pthread_getname_np(pthread_self(), tn, sizeof tn); g_lw454_hook(addr, value, site, tn); } // exp 0454 (tag lw454)
+ }
+ static const char* cw107_site(uint32_t s) {
+ 	switch (s) {
+@@ -2122,16 +2133,47 @@ static void write_timestamp_or_data(uint32_t data_sel, uint64_t address, uint32_
+ // then SoftCp::submit). For those the soft CP skips the memory side effects (writes, atomics,
+ // copies, waits) the GPU already produced and only keeps what the GPU cannot do here: the
+ // EVFILT_GRAPHICS events (INT_SEL is cleared by the filter).
++// exp 0454 (tag rs454): see experiments/0454-split-completion-queues. BC5_0454_REPLAY_SUBMITTED_WORDS (std::getenv;
++// on unless "0"; lean too): the soft CP replays a job from the guest words its marks were made from.
++static bool rs454_on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0454_REPLAY_SUBMITTED_WORDS");
++		return !(e != nullptr && e[0] == '0' && e[1] == 0);
++	}();
++	return v;
++}
+ struct GpuDone {
+ 	const uint32_t*      buf;
+ 	std::vector<uint8_t> done;
++	std::shared_ptr<const std::vector<uint32_t>> words; // exp 0454 (tag rs454): the guest's words when the marks were made
+ };
++// exp 0454 (tag rs454): the copy of a job's words; the normal build counts copies, bytes and the time they take.
++#ifndef BC5_LEAN
++static std::atomic<uint64_t> g_rs454_copies {0}, g_rs454_bytes {0}, g_rs454_ns {0};
++#endif
++static std::shared_ptr<const std::vector<uint32_t>> rs454_copy(const uint32_t* b, size_t n) {
++#ifdef BC5_LEAN
++	return std::make_shared<const std::vector<uint32_t>>(b, b + n);
++#else
++	const auto t0 = std::chrono::steady_clock::now();
++	auto       w  = std::make_shared<const std::vector<uint32_t>>(b, b + n);
++	const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++	const uint64_t k  = g_rs454_copies.fetch_add(1, std::memory_order_relaxed) + 1;
++	const uint64_t by = g_rs454_bytes.fetch_add(n * sizeof(uint32_t), std::memory_order_relaxed) + n * sizeof(uint32_t);
++	const uint64_t tn = g_rs454_ns.fetch_add(ns, std::memory_order_relaxed) + ns;
++	if ((k >= 1024 && (k & (k - 1)) == 0) || (k % 65536) == 0)
++		std::fprintf(stderr, "[bc5] exp 0454 (tag rs454): cost: %llu job copies, %llu bytes, %llu ns (%.1f ns per KiB) by t %.1f s\n", static_cast<unsigned long long>(k),
++		             static_cast<unsigned long long>(by), static_cast<unsigned long long>(tn), by != 0 ? static_cast<double>(tn) * 1024.0 / static_cast<double>(by) : 0.0, Direct::timing_now());
++	return w;
++#endif
++}
+ static thread_local std::vector<GpuDone> t_gpu_done; // the IB and its INDIRECT_BUFFER targets
+ static void set_gpu_executed(const uint32_t* buf, uint32_t num_dwords, const std::vector<uint32_t>& offsets) {
+ 	GpuDone g {buf, std::vector<uint8_t>(num_dwords, 0)};
+ 	for (const uint32_t o: offsets) {
+ 		if (o < num_dwords) g.done[o] = 1;
+ 	}
++	if (rs454_on() && buf != nullptr && num_dwords != 0) g.words = rs454_copy(buf, num_dwords); // exp 0454 (tag rs454)
+ 	t_gpu_done.push_back(std::move(g));
+ }
+ static void clear_gpu_executed() {
+@@ -2144,6 +2186,7 @@ static void alias_gpu_executed(const uint32_t* copy, size_t skip, const uint32_t
+ 		if (it->buf != copy) continue;
+ 		GpuDone h {orig, std::vector<uint8_t>(n, 0)};
+ 		for (uint32_t o = 0; o < n && skip + o < it->done.size(); o++) h.done[o] = it->done[skip + o];
++		if (rs454_on() && orig != nullptr && n != 0) h.words = rs454_copy(orig, n); // exp 0454 (tag rs454)
+ 		t_gpu_done.erase(it);
+ 		t_gpu_done.push_back(std::move(h));
+ 		return;
+@@ -2157,6 +2200,40 @@ static bool gpu_packet_done(const uint32_t* pkt) {
+ 	}
+ 	return false;
+ }
++// exp 0454 (tag rs454): the words the job was submitted with at `pkt`, or `pkt` (no entry, no copy, or the packet
++// runs past its entry).
++#ifndef BC5_LEAN
++static std::atomic<uint64_t> g_rs454_read {0}, g_rs454_changed {0}, g_rs454_cpu {0};
++#endif
++static const uint32_t* rs454_words(const uint32_t* pkt) {
++	for (const auto& g: t_gpu_done) {
++		if (pkt < g.buf || pkt >= g.buf + g.done.size()) continue;
++		if (!g.words || g.words->size() != g.done.size()) return pkt;
++		const size_t    off = static_cast<size_t>(pkt - g.buf);
++		const uint32_t* w   = g.words->data() + off;
++		const uint32_t  h   = w[0];
++		size_t          len = 1;
++		if ((h >> 30u) == 3 || (h >> 30u) == 0) { const uint32_t c = (h >> 16u) & 0x3fffu; len = c == 0x3fffu ? 1 : c + 2; }
++		if (off + len > g.words->size()) return pkt;
++#ifndef BC5_LEAN
++		g_rs454_read.fetch_add(1, std::memory_order_relaxed);
++		if (std::memcmp(w, pkt, len * sizeof(uint32_t)) != 0) {
++			::t_lw454_chg = true;
++			const uint32_t  op  = (h >> 8u) & 0xffu; // the packets the soft CP acts on when not GPU-run (exp 0439 a109's set)
++			const bool      cpu = g.done[off] == 0 && (h >> 30u) == 3 && (op == 0x3c || op == 0x93 || op == 0x37 || op == 0x49 || op == 0x40 || op == 0x1e || op == 0x47);
++			const uint64_t  c   = cpu ? g_rs454_cpu.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
++			const uint64_t k = g_rs454_changed.fetch_add(1, std::memory_order_relaxed) + 1;
++			if (k <= 16 || (k & (k - 1)) == 0 || (cpu && c <= 4096)) // every changed packet the CPU acts on, up to 4096 lines
++				std::fprintf(stderr, "[bc5] exp 0454 (tag rs454): %llu of %llu replayed packets differ in the guest's memory from the words their job was submitted with; replayed from the job's words (this one: dword %zu of a %zu-dword entry, kind %s, job header 0x%08x, guest header now 0x%08x, mark %d, %s; changed packets the CPU acts on: %llu)\n",
++				             static_cast<unsigned long long>(k), static_cast<unsigned long long>(g_rs454_read.load(std::memory_order_relaxed)), off, g.done.size(),
++				             t_cur_kind != nullptr ? t_cur_kind : "?", h, pkt[0], g.done[off] != 0 ? 1 : 0,
++				             cpu ? "the CPU acts on it" : "not acted on by the CPU", static_cast<unsigned long long>(g_rs454_cpu.load(std::memory_order_relaxed)));
++		}
++#endif
++		return w;
++	}
++	return pkt;
++}
+ 
+ static void atomic_mem(const uint32_t* p) {
+ 	const uint32_t op    = p[1] & 0x7fu;
+@@ -2896,14 +2973,20 @@ static void execute(const uint32_t* buf, uint32_t num_dwords, int depth) {
+ 	uint32_t i = 0;
+ 	while (i < num_dwords) {
+ 		const bool done = !t_gpu_done.empty() && gpu_packet_done(buf + i); // this packet ran on the real GPU
+-		const uint32_t header = buf[i];
++#ifndef BC5_LEAN // exp 0454 (tag lw454)
++		t_lw454_pkt = buf + i;
++		t_lw454_gpu = t_gpu_done.empty() ? 2 : (done ? 1 : 0);
++		t_lw454_chg = false;
++#endif
++		const uint32_t* const at = (!t_gpu_done.empty() && !t_replay_failed && rs454_on()) ? rs454_words(buf + i) : buf + i; // exp 0454 (tag rs454): the job's words
++		const uint32_t header = at[0];
+ 		const uint32_t type   = header >> 30u;
+ 		uint32_t       len    = 1;
+ 		if (type == 3) {
+ 			const uint32_t count = (header >> 16u) & 0x3fffu;
+ 			len                  = count == 0x3fffu ? 1 : count + 2;
+ 			const uint32_t op    = (header >> 8u) & 0xffu;
+-			const uint32_t* p    = buf + i;
++			const uint32_t* p    = at;
+ 			if (i + len > num_dwords) {
+ 				LOGF_COLOR(Log::Color::Red, "[bc5-cp] packet 0x%08x at %u overruns the buffer (%u dwords)\n",
+ 				           header, i, num_dwords);
+@@ -2979,6 +3062,9 @@ static void execute(const uint32_t* buf, uint32_t num_dwords, int depth) {
+ static void submit(const uint32_t* buf, uint32_t num_dwords, const char* kind) {
+ 	const uint64_t n = g_submits.fetch_add(1);
+ 	t_cur_buf  = buf; // experiment 0343: for the soft-cp wait lines
++#ifndef BC5_LEAN // exp 0454 (tag lw454)
++	t_lw454_buf = buf; t_lw454_n = num_dwords; t_lw454_sub = n; t_lw454_kind = kind;
++#endif
+ 	t_cur_n    = num_dwords;
+ 	t_cur_kind = kind;
+ #ifndef BC5_LEAN
+@@ -21862,6 +21948,9 @@ struct Lp439 {
+ 	std::mutex            mu;
+ 	uint64_t              lines = 0;
+ };
++#ifndef BC5_LEAN
++static void lw454_cpu(uint64_t addr, uint64_t value, uint32_t site, const char* thr); // exp 0454 (tag lw454)
++#endif
+ static Lp439* lp439() {
+ 	static Lp439* p = [] {
+ 		const char* e = std::getenv("BC5_0439_LABEL_POLL");
+@@ -21880,6 +21969,9 @@ static Lp439* lp439() {
+ 		std::fprintf(q->f, "# exp 0439 lp439: %zu labels, poll every 100 us; lines: t poll addr old new | t rel|wait ring kind dwords piece@dword addr value|reference function\n", q->a.size());
+ 		std::fflush(q->f);
+ 		std::fprintf(stderr, "[bc5] exp 0439 (tag lp439): polling %zu labels into %s\n", q->a.size(), o);
++#ifndef BC5_LEAN
++		::g_lw454_hook = &lw454_cpu; // exp 0454 (tag lw454)
++#endif
+ 		std::thread([q] {
+ 			pthread_setname_np(pthread_self(), "bc5-lp439");
+ 			std::vector<uint32_t> last(q->a.size(), 0);
+@@ -21904,6 +21996,24 @@ static Lp439* lp439() {
+ 	}();
+ 	return p;
+ }
++#ifndef BC5_LEAN
++static void lw454_cpu(uint64_t addr, uint64_t value, uint32_t site, const char* thr) { // exp 0454 (tag lw454)
++	Lp439* q = lp439();
++	if (q == nullptr) return;
++	bool hit = false;
++	for (const uint64_t w: q->a) hit = hit || (w >= (addr & ~3ull) && w < addr + 8);
++	if (!hit) return;
++	const uint32_t* b   = t_lw454_buf;
++	const long      off = (b != nullptr && t_lw454_pkt >= b && t_lw454_pkt < b + t_lw454_n) ? static_cast<long>(t_lw454_pkt - b) : -1L;
++	std::lock_guard lk(q->mu);
++	if (q->lines++ < 4000000) {
++		std::fprintf(q->f, "%.6f cpu 0x%" PRIx64 " 0x%" PRIx64 " site %u thread %s replay %" PRIu64 " %s %u dwords at %ld packet %s%s\n", timing_now(), addr, value, site,
++		             thr, t_lw454_sub, t_lw454_kind != nullptr ? t_lw454_kind : "?", t_lw454_n, off,
++		             t_lw454_gpu == 1 ? "ran-on-gpu" : (t_lw454_gpu == 0 ? "mark-0" : "unmarked-replay"), t_lw454_chg ? " words-changed-since-submit" : "");
++		std::fflush(q->f);
++	}
++}
++#endif
+ static void lp439_scan(const uint32_t* ib, uint32_t n, int ring, const char* kind) {
+ 	Lp439* q = lp439();
+ 	if (q == nullptr || ib == nullptr || n == 0 || !g_dev) return;

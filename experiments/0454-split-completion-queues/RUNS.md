@@ -2809,3 +2809,218 @@ Titles 1-3 on shared lean, 1920x1080, MangoHud frame log, 420 s each, no GPU lin
   correct loading picture at 150 s, a second loading picture with black bands at 250 s, then `gfx_0.0.0` and
   `comp_1.3.0` timeouts with a page fault at 285 s (the open-stub defect above). Base of the day: bands from the
   start and an abort at 143 s.
+
+## rc454: step 7, the continuation of a stream that stops at an open REWIND (2026-12-16)
+
+Fix: `t4s/rewind-cont.diff` on the baked `bc5LleAgc.cpp` (word `BC5_0454_REWIND_CONT`, on unless 0, lean too; the
+backend and the policy table are untouched). A dcb whose end is a REWIND with VALID clear before an empty chain
+goes out up to there; a host thread (`bc5-rwcont`) polls VALID and submits the rest as a dcb; later graphics
+submits and EOP flips of the queue are held behind it in order; compute is not held (as on the console). Written by
+a sub-agent from the rule; reference emulators read for behaviour only.
+
+- Revision a (binary 28d952b2, t4s9on): >1,024 continuations 0.8-10 ms after the submit, correct picture at 150 s,
+  no gfxhub page fault, but at 163 s `comp_1.3.1`, `comp_1.1.0` and `gfx_0.0.0` timed out and the box rebooted. The
+  fault record: every compute head waits on frame labels behind one graphics dcb that waits EQUAL on a label which
+  had passed its value by 18; the runner slept in fg451's flip gate inside a held flip. Two defects of revision a:
+  a record armed itself after 5 ms, so a continuation could reach the kernel before the part in front; a flip's
+  completion call was queued and requested twice.
+- Same binary, word 0 (t4s9off): no GPU line; the title stops itself at 124 s (see below).
+- Revision b (binary f4edc5a6, t4s10on): the job's copied pieces decide open or closed, the runner waits for the
+  job in front and never enters the flip gate, counters go to the fault record. >4,096 continuations, correct
+  picture at 150 s, GPU lines 0, no reboot; ends at 164 s at the title's own stop.
+- Titles 1-3 on f4edc5a6 (rcb-t1/2/3, 420 s after the first frame each): GPU lines 0; exit line of each: open ends
+  seen 0, continuations 0, held submits 0. The third title's session ended with gamescope exit 134 (the known
+  core dump at the timed stop).
+- Proof state: the mechanism is counted (the pieces now reach the GPU) and the first fourth-title run without any
+  GPU line is the one with revision b. The on/off pair is NOT conclusive: the run with the word 0 ended earlier at
+  the title's own stop, before the place where the GPU used to fail (four of four earlier runs, 144-285 s).
+- Next defect: the title stops itself (a virtual call returns false, then its break instruction; the same place
+  with the word on and off; the handler reports it as a write to null). Not analysed yet.
+- Owed: a lean frame-log run of the second title with this fix.
+- Mistakes of the day: a third-title measurement started with a words file that switched one fix off (stopped
+  after a minute, repeated: bk454t3c 24.6 fps lean at 87 GB free, as before the bake); a `pgrep -f` of a script
+  name inside ssh matched the ssh shell itself.
+- Box: the shared source tree had been moved to the trash at 03:17 with four other directories (not by this
+  session); a reflink copy was put back (tree diff 73d93c30, shared normal rebuilt to c63370fc); the trash was
+  emptied on the maintainer's word.
+
+## Steps 7 (rc454 rev c-e), 8 (us454) and 9 (pops inside pieces), 2026-12-16 afternoon
+
+Files: `t4s/rewind-cont.diff` (now revision e on the baked unit), `t4s/rewind-cont-backend.diff` (its backend part and
+step 9, on this repo's backend), `t4s/mkus454.py`, `t4s/pvbuild.sh` (a private build with a private backend; nothing
+shared is written), `t4s/rewind_view_test.cpp`, `t4s/piece_pop_test.cpp`. Shared builds unchanged (c63370fc, f5e56e40).
+
+**Correction of "the slow runs go with the drive's free space".** The second title's slow lean runs of the morning
+were taken while another project compiled on the box (compiler and engine processes seen, swap 2.7-4.7 GB against
+0.45 GB clean). Memory shortage is the likelier cause; the drive reading is not shown. Runs taken in that time are void.
+The other project now has its own lock file; our runners check both locks and its processes. Lean, second title, whole
+run: shared 32.3 / 33.2 / 32.9 fps, rc454 rev b clean run 31.6; a cost up to about 1.5 fps is not resolved by one run.
+
+**Step 8, us454.** The title's own stop at 124-164 s: it sizes its AMM command buffer at 16 bytes per command plus
+0x100 and treats a refused record as fatal; BC5's records were 0x20 and 0x30 bytes. Every AMM, counter and wait record
+is now 0x10 (exp 0451's us451; word `BC5_0454_AMM_RECORD16`, on unless 0). On: the stop has not come back in four runs.
+Owed: an off run that reaches the refusal (the one off run, s11off, hung on the GPU at 148.6 s before it).
+
+**Step 7, later revisions.** Rev c still dropped records when a job had been joined past an open end. Rev d reads each
+REWIND once per submit and lets every walk and the copy share that answer.
+
+| run | binary | words | result |
+|---|---|---|---|
+| s11on | 5a307af6 (rev b + us454) | - | past 164 s, GPU hang at 221 s |
+| s11off | same | us454 off | GPU hang at 148.6 s |
+| s12on | c3c64f4d (rev c + us454) | - | GPU hang at 149.7 s, gfx and three compute rings |
+| s13on | 04d8037e (rev d + us454) | - | 0 mismatch lines, gfx ring alone times out at about 272 s |
+| s14on | 2be11a83 (rev e + us454 + step 9) | - | 400 s, the run's own time limit; GPU lines 0; 30 fps; first 3D scenes |
+| s14off | same | `BC5_0439_PIECE_STATE_STACK=0` | gfx and `comp_1.2.0` time out at 189 s |
+
+**Step 9, state pops inside pieces.** s13's hang: the CP had issued all 159 indirect draws of one piece and the pipeline
+never drained. The job is (almost certainly) a continuation whose pieces push and pop the context state; BC5 turned
+those pops into full clears, so the later draws ran with default context registers. The word of exp 0439
+(`BC5_0439_PIECE_STATE_STACK`) restores the state; it is now on unless 0 and acts only on a job with a pop in a piece.
+It also had a defect, fixed here: a piece grown by its restores kept its chain packet unpatched, so the CP went on in
+the guest's own words.
+
+- Proof state: one on/off pair on one binary (400 s clean against a hang at 189 s), plus the mechanism (the cleared
+  state). One run each; hang times vary between runs, so a second pair is owed before this is called proven.
+- 0451's u86-u89 draw hangs (nearest class F813) look the same, but all of those runs were made on cut frames.
+- Rev e also writes `regs-<pid>.txt` and `span-<pid>.txt` first at a fence timeout (normal builds only). Both survived
+  s14off's reboot: last landed release at piece 82, first missing at piece 83, draws between them with sane arguments.
+
+**Titles 1-3** on rev b, rev c and rev d (420 s after the first frame each): all present to the end, GPU lines 0, open
+ends 0. On 2be11a83: see the next entry.
+
+**Next defect:** the first 3D scenes are incomplete (black ground, untextured low-detail buildings, some low-detail
+characters; sky, lights and one character are right). The APR queues wait over 2 s in places. Not analysed yet.
+
+**Afternoon, part 2 (14:10-14:50).** Titles 1-3 on 2be11a83 (ps-t1/2/3, 420 s each): present to the end, GPU lines 0.
+Binary 113ab856 = s14 plus the streaming log sb454 (`t4s/stream-log-sb454.diff`, normal only).
+
+| run | words | result |
+|---|---|---|
+| s15on | - | 400 s (time limit), GPU lines 0 |
+| s15off | step 9 off | 400 s, GPU lines 0 |
+| s15r8off | step 8 off | a 0x30-byte record REFUSED, then the title's own stop at 153 s |
+| s15off2 | step 9 off | `gfx_0.0.0` times out at 160 s, reboot |
+
+- **Step 8 is proven:** off gives the refusal and the stop, on passes the place in every run.
+- **Step 9:** on 2 of 2 clean, off 2 of 3 hang. The lost state is a shown defect; that it causes the hang is likely,
+  not proven. Two more runs with it on are owed.
+- **Missing detail (black ground, box buildings).** sb454: the AMM queue's front runs all the time while reads wait for
+  its counters; 20-80 ms per PRT operation, submit to end 24-125 s, and the read path idle in whole 10-s windows. Read
+  from the code: each unmap waits for a turn of the renderer thread, about one presented frame, under the guest memory
+  lock (exp 0167; F221, F957; 0451's ui451 removed it but never reached the shared tree).
+- **Step 10, un454** (`t4s/unmap-nowait-un454.diff`, word `BC5_0454_UNMAP_NOWAIT`, on unless 0, lean too): the notice
+  goes into the renderer's own queue, unless a page was ever protected in the same 4-MiB regions. Stand-in: word on and
+  off identical in 40 of 40 pairs. Not run on the box yet.
+- **Stopped at 14:45:** after s15off2's reboot the monitor gives no EDID (DP-1 connected, 640x480, six kernel errors);
+  one more reboot did not help. No test until the monitor answers; builds go on.
+
+## Step 10 (un454) on the box (2026-12-16 22:07-23:09)
+
+Binary s16-un d8a49b69 (normal, steps 7-10 + sb454), lean 9460fa5d; one boot (22:06:13), pre-flight clean before every
+item, GPU lines 0 on the whole boot so far. The monitor gave no EDID from 14:37 to about 21:53 (two warm reboots, a
+power cut of the box and a 90-s standby did not help; unplugging the monitor did).
+
+| Run | Word | End | Package data read by the title | Last 10-s AMM lines: Unmap avg / max | Picture |
+| --- | --- | --- | --- | --- | --- |
+| t4s16on (22:07) | on | 400 s, time limit | 9,387 MiB | 0.04 / 4.1 ms | 3D scenes from 250 s; parts of ground and characters black |
+| t4s16off (23:01) | `BC5_0454_UNMAP_NOWAIT=0` | 400 s, time limit | 4,081 MiB | 34.7 / 54.1 ms | still the loading pictures at 350 s |
+
+- Same binary, one word apart: the wait per unmap goes away and the title reads 2.3 times as much in the same time.
+  One pair; the AMM times are the mechanism and were predicted by the stand-in test. No notice ever waited.
+- Titles 1-3 on d8a49b69 (un-t1..3): 420 s each, presenting to the end, 0 MISMATCH, pictures at 330 s right.
+- **Open: lean cost.** Second title, s16 lean, whole run: 29.3 / 30.9 fps against shared lean 32.3 / 33.2 / 32.9 in the
+  morning (memory, clocks and temperatures alike). Not attributed; an alternating series with the shared lean and with
+  steps 10 and 9 off is queued (`s18-lean.sh`). No bake before it is read.
+- **Next limit: file reads.** With step 10 a read is outstanding 99-100 % of the time (6-20 MiB/s); the mount decoded
+  28.6 GiB for 8.6 GiB served. Reason to rerun the private mount 454 (c18m, 2026-12-09, no gain then): the AMM waits
+  that hid the read speed are gone. Queued (`s17-mount.sh`): private / shared / private mount.
+
+### Step 10's lean cost, and the mount without decode-ahead (2026-12-16 23:09 - 2026-12-17 00:51)
+
+Same boot (22:06:13), 0 GPU lines in all runs. Second title, lean, MangoHud frame log, fps:
+
+| Run | Build | Words | 0-400 s | 240-380 s |
+| --- | --- | --- | --- | --- |
+| ab-b1 / ab-b2 | shared f5e56e40 | - | 23.0 (outlier, cause unknown) / 33.2 | 24.2 / 37.2 |
+| un-lean-t2a / t2b / ab-f1 / ab-f2 | s16 9460fa5d | all on | 29.3 / 30.9 / 31.5 / 30.1 | 28.8 / 33.7 / 31.8 / 31.2 |
+| ab-un0 | s16 | step 10 off | 33.8 | 37.3 |
+| ab-ps0 | s16 | step 9 off | 28.9 | 28.1 |
+
+Read: steps 7-10 together cost about 2-3 fps here and the cost goes with step 10 (one off run so far). More frames take
+50 ms instead of 33 ms (14-21 % against 4-10 %). Not explained yet; `s20-cost.sh` takes per-thread CPU times on/off.
+
+Fourth title, s16 normal, steps 7-10 on, 400 s each, gamescope exit codes at the stop 0/134/139 (known class):
+
+| Run | Mount | Title got | Decoded |
+| --- | --- | --- | --- |
+| t4s16on / on2 | shared | 9,387 / 7,927 MiB | 28.6 / 24.2 GiB |
+| t4s17m1 / m2 | private 454, all words | 6,310 / 6,138 MiB | 24.6 / 27.6 GiB |
+| t4s19a / b | 455 (c80b777a), `BC5_MOUNT_PREFETCH_KIB=0` | 6,293 / 9,272 MiB | 12.2 / 9.7 GiB |
+| t4s19w | 455, prefetch 0, 32 workers, ranged, 256 MiB RAM | 11,400 MiB | 11.7 GiB |
+
+- The decode-ahead more than doubles the decoded data and the private mount's coalescing does not help. Without it and
+  with 32 workers the title got the most data and late reads took 5-9 ms instead of 10-20 (one run).
+- Runs reach gameplay with the map and status bars (t4s17m1, t4s17m2); t4s17m2 at 300 s is the first complete picture.
+  Other moments, also in t4s19w, still miss ground, buildings and bodies: not solved by this rate.
+
+### Correction: step 10's "lean cost" was the scene (2026-12-17 05:10)
+
+A contact sheet of the shots of all 12 lean runs (ab-*, un-lean-*, c-*) shows different scenes. In the routed fight nobody
+steers: the player ends in a dark corner (about 37 fps) or in the open (about 28). ab-b1 (23.0) and c-on1 (22.5) never
+left the menu. c-on1 / c-on2 / c-off1 / c-off2: 22.5 / 28.1 / 30.7 / 31.8 fps; per-thread CPU time per frame is alike on
+and off (`s20-cost.sh`), the renderer thread uses 3.6-4.1 s in 120 s. The two menu runs agree (shared ab-b1 against s16
+c-on1, 180-380 s: 26.7 / 25.0 / 23.4 against 25.9 / 24.9 / 24.6). The 2-3 fps are withdrawn; four menu runs in turns
+(`s22-menu.sh`, `NOKEYS=1`) decide. Earlier single-run comparisons on this fight carry the same error.
+
+### A local disk for the fourth title, tested with the package cache (2026-12-17 05:08-05:35)
+
+The maintainer allowed the cache to leave 61 GiB free for this test (floor word in the runs only; the standing 80 is
+unchanged). s16 d8a49b69, mount 455 with t4s19w's words; 400 s each, GPU lines 0, 80 GB free afterwards.
+
+| Run | Package cache | Title got | Decoded from the NAS | Picture |
+| --- | --- | --- | --- | --- |
+| t4s19w | 9 GB | 11,400 MiB | 11.7 GiB | objects missing |
+| t4s21a | cold (lost to the series before) | 5,608 MiB | 11.9 GiB | loading pictures at 250 s |
+| t4s21b | filled by a | 10,807 MiB | 6.3 GiB | objects missing |
+| t4s21c | filled by a and b, 19 GB | 18,612 MiB | 5.2 GiB | more complete, still bodies and ground missing |
+
+- Warm 10-s windows give 680-1,290 MiB at 1-4 ms per read; windows that go to the NAS give 85-280 MiB at 8-33 ms. The
+  scenes differ between runs, so the cache never holds the whole route: this shows the gain, not a cure.
+- **Reads in flight: 1-4, about 2 on average**, with 99-100 % of the time one outstanding, although a buffer's reads
+  already run 8 at a time (`KYTY_BC5_APR_PARALLEL=8`, default) and the mount has 32 workers. Buffers of one queue run one
+  after another and the read-ahead leaves every buffer with parallel reads to the worker. Next step (12): start the
+  reads of queued buffers early, order of guest writes unchanged.
+
+### bk455: steps 7-10 baked into the shared builds (2026-12-17 06:10)
+
+Second title, lean, its menu (no route keys, `NOKEYS=1`, `s22-menu.sh`), 180-400 s: shared 38.2 / 38.5 fps, s16 with steps
+7-10 37.7 / 39.6. No cost; the maintainer: no difference, it may be published.
+
+- `bk455/bake455.sh`: backup in `~/bc5-work/shared-backup-20261217`, t4s `stage/` and `stage-be/` copied into the shared tree
+  and the backend export, backend and both builds rebuilt; `bk455/undo455.sh` puts the backup back. Shared normal c63370fc
+  -> b1062f72, lean f5e56e40 -> 662ee69a, backend b2fc1766 -> e04bd255, tree 73d93c30 -> b43de1c4.
+- Patch 0012 (`0012-bc5-bake0454-t4s-steps7-10.patch`) is the shared tree's diff for the six files; the backend part is in
+  `backend/` (`ib_chain.hpp`, `direct.hpp`, `cs0439.hpp`, `direct.cpp`, `full_state.cpp`). The backend builds with GCC 15
+  for amdgpu ON and OFF, 343/343 tests (box container, as the CI does).
+- **The series was missing bake 0454's rs454 patch (2026-12-09).** Applied to a clean f266548, the series through 0012
+  gave 698d9a65, not the shared tree. `bake454/0008-bc5-bake0454-rs454.patch`, applied after 0010, gives b43de1c4
+  exactly; it is now 0011. The TREE-DIFF hashes recorded since 12-09 were the shared tree's, with rs454.
+
+Acceptance on the shared builds (boot 22:06:13, 0 GPU lines in every run, 88-90 GB free):
+
+| Run | Build | Result |
+| --- | --- | --- |
+| bk455t4 | normal | fourth title 400 s, 0 MISMATCH; 3D scenes from 250 s, ground and objects still missing (late data) |
+| bk455-t1 / t2 / t3 | normal | 420 s each, presented 24,812 / 9,931 / 8,984, 0 MISMATCH, pictures right (title 2 in its menu) |
+| bk455-l1 | lean | 59.5 fps 60-380 s (bk454t1 58.4) |
+| bk455-m2 | lean | second title's menu 39.5 fps |
+| bk455-l3 | lean | 20.2 fps (bk454t3 22.9) |
+
+Third title, lean, old shared (backup f5e56e40) and new in turns (`s24-t3.sh`), 60-380 s: old 23.1, new 23.3, old 23.2,
+new 21.9. Not a constant cost (one new run equals the old), but two of three new runs are lower: open, to be measured on
+more runs. The first try of this series is void: the backup binary was not named kyty_emulator, the runner did not see
+it, stopped the queue and left the run going (stopped by pid).
+
+Step 12 (er454, `BC5_0454_EARLY_READS`): written and checked offline (stand-in, 112 seeds), files in `t4s/er454/` on
+the box; not built. Work paused by the maintainer after this bake.

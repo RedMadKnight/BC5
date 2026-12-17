@@ -1,0 +1,107 @@
+--- a/src/graphics/host_gpu/renderer/cache/gpuResourceManager.cpp
++++ b/src/graphics/host_gpu/renderer/cache/gpuResourceManager.cpp
+@@ -4,9 +4,36 @@
+ #include "graphics/guest_gpu/graphicsRun.h"
+ #include "graphics/host_gpu/renderer/commandScheduler.h"
+ 
++#include <atomic> // exp 0454 (tag un454)
++#include <chrono> // exp 0454 (tag un454)
++#include <cstdio> // exp 0454 (tag un454)
+ #include <cstdlib>
+ #include <cstring>
+ namespace Libs::Graphics {
++
++// exp 0454 (tag un454): BC5_0454_UNMAP_NOWAIT, on unless "0", direct mode only, normal and lean. A guest unmap does not
++// wait for the renderer thread's turn. The wait was a whole presented frame per memory command, under the guest memory
++// lock (exp 0167; exp 0451 u29j, where tag ui451 removed it first; HANDOFF F221, F957). The PS5's memory commands do
++// not wait for a renderer. See UnmapMemory for what keeps the order.
++static bool Un454On() {
++	static const bool v = [] {
++		const char* e  = std::getenv("BC5_0454_UNMAP_NOWAIT");
++		const char* m  = std::getenv("BC5_GC_MODE");
++		const bool  on = (e == nullptr || std::strcmp(e, "0") != 0) && m != nullptr && std::strcmp(m, "direct") == 0;
++		std::fprintf(stderr, "[bc5] exp 0454 (tag un454): a guest unmap %s the renderer thread\n", on ? "does not wait for" : "waits for");
++		return on;
++	}();
++	return v;
++}
++#ifndef BC5_LEAN // exp 0454 (tag sb454): read by libAmpr.cpp's 10-s line
++static std::atomic<uint64_t> g_un454_queued {0}, g_un454_waited {0}, g_un454_done {0}, g_un454_late_max {0};
++static uint64_t Un454Now() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++void Bc5UnmapCounts454(uint64_t* queued, uint64_t* waited, uint64_t* done, uint64_t* late_max_ns) {
++	*queued = g_un454_queued.load(), *waited = g_un454_waited.load(), *done = g_un454_done.load(), *late_max_ns = g_un454_late_max.exchange(0);
++}
++#endif
+ 
+ GpuResourceManager::GpuResourceManager(GraphicContext& graphics, CommandScheduler& scheduler)
+     : m_scheduler(scheduler), m_buffer_cache(graphics, scheduler, m_page_manager, m_texture_cache),
+@@ -83,6 +110,35 @@
+ 		unmap();
+ 		return;
+ 	}
++	// exp 0454 (tag un454): when the renderer never protected a page near the range, the notice only drops cache entries,
++	// so it goes into the renderer's own command queue and the caller goes on. The order holds: that queue is first in,
++	// first out, and its commands run before a submission that is queued later (a flip of what the title maps here next).
++	// The mapped ranges change here, at once, so a map of the same range that follows cannot be undone by a late notice.
++	// With a protected page near, the caller waits as before: the page must be unprotected while it is still mapped.
++	if (Un454On() && !m_page_manager.MayHaveWatchers(vaddr, size)) {
++		{
++			std::lock_guard lock(m_mapped_ranges_mutex);
++			m_mapped_ranges.Subtract(vaddr, size);
++		}
++#ifndef BC5_LEAN
++		g_un454_queued++;
++		const uint64_t t0 = Un454Now();
++#endif
++		m_gpu->SendCommand([=, this] {
++			m_buffer_cache.UnmapMemory(vaddr, size);
++			m_texture_cache.UnmapMemory(vaddr, size);
++			m_page_manager.OnGpuUnmap(vaddr, size);
++#ifndef BC5_LEAN
++			const uint64_t late = Un454Now() - t0;
++			for (uint64_t o = g_un454_late_max.load(); late > o && !g_un454_late_max.compare_exchange_weak(o, late);) {}
++			g_un454_done++;
++#endif
++		});
++		return;
++	}
++#ifndef BC5_LEAN
++	g_un454_waited++;
++#endif
+ 	m_gpu->SendCommandSync(unmap);
+ }
+ 
+--- a/src/graphics/host_gpu/pageManager.cpp
++++ b/src/graphics/host_gpu/pageManager.cpp
+@@ -370,6 +370,18 @@
+ template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&);
+ template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&);
+ 
++bool PageManager::MayHaveWatchers(uint64_t vaddr, uint64_t size) const noexcept { // exp 0454 (tag un454)
++	if (size == 0 || vaddr >= ADDRESS_SIZE || size > ADDRESS_SIZE - vaddr) {
++		return true;
++	}
++	for (uint64_t region = vaddr / REGION_SIZE; region <= (vaddr + size - 1) / REGION_SIZE; region++) {
++		if (m_impl->regions[region].load(std::memory_order_acquire) != nullptr) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void PageManager::OnGpuMap(uint64_t, uint64_t) {}
+ 
+ void PageManager::OnGpuUnmap(uint64_t, uint64_t) {}
+--- a/src/graphics/host_gpu/pageManager.h
++++ b/src/graphics/host_gpu/pageManager.h
+@@ -24,6 +24,8 @@
+ 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
+ 	template <bool track, bool is_read = false>
+ 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
++	// exp 0454 (tag un454): false only when no page in the 4 MiB regions of the range was ever watched. Takes no lock.
++	[[nodiscard]] bool MayHaveWatchers(uint64_t vaddr, uint64_t size) const noexcept;
+ 	void OnGpuMap(uint64_t vaddr, uint64_t size);
+ 	void OnGpuUnmap(uint64_t vaddr, uint64_t size);
+ 

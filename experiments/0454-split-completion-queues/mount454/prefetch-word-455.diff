@@ -1,0 +1,25 @@
+--- src/bc5-mount/src/tune.rs	2026-12-09 20:19:07.000000000 +0100
++++ src455/bc5-mount/src/tune.rs	2026-12-16 23:34:52.037501097 +0100
+@@ -43,6 +43,11 @@
+     })
+ }
+ 
++/// `BC5_MOUNT_PREFETCH_KIB` in bytes (experiment 0454 step 11; 0: no decode-ahead), `default` without the word.
++pub fn prefetch_bytes(default: u64) -> u64 {
++    number("BC5_MOUNT_PREFETCH_KIB").map_or(default, |k| k.min(COALESCE_KIB_MAX) << 10)
++}
++
+ /// `BC5_MOUNT_COALESCE_KIB` in bytes (0: off), at most [`COALESCE_KIB_MAX`] KiB.
+ pub fn coalesce_bytes() -> u64 {
+     number("BC5_MOUNT_COALESCE_KIB").map_or(0, |k| k.min(COALESCE_KIB_MAX) << 10)
+--- src/bc5-mount/src/fuse.rs	2026-12-09 20:06:27.000000000 +0100
++++ src455/bc5-mount/src/fuse.rs	2026-12-16 23:34:52.032582928 +0100
+@@ -403,7 +403,7 @@
+     let fs = Bc5Fs {
+         tree: Arc::new(tree),
+         pool: Pool::new(worker_count()),
+-        prefetch: PREFETCH,
++        prefetch: crate::tune::prefetch_bytes(PREFETCH),
+         streams: HashMap::new(),
+         uid: 0,
+         gid: 0,

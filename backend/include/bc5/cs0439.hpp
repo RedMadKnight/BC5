@@ -8,7 +8,7 @@
 //                                 root tracker keeps the current context valid (snapshot taken as before, pop restores
 //                                 it). In pieces without PIECE_STATE_STACK only the push changes; their pops still clear.
 //                                 TODO(verify): the console's cmd 1 semantics (PAL separates push 1 from push_clear 3).
-//   BC5_0439_PIECE_STATE_STACK=1  the root's tracker also runs over the GFX job's pieces (chained and called IBs) in their
+//   BC5_0439_PIECE_STATE_STACK    (on unless "0" since exp 0454, tag rc454e) the root's tracker also runs over the GFX job's pieces (chained and called IBs) in their
 //                                 collected order (TODO(verify): equals execution order for chains, not for calls in the
 //                                 middle of a piece); a piece's pop becomes the restore of the pushed context. Room for it
 //                                 is reserved at layout (2048 dwords per pop outside COND_EXEC); the referencing
@@ -61,7 +61,10 @@ inline const Env &env() {
         Env v;
         v.count = on("BC5_0439_CS_COUNT");
         v.push_no_clear = on("BC5_0439_PUSH_NO_CLEAR");
-        v.piece_stack = on("BC5_0439_PIECE_STATE_STACK");
+        { // exp 0454 (tag rc454e): on unless "0"
+            const char *s = std::getenv("BC5_0439_PIECE_STATE_STACK");
+            v.piece_stack = s == nullptr || *s == 0 || std::strcmp(s, "0") != 0;
+        }
         v.pass_cc = on("BC5_0439_PASS_CONTEXT_CONTROL");
         v.cond_pop_nop = on("BC5_0439_COND_POP_NOP");
         v.cc_census = on("BC5_0439_CC_CENSUS");

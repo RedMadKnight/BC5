@@ -1,0 +1,1055 @@
+--- bc5LleAgc.baked.cpp
++++ bc5LleAgc.rc454e.cpp
+@@ -1393,6 +1393,20 @@
+ static void chain_observe(); // the title can observe the GPU now (submit done / wait idle / an event-queue wait): every held chain is submitted
+ static void chain_soft_push_copy(const uint32_t* dwords, uint32_t n, const char* kind);
+ static void chain_soft_push(const uint32_t* dwords, uint32_t n, const char* kind); // a soft-CP replay to post once the chain holding the buffer is submitted
++// exp 0454 (tag rc454): BC5_0454_REWIND_CONT, the continuation of a graphics stream that stops at a REWIND with VALID clear
++// (defined in front of Direct::submit). The two runners are set by the code that owns the submit ioctl and the flip call.
++static std::atomic<int> g_rc454_cuts {0};                                        // REWINDs of open ends the soft CP's replay must not pass
++static bool rc454_cut(const uint32_t* rewind);                                   // the soft CP at a REWIND
++static bool rc454_hold(int what, const uint32_t* p, uint32_t n, const char* kind); // true: queued behind an open end, the caller returns
++static bool rc454_hold_flip(int h, int i, int m, int64_t a);                     // the same for an EOP flip call
++static void rc454_call_end();                                                    // at the end of a submit ioctl
++static bool rc454_gate_release();                                                // the flip gate lets go while the queue stands at a REWIND
++static bool rc454_runner();                                                      // tag rc454b: this thread is bc5-rwcont (no wait at the flip gate)
++static void rc454_exit_line();
++static std::mutex g_rc454_gate;                                                  // tag rc454d: one graphics submit at a time, from the hold check until its open end is recorded
++static thread_local std::unique_lock<std::mutex>* t_rc454_gate = nullptr;        // this thread's, let go by rc454::submit_end
++static void (*g_rc454_run)(int what, const uint32_t* p, uint32_t n, const char* kind) = nullptr;
++static void (*g_rc454_run_flip)(int h, int i, int m, int64_t a)                      = nullptr;
+ // The doorbell-queue consumer (source 1) keeps waiting for its own jobs and runs its soft-CP
+ // pass itself: a compute buffer may end in a wait for the next frame's label, and that wait has
+ // to block the compute queue and nothing else (run 110: on a shared completion thread it held
+@@ -3045,6 +3059,7 @@
+ 					if (!done) r3gpu_cond_write(buf, i, len);
+ 					break;
+ 				case IT_REWIND: // G4 (BC5_R3_REWIND_CATCH): counted, not executed
++					if (Direct::g_rc454_cuts.load(std::memory_order_relaxed) != 0 && Direct::rc454_cut(buf + i)) return; // exp 0454 (tag rc454d): the job in front of an open end stops at this address, and so does its replay, whatever VALID says by now
+ 					if (r3gpu().rewind) r3gpu_rewind(buf, i, num_dwords, len);
+ 					g_skipped[op & 0xffu]++;
+ 					break;
+@@ -6717,6 +6732,7 @@
+ #endif
+ struct C105Ent {
+ 	uint64_t                gen = 0;
++	uint64_t                view = 0; // exp 0454 (tag rc454d): the RewindView the walk was made under (0: none)
+ 	const uint32_t*         ib  = nullptr;
+ 	size_t                  n = 0, isz = 0;
+ 	const void*             idx = nullptr;
+@@ -6729,7 +6745,7 @@
+ 	const uint64_t gen = g_c105_gen.load(std::memory_order_relaxed);
+ 	auto           cov = [&idx](uint64_t a, uint64_t b) { return covered_sorted(idx, a, b); };
+ 	for (const C105Ent& e: t_c105) {
+-		if (e.gen != gen || e.ib != ib || e.n != n || e.idx != &idx || e.keep.get() != &idx) continue; // tag c105b
++		if (e.gen != gen || e.view != bc5::ib_chain::RewindView::current_id() || e.ib != ib || e.n != n || e.idx != &idx || e.keep.get() != &idx) continue; // tag c105b
+ #ifndef BC5_LEAN
+ 		{ // the proof: the cached walk equals a fresh one
+ 			const auto f  = bc5::ib_chain::collect(ib, n, cov, true);
+@@ -6754,7 +6770,7 @@
+ 	if (cur.get() != &idx) return r; // an older snapshot: walked fresh, not cached
+ 	C105Ent&  e = t_c105[t_c105_next++ & 7u];
+ 	e.keep = std::move(cur);
+-	e.gen = gen; e.ib = ib; e.n = n; e.idx = &idx; e.isz = idx.size();
++	e.gen = gen; e.view = bc5::ib_chain::RewindView::current_id(); e.ib = ib; e.n = n; e.idx = &idx; e.isz = idx.size();
+ 	e.r   = r;
+ 	return r;
+ }
+@@ -10886,6 +10902,7 @@
+ // completes, and what cannot (tag ex448c) is released as the OS would end the queues. A job the GPU does not finish
+ // otherwise is a fence timeout on the completion thread and its fault record.
+ static void pl439_exit_drain() {
++	rc454_exit_line(); // exp 0454 (tag rc454): the continuation's own count
+ 	if (ex448_ladder()) {
+ 		pl439_exit_drain_ladder();
+ 		return;
+@@ -17052,9 +17069,9 @@
+ 			for (int b = 0; b < 64; b++) s += std::max(0, g_flip_pending[b].load());
+ 			return s;
+ 		};
+-		if (gate && in_flight() >= kDepth) {
++		if (gate && in_flight() >= kDepth && !rc454_runner()) { // exp 0454 (tag rc454b): bc5-rwcont's held flip was paced at the title's call
+ 			const uint64_t t0 = SoftCp::now_ns();
+-			while (in_flight() >= kDepth && !g_pl_exit.load()) {
++			while (in_flight() >= kDepth && !g_pl_exit.load() && !rc454_gate_release()) { // exp 0454 (tag rc454): not while the queue stands at an open REWIND
+ 				ec451_claim();
+ 				{
+ 					std::lock_guard lk(g_ef_mu);
+@@ -17114,12 +17131,559 @@
+ 	ef_run_due(); // a request matched before the call (and anything due behind it) completes now
+ 	return true;
+ }
++// ---- exp 0454 (tag rc454): the continuation of a graphics stream that stops at a REWIND with VALID clear ----
++// BC5_0454_REWIND_CONT, on unless "0" (std::getenv: lean too); inert when BC5_DIRECT_IB_CHAIN is off (no chain rule).
++//
++// What the console does. REWIND (type 3, opcode 0x59, header 0xc0005900, 2 dwords; dword 1 bit 31 VALID, bit 24
++// OFFLOAD_ENABLE: backend/src/reimpl/agc_dcb.cpp:767-768, agc_patch.cpp:182-187; Mesa sid.h:206 names the opcode) with
++// VALID clear stops the graphics queue's command processor at that packet. It polls the dword; when the CPU sets VALID
++// it fetches the words behind the packet afresh and goes on (measured on this GPU's own CP: experiments/0451-fourth-title/
++// rewind-test/README.md; the open-source emulators AnyPS5, KytyPS5 and shadPS4 do the same on their CP threads). The
++// submit call does not wait: the title's thread goes on, and everything submitted to that queue later stands behind the
++// parked stream.
++//
++// What some titles build with it: a frame's stream in pieces, each ending in a link stub: a RELEASE_MEM, a REWIND with
++// VALID clear, and an INDIRECT_BUFFER chain packet with no address and no size. The title writes the next piece later,
++// writes its address and size into the chain packet and then sets VALID (experiments/0454-split-completion-queues/
++// RUNS.md, "rw454": 2,046 of 2,047 open ends joined 0.6-34 ms after the submit).
++//
++// What the GPU path did: the job is a copy made at the submit; the policy drops REWIND and direct.cpp NOPs the empty
++// chain (tag ib439), so the pieces joined later never ran on the GPU. The soft CP's replay after the fence: with rs454
++// (BC5_0454_REPLAY_SUBMITTED_WORDS, the default) it reads the job's copy of the words, taken when the marks were made,
++// just after the kernel call, so it sees the link empty and stops there: the joined pieces' releases and events were
++// then made by nobody. Where it reads guest memory instead (rs454 off, a failed submission, a piece with no copy), or
++// when the title joined before the copy was taken, it followed the link and ran their memory writes on the CPU.
++//
++// The rule here (fourth revision, tag rc454d; the first three decided by walks of the title's live memory):
++//   1. One answer per REWIND per submit. Direct::submit opens a bc5::ib_chain::RewindView for a dcb or hib buffer before its
++//      first walk. Each REWIND dword of the stream is then read once, by whichever walk reaches it first, and every walk of
++//      this submit (the flip markers, the state tracker, the label writes, ..., and the backend's copy) takes that answer.
++//      VALID clear: the stream ends there, whatever the words behind it say, as for the console's CP. VALID set: the words
++//      behind it were written before it, so all the walks read the same ones. Before, each walk read the links for itself:
++//      on the fourth title the unit's walks and the backend's copy saw streams of different lengths in one submit (c105
++//      MISMATCH lines), so a job could hold pieces the state tracker and the writer tables had not seen.
++//   2. The backend says in SubmitResult::stop at which REWIND the job's stream ends. submit_end makes exactly one record
++//      from it. While a record lives the graphics queue is HELD: every later cc/hib/dcb buffer and every EOP flip call is
++//      put into one FIFO and its call returns at once, as the console's call does. One graphics submit runs at a time, from
++//      its hold check until its record is made (g_rc454_gate), so no other thread's buffer goes in between.
++//   3. One host thread, bc5-rwcont, stands where the console's CP stands: it polls the record's VALID dword (50 us, then
++//      200 us), from when the submitting call has returned (the replay of the part in front is posted; after 3 s anyway, the
++//      last resort, never silent). When VALID is set it goes on behind the REWIND as the CP would: a chain packet there is
++//      followed, its target is submitted as a dcb; other packets are submitted as they lie. The same rule holds for that
++//      submit, so it may record the next open end; then the thread stands at that one.
++//   4. When no record is left the thread runs the FIFO in order; an item that records an open end stops the run again.
++//   5. The soft CP's replay of the part in front ends at the same address (a "cut" at the REWIND, from the same result),
++//      whatever VALID says by then. The continuation's replay has its own marks.
++//   6. An EOP flip call is paced in the title's thread (the flip gate, tag fg451, with the held flips counted) before it
++//      is queued; bc5-rwcont does not wait at the gate. The completion call of a flip that was already requested
++//      (t_ef_completing) is never queued.
++// Left as before: a REWIND with VALID clear inside a COND_EXEC range (the CP may skip it; counted) and one inside a
++// called IB (bit 20 clear; a record could not say where the caller goes on). Compute queues are not touched.
++// The trigger is run-time state only (the REWIND's VALID). Never a title id. With the word at 0 no view is opened and every
++// walk and the backend read what they read before.
++namespace rc454 {
++struct Rec {
++	uint64_t                  id     = 0;
++	bc5::ib_chain::RewindStop stop;           // the guest piece, its dwords, the REWIND's dword in it
++	uint32_t                  sig    = 0;     // the words in front of the REWIND (the stub's memory is used again in later frames)
++	uint64_t                  t_open = 0;     // ns
++	bool                      armed  = false; // the submitting call has returned: the replay of the part in front is posted
++};
++struct Item {
++	int             what = 0; // 0 a raw buffer (submit_raw), 1 an IB packet's target (submit_ib_packet), 2 an EOP flip call
++	const uint32_t* p    = nullptr;
++	uint32_t        n    = 0;
++	const char*     kind = nullptr;
++	int             h = 0, i = 0, m = 0;
++	int64_t         a = 0;
++};
++struct Cut {
++	const uint32_t* rewind = nullptr;
++	uint64_t        t    = 0;
++};
++static std::mutex              g_mu;
++static std::condition_variable g_cv;
++static std::deque<Rec>         g_recs;  // under g_mu; the front is the one the queue stands at
++static std::deque<Item>        g_items; // under g_mu; what the queue holds behind it, in call order
++static std::deque<std::shared_ptr<const std::vector<uint32_t>>> g_owned; // under g_mu: copies of held buffers that lay in a call's arguments
++static uint64_t                g_next_id = 0; // under g_mu
++static std::atomic<int>        g_active {0};  // live records + held items not yet run; not 0 = the graphics queue is held
++static std::atomic<int>        g_flips_now {0}; // tag rc454b: EOP flips held and not yet requested by bc5-rwcont
++static std::mutex              g_cut_mu;
++static std::vector<Cut>        g_cuts; // under g_cut_mu; its size is g_rc454_cuts
++static thread_local bool                  t_runner = false; // bc5-rwcont
++static thread_local std::vector<uint64_t> t_new;            // records made in this thread's current call, not armed yet
++static thread_local bc5::ib_chain::RewindStop t_stop; // tag rc454d: where the last graphics job of this thread's current submit stopped (Device::submit's result)
++static std::atomic<uint64_t> g_seen {0}, g_conts {0}, g_conts_open {0}, g_held {0}, g_held_flips {0}, g_gone {0}, g_ended {0}, g_unmapped {0}, g_empty {0}, g_other {0}, g_late_arm {0},
++    g_dropped {0}, g_max_wait_ns {0}, g_gate {0}, g_nojob {0}, g_filled {0}, g_paced {0}, g_compl {0};
++static std::atomic<uint64_t> g_held_k[4]; // tag rc454b: held so far by kind: cc, hib, dcb (and any other buffer), EOP flip
++static std::atomic<int>      g_now_k[4];  // the same, in the queue now
++
++#ifndef BC5_LEAN // tag rc454b: the last 8 events, for the fault record (a diagnostic, not in lean)
++struct Ev {
++	uint64_t t = 0, id = 0, x = 0;
++	char     c = 0;
++};
++static std::mutex g_ev_mu;
++static Ev         g_ev[8];
++static unsigned   g_ev_n = 0;
++// O an open end recorded (x: the REWIND's address); C a continuation submitted (x: the target); N closed with no continuation;
++// H held (x: kind 0 cc, 1 hib, 2 dcb, 3 flip); X a held item run by bc5-rwcont (x: kind); L the last resort after 3 s
++static void ev(char c, uint64_t id, uint64_t x) {
++	std::lock_guard lk(g_ev_mu);
++	Ev& e = g_ev[g_ev_n++ & 7u];
++	e.t = SoftCp::now_ns(), e.id = id, e.x = x, e.c = c;
++}
++#else
++static void ev(char, uint64_t, uint64_t) {}
++#endif
++static int kind_of(const Item& it) {
++	if (it.what == 2) return 3;
++	if (it.kind != nullptr && std::strcmp(it.kind, "cc") == 0) return 0;
++	if (it.kind != nullptr && std::strcmp(it.kind, "hib") == 0) return 1;
++	return 2;
++}
++
++static bool on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0454_REWIND_CONT");
++		const bool  b = !(e != nullptr && e[0] == '0' && e[1] == 0) && bc5::ib_chain::enabled();
++#ifndef BC5_LEAN
++		std::fprintf(stderr, "[bc5] exp 0454 (tag rc454): BC5_0454_REWIND_CONT=%d (%s)\n", b ? 1 : 0,
++		             b ? "a graphics stream that stops at a REWIND with VALID clear is continued when the title sets VALID; later graphics submits and EOP flips are held behind it; revision d: each REWIND is read once per submit, for every walk and the backend's copy"
++		               : "off: REWIND is dropped and an empty chain NOP-ed, as before");
++#endif
++		return b;
++	}();
++	return v;
++}
++// At most the 64 words in front of the REWIND: enough to tell a reused stub, cheap enough to read at every poll.
++static uint32_t sig_of(const uint32_t* piece, size_t at) {
++	const volatile uint32_t* p = piece;
++	uint32_t                 h = 2166136261u;
++	for (size_t q = at > 64 ? at - 64 : 0; q < at; q++) h = (h ^ p[q]) * 16777619u;
++	return h;
++}
++static void cut_add(const uint32_t* rewind) {
++	std::lock_guard lk(g_cut_mu);
++	const uint64_t  now = SoftCp::now_ns();
++	for (Cut& c: g_cuts)
++		if (c.rewind == rewind) {
++			c.t = now;
++			return;
++		}
++	g_cuts.push_back({rewind, now});
++	g_rc454_cuts.store(static_cast<int>(g_cuts.size()));
++}
++static void cut_remove(const uint32_t* rewind) {
++	std::lock_guard lk(g_cut_mu);
++	std::erase_if(g_cuts, [rewind](const Cut& c) { return c.rewind == rewind; });
++	g_rc454_cuts.store(static_cast<int>(g_cuts.size()));
++}
++static void runner();
++// Direct::submit_now: the backend's result for a job of this thread's current graphics submit.
++static void at_job(const bc5::direct::SubmitResult& r) {
++	if (r.stop.open()) t_stop = r.stop;
++}
++// Direct::submit, at its end, for a dcb or hib submitted under `view`: does its stream stop at a REWIND? The walk asks the
++// view, so it reads no REWIND again and gives what the backend's copy of this submit gives. The thread's chain is sent
++// (nothing may be added behind an open end) and the one record is made while the graphics gate is still held.
++static void submit_end(const bc5::ib_chain::RewindView& view, const uint32_t* ib, uint32_t num) {
++	const std::shared_ptr<const bc5::direct::MappingIndex> maps = g_dev ? g_dev->sorted_mappings() : nullptr;
++	bc5::ib_chain::RewindStop                              stop = view.root_stop();
++	if (!stop.open() && maps) stop = c105_collect(ib, num, *maps).stop;
++	if (view.conditional() != 0) g_other += view.conditional();
++	if (stop.open()) {
++		if (chain_on()) chain_flush(12);
++		if (t_stop.rewind() != stop.rewind() || !t_stop.open()) { // no job with this end reached the backend (a refused or skipped submit): the rest must still run
++			const uint64_t k = ++g_nojob;
++			if (k <= 8 || (k & (k - 1)) == 0) // never silent, in lean too
++				std::fprintf(stderr, "[bc5] exp 0454 (tag rc454d): the stream of a dcb of %u dwords at %p stops at the REWIND at %p, but its job's result names %p; it is continued all the same (%" PRIu64 " such so far)\n", num,
++				             static_cast<const void*>(ib), static_cast<const void*>(stop.rewind()), static_cast<const void*>(t_stop.open() ? t_stop.rewind() : nullptr), k);
++		}
++		Rec r;
++		r.stop   = stop;
++		r.sig    = sig_of(stop.piece, stop.at);
++		r.t_open = SoftCp::now_ns();
++		cut_add(stop.rewind()); // before the buffer's replay is posted: it must not pass the REWIND
++		{
++			std::lock_guard lk(g_mu);
++			r.id = ++g_next_id;
++			if (t_runner) g_recs.push_front(r); // the continuation's own next end: the queue stands there next
++			else g_recs.push_back(r);
++			g_active.fetch_add(1);
++		}
++		t_new.push_back(r.id);
++		ev('O', r.id, reinterpret_cast<uint64_t>(stop.rewind()));
++		const uint64_t k = ++g_seen;
++		static std::once_flag started;
++		std::call_once(started, [] { std::thread(runner).detach(); });
++#ifndef BC5_LEAN
++		const volatile uint32_t* p      = stop.rewind();
++		const bool               filled = stop.rest_n() >= 4 && (p[2] >> 30u) == 3 && ((p[2] >> 8u) & 0xffu) == 0x3f && (p[5] & 0xfffffu) != 0 && (p[1] >> 31u) == 0; // the link is there and VALID is still clear (read in this order)
++		if (filled) g_filled++;
++		if (k <= 16 || (k & (k - 1)) == 0)
++			std::fprintf(stderr, "[bc5] exp 0454 (tag rc454): open end %" PRIu64 " (t %.3f s): a dcb of %u dwords at %p stops at a REWIND with VALID clear at %p (at +%zu of a piece of %zu dwords at %p); the graphics queue is held\n", k, timing_now(), num,
++			             static_cast<const void*>(ib), static_cast<const void*>(stop.rewind()), stop.at, stop.n, static_cast<const void*>(stop.piece));
++#else
++		(void)k;
++#endif
++	}
++	t_stop = {};
++	if (t_rc454_gate != nullptr && t_rc454_gate->owns_lock()) t_rc454_gate->unlock(); // a later graphics submit sees the record
++}
++// The REWIND now: 0 VALID clear, 1 VALID set, 2 the memory is unmapped or holds other words (the title took the buffer back).
++static int look(const Rec& r) {
++	const std::shared_ptr<const bc5::direct::MappingIndex> maps = g_dev ? g_dev->sorted_mappings() : nullptr;
++	if (!maps || !covered_sorted(*maps, reinterpret_cast<uint64_t>(r.stop.piece), static_cast<uint64_t>(r.stop.n) * 4)) return 2;
++	const volatile uint32_t* p = r.stop.rewind();
++	const uint32_t           h = p[0];
++	if ((h >> 30u) != 3 || ((h >> 8u) & 0xffu) != 0x59 || ((h >> 16u) & 0x3fffu) != 0 || sig_of(r.stop.piece, r.stop.at) != r.sig) return 2;
++	if ((p[1] >> 31u) == 0) return 0;
++	std::atomic_thread_fence(std::memory_order_acquire); // what the title wrote before VALID is read after it
++	return 1;
++}
++// bc5-rwcont at the front record: the console's CP at the REWIND.
++static void stand_at(const Rec& r) {
++	int      state = 0;
++	uint64_t said  = 0;
++	for (uint64_t polls = 0;; polls++) {
++		if (g_pl_exit.load()) return; // the exit: nothing new is submitted (tag ex448); the record is counted as open at the exit
++		state = look(r);
++		if (state != 0) break;
++		const uint64_t waited = SoftCp::now_ns() - r.t_open;
++		if (waited >= 1'000'000'000ull && (said == 0 || waited - said >= 10'000'000'000ull)) { // an anomaly: in lean too
++			said = waited;
++			std::fprintf(stderr, "[bc5] exp 0454 (tag rc454): the REWIND at %p has had no VALID for %.1f s; the graphics queue stands there, as the console's would (%d held behind it)\n",
++			             static_cast<const void*>(r.stop.rewind()), static_cast<double>(waited) / 1e9, g_active.load() - 1);
++		}
++		std::this_thread::sleep_for(std::chrono::microseconds(polls < 64 ? 50 : 200));
++	}
++	const uint64_t waited = SoftCp::now_ns() - r.t_open;
++	uint64_t       a      = 0;
++	uint32_t       tn     = 0;
++	bool           mapped = false, ended = false;
++	if (state == 1) { // on behind the REWIND, as the CP: through a chain packet, or with the packets that lie there
++		const volatile uint32_t* p  = r.stop.rest();
++		const uint32_t           rn = static_cast<uint32_t>(r.stop.rest_n());
++		const uint32_t           op = rn >= 4 && (p[0] >> 30u) == 3 ? (p[0] >> 8u) & 0xffu : 0;
++		if (rn == 0) {
++			ended = true;
++		} else if ((op == 0x3f || op == 0x33) && bc5::ib_chain::is_chain(p[3])) {
++			a  = (static_cast<uint64_t>(p[1]) & ~3ull) | (static_cast<uint64_t>(p[2] & 0xffu) << 32u);
++			tn = p[3] & 0xfffffu;
++		} else {
++			a  = reinterpret_cast<uint64_t>(r.stop.rest());
++			tn = rn;
++		}
++		if (a != 0 && tn != 0) {
++			const std::shared_ptr<const bc5::direct::MappingIndex> maps = g_dev ? g_dev->sorted_mappings() : nullptr;
++			mapped = maps && covered_sorted(*maps, a, static_cast<uint64_t>(tn) * 4);
++		}
++	}
++	{
++		std::lock_guard lk(g_mu);
++		std::erase_if(g_recs, [&r](const Rec& x) { return x.id == r.id; });
++	}
++	if (state == 1 && ended) {
++		g_ended++; // nothing behind the REWIND in its piece: the stream ended there
++	} else if (state == 1 && mapped && g_rc454_run != nullptr) {
++		for (uint64_t mx = g_max_wait_ns.load(); waited > mx && !g_max_wait_ns.compare_exchange_weak(mx, waited);) {
++		}
++		const uint64_t k     = ++g_conts;
++		const uint64_t seen0 = g_seen.load();
++		ev('C', r.id, a);
++		g_rc454_run(1, reinterpret_cast<const uint32_t*>(a), tn, "dcb"); // as an IB packet's target: a first dword of 0 is no reason to drop it
++		const bool again = g_seen.load() != seen0; // (a racing title thread's open end counts here too: a count only)
++		if (again) g_conts_open++;
++#ifndef BC5_LEAN
++		if (k <= 16 || (k & (k - 1)) == 0)
++			std::fprintf(stderr, "[bc5] exp 0454 (tag rc454): continuation %" PRIu64 " (t %.3f s): VALID set %.2f ms after the submit at %p; %u dwords at 0x%" PRIx64 " submitted as a dcb; it %s; %d held behind it\n",
++			             k, timing_now(), static_cast<double>(waited) / 1e6, static_cast<const void*>(r.stop.rewind()), tn, a, again ? "ends at another open stub" : "is closed", g_active.load() - 1);
++#else
++		(void)k;
++#endif
++	} else {
++		const char* why = state == 2 ? "the REWIND's memory was unmapped or holds other words" : (a == 0 || tn == 0) ? "VALID was set with an empty link behind it" : mapped ? "no runner" : "the link's target is not GPU-mapped";
++		(state == 2 ? g_gone : (a == 0 || tn == 0) ? g_empty : g_unmapped)++;
++		ev('N', r.id, a);
++		const uint64_t c = g_gone.load() + g_empty.load() + g_unmapped.load();
++		if (c <= 16 || (c & (c - 1)) == 0) // never silent, in lean too: work may be missing behind this end
++			std::fprintf(stderr, "[bc5] exp 0454 (tag rc454): the open end at %p is closed with NO continuation after %.2f ms: %s (link 0x%" PRIx64 ", %u dwords); %" PRIu64 " such so far\n",
++			             static_cast<const void*>(r.stop.rewind()), static_cast<double>(waited) / 1e6, why, a, tn, c);
++	}
++	g_active.fetch_sub(1); // after the continuation is with the kernel: a title thread that reads 0 here submits behind it
++}
++static void runner() {
++	pthread_setname_np(pthread_self(), "bc5-rwcont");
++	t_runner = true;
++	for (;;) {
++		Rec  r;
++		Item it;
++		int  todo = 0;
++		{
++			std::unique_lock lk(g_mu);
++			for (;;) {
++				if (g_pl_exit.load()) return; // the exit: what is held is not submitted any more (counted at the exit line)
++				if (!g_recs.empty()) {
++					Rec& f = g_recs.front();
++					if (!f.armed) {
++						// Not before the submitting call has returned (its job is with the kernel, its replay is posted): the
++						// continuation goes behind both. The last resort after 3 s is an anomaly, never silent (lean too).
++						const uint64_t age = SoftCp::now_ns() - f.t_open;
++						if (age >= 3'000'000'000ull) {
++							const uint64_t k = ++g_late_arm;
++							ev('L', f.id, 2);
++							if (k <= 8 || (k & (k - 1)) == 0)
++								std::fprintf(stderr, "[bc5] exp 0454 (tag rc454b): the open end at %p: its submitting call has not returned after %.1f s; bc5-rwcont stands at it now, the order of the two replays is not known (%" PRIu64 " such so far)\n",
++								             static_cast<const void*>(f.stop.rewind()), static_cast<double>(age) / 1e9, k);
++							f.armed = true;
++						}
++					}
++					if (f.armed) {
++						r    = f;
++						todo = 1;
++						break;
++					}
++					g_cv.wait_for(lk, std::chrono::microseconds(200));
++					continue;
++				}
++				if (!g_items.empty()) {
++					it = g_items.front();
++					g_items.pop_front();
++					todo = 2;
++					break;
++				}
++				g_cv.wait(lk);
++			}
++		}
++		if (g_pl_exit.load()) { // the exit: what is held is not submitted any more
++			if (todo == 2) g_dropped++;
++			return;
++		}
++		if (todo == 1) {
++			stand_at(r);
++			continue;
++		}
++		const int kd = kind_of(it);
++		ev('X', 0, static_cast<uint64_t>(kd));
++		if (it.what == 2) {
++			if (g_rc454_run_flip != nullptr) g_rc454_run_flip(it.h, it.i, it.m, it.a); // no gate here (rc454_runner): it was paced at the title's call
++			g_flips_now.fetch_sub(1); // after the request: until then the gate counts it as held, from then as pending
++		} else if (g_rc454_run != nullptr) {
++			g_rc454_run(it.what, it.p, it.n, it.kind);
++		}
++		g_now_k[kd].fetch_sub(1);
++		g_active.fetch_sub(1);
++	}
++}
++static bool hold(const Item& in) {
++	if (t_runner || g_active.load(std::memory_order_acquire) == 0 || g_pl_exit.load()) return false;
++	Item      it = in;
++	const int kd = kind_of(it);
++	{
++		std::lock_guard lk(g_mu);
++		if (g_active.load() == 0) return false; // the last of it went while this thread came here: it submits behind it
++		if (it.what == 0 && it.kind != nullptr && std::strcmp(it.kind, "cc") == 0 && it.p != nullptr) { // the words lie in the call's arguments
++			auto own = std::make_shared<const std::vector<uint32_t>>(it.p, it.p + it.n);
++			it.p     = own->data();
++			g_owned.push_back(std::move(own));
++			if (g_owned.size() > 256) g_owned.pop_front(); // its replay ran long ago (256 held header calls later)
++		}
++		g_items.push_back(it);
++		g_active.fetch_add(1);
++		g_now_k[kd].fetch_add(1);
++		if (it.what == 2) g_flips_now.fetch_add(1);
++	}
++	g_held++;
++	g_held_k[kd]++;
++	if (it.what == 2) g_held_flips++;
++	ev('H', 0, static_cast<uint64_t>(kd));
++	g_cv.notify_one();
++	return true;
++}
++} // namespace rc454
++
++// The soft CP at a REWIND: true when the job in front of it stopped there, and so does its replay. An entry leaves by the
++// post made when its call returned (behind that replay), or after 2 s.
++static bool rc454_cut(const uint32_t* rewind) {
++	std::lock_guard lk(rc454::g_cut_mu);
++	const uint64_t  now = SoftCp::now_ns();
++	for (size_t k = 0; k < rc454::g_cuts.size(); k++) {
++		if (rc454::g_cuts[k].rewind != rewind) continue;
++		if (now - rc454::g_cuts[k].t < 2'000'000'000ull) return true;
++		rc454::g_cuts.erase(rc454::g_cuts.begin() + static_cast<std::ptrdiff_t>(k)); // stale: the stub is in use again
++		g_rc454_cuts.store(static_cast<int>(rc454::g_cuts.size()));
++		return false;
++	}
++	return false;
++}
++// tag rc454d: one graphics submit at a time, held by submit_ib_packet / submit_raw from the hold check on. Two title threads
++// that submit graphics buffers at once have no order between them, but one must not land between a part and its record.
++struct Rc454Gate {
++	std::unique_lock<std::mutex>  lk;
++	std::unique_lock<std::mutex>* prev;
++	Rc454Gate(): prev(t_rc454_gate) {
++		if ((prev != nullptr && prev->owns_lock()) || !rc454::on()) return; // already held further up in this call, or the word is off
++		lk           = std::unique_lock<std::mutex>(g_rc454_gate);
++		t_rc454_gate = &lk;
++	}
++	~Rc454Gate() { t_rc454_gate = prev; }
++	Rc454Gate(const Rc454Gate&)            = delete;
++	Rc454Gate& operator=(const Rc454Gate&) = delete;
++};
++// A cc/hib/dcb buffer at the submit ioctl: true = the graphics queue is held, the buffer is queued and the caller returns.
++static bool rc454_hold(int what, const uint32_t* p, uint32_t n, const char* kind) {
++	if (rc454::g_active.load(std::memory_order_relaxed) == 0) return false; // never an open end: this one read
++	rc454::Item it;
++	it.what = what, it.p = p, it.n = n, it.kind = kind;
++	return rc454::hold(it);
++}
++// The flip gate (tag fg451) lets a title thread go while the queue has stood at an open REWIND for 1 ms: that thread
++// may be the one that sets VALID (exp 0451's gr451 case; a console flip call does not wait for the GPU to reach a REWIND).
++static bool rc454_gate_release() {
++	if (rc454::g_active.load(std::memory_order_relaxed) == 0) return false;
++	std::lock_guard lk(rc454::g_mu);
++	if (rc454::g_recs.empty() || SoftCp::now_ns() - rc454::g_recs.front().t_open < 1'000'000ull) return false;
++	rc454::g_gate++;
++	return true;
++}
++// tag rc454b: bc5-rwcont requests a held flip without the gate's wait. It must not sleep there: while it does, nothing
++// behind it in the queue is submitted and no open end is continued.
++static bool rc454_runner() { return rc454::t_runner; }
++// The title's EOP flip call: on the console the flip stands in the queue behind the parked stream. tag rc454b: the
++// completion call of a flip already requested (ef439's g_ef_complete, t_ef_completing) is not a title call and is never
++// queued. The title's call is paced here, in its own thread, by the gate's rule (the flips in flight and the flips held
++// fill the flip queue's depth, 16: tag fg451), then queued.
++static bool rc454_hold_flip(int h, int i, int m, int64_t a) {
++	if (rc454::g_active.load(std::memory_order_relaxed) == 0) return false;
++	if (t_ef_completing) {
++		rc454::g_compl++;
++		return false;
++	}
++	if (rc454::t_runner) return false;
++	static const bool gate = [] {
++		const char* e = std::getenv("BC5_0451_FLIP_GATE");
++		return !(e != nullptr && e[0] == '0' && e[1] == 0);
++	}();
++	if (gate && ef_on() && i >= 0 && i < 64) {
++		constexpr int kDepth = 16; // as the gate in ef_request
++		const auto in_flight = [] {
++			int s = std::max(0, rc454::g_flips_now.load());
++			for (int b = 0; b < 64; b++) s += std::max(0, g_flip_pending[b].load());
++			return s;
++		};
++		if (in_flight() >= kDepth) {
++			rc454::g_paced++;
++			while (in_flight() >= kDepth && !g_pl_exit.load() && rc454::g_active.load() != 0 && !rc454_gate_release()) {
++				ec451_claim();
++				{
++					std::lock_guard lk(g_ef_mu);
++					ef_take_front();
++					ef_timeouts();
++				}
++				ef_run_due();
++				std::this_thread::sleep_for(std::chrono::microseconds(200));
++			}
++		}
++	}
++	rc454::Item it;
++	it.what = 2, it.h = h, it.i = i, it.m = m, it.a = a;
++	return rc454::hold(it);
++}
++// At the end of a submit ioctl (and of each run of bc5-rwcont): the part in front of an open end found in this call is
++// with the kernel (its chain is submitted here if still open; rc454::at_job has decided it), its replay is posted; the
++// record is armed.
++static void rc454_call_end() {
++	if (rc454::t_new.empty() && !rc454::t_runner) return; // every call without an open end: one thread-local read
++	if (chain_on()) chain_flush(12);
++	if (rc454::t_new.empty()) return;
++	std::vector<const uint32_t*> cuts;
++	{
++		std::lock_guard lk(rc454::g_mu);
++		for (const uint64_t id: rc454::t_new)
++			for (rc454::Rec& r: rc454::g_recs)
++				if (r.id == id) {
++					r.armed = true;
++					cuts.push_back(r.stop.rewind());
++				}
++	}
++	rc454::t_new.clear();
++	for (const uint32_t* c: cuts) post([c](bool) { rc454::cut_remove(c); }); // behind the replay of the part in front
++	rc454::g_cv.notify_one();
++}
++// tag rc454b: the fix's state for the fault record (exp 0412): what the queue stood at, what it held.
++static void rc454_fault_state(std::FILE* f) {
++	if (f == nullptr) return;
++	std::unique_lock lk(rc454::g_mu, std::try_to_lock);
++	std::fprintf(f, "rc454 (exp 0454, the REWIND continuation): BC5_0454_REWIND_CONT=%d; active %d (0: the graphics queue is not held); open records %zu%s; "
++	                "held in the queue now: cc %d, hib %d, dcb %d, EOP flips %d; so far: open ends %" PRIu64 ", continuations %" PRIu64 ", held cc %" PRIu64 " hib %" PRIu64 " dcb %" PRIu64 " flips %" PRIu64 ", last resorts %" PRIu64
++	                ", ends no job named %" PRIu64 "\n",
++	             rc454::on() ? 1 : 0, rc454::g_active.load(), lk.owns_lock() ? rc454::g_recs.size() : static_cast<size_t>(0), lk.owns_lock() ? "" : " (the lock was held: not read)", rc454::g_now_k[0].load(), rc454::g_now_k[1].load(),
++	             rc454::g_now_k[2].load(), rc454::g_now_k[3].load(), rc454::g_seen.load(), rc454::g_conts.load(), rc454::g_held_k[0].load(), rc454::g_held_k[1].load(), rc454::g_held_k[2].load(), rc454::g_held_k[3].load(),
++	             rc454::g_late_arm.load(), rc454::g_nojob.load());
++	if (lk.owns_lock()) {
++		const uint64_t now = SoftCp::now_ns();
++		size_t         k   = 0;
++		for (const rc454::Rec& r: rc454::g_recs) {
++			if (k++ == 8) break;
++			const int st = rc454::look(r);
++			std::fprintf(f, "   open record %" PRIu64 ": REWIND at %p, %.1f ms old, call returned %s, now: %s\n", r.id, static_cast<const void*>(r.stop.rewind()),
++			             static_cast<double>(now - r.t_open) / 1e6, r.armed ? "yes" : "NO", st == 0 ? "VALID clear" : st == 1 ? "VALID set" : "unmapped or other words");
++		}
++	}
++#ifndef BC5_LEAN
++	{
++		std::lock_guard el(rc454::g_ev_mu);
++		const uint64_t  now = SoftCp::now_ns();
++		const unsigned  n   = rc454::g_ev_n < 8 ? rc454::g_ev_n : 8;
++		std::fprintf(f, "   the last %u events (ms before this record; O open end recorded, C continuation submitted, N closed with no continuation, "
++		                "H held, X held item run, L last resort; kinds 0 cc, 1 hib, 2 dcb, 3 flip):", n);
++		for (unsigned q = 0; q < n; q++) {
++			const rc454::Ev& e = rc454::g_ev[(rc454::g_ev_n - n + q) & 7u];
++			std::fprintf(f, " %c(%.3f, record %" PRIu64 ", 0x%" PRIx64 ")", e.c, static_cast<double>(now - e.t) / 1e6, e.id, e.x);
++		}
++		std::fprintf(f, "\n");
++	}
++#endif
++}
++// One line at the exit, the fault exit too: the fix's own count. Normal: always. Lean: only when an open end was seen.
++static void rc454_exit_line() {
++	static std::atomic<bool> once {false};
++	if (once.exchange(true)) return;
++	const bool on = rc454::on();
++	size_t     open_now = 0, held_now = 0;
++	{
++		std::unique_lock lk(rc454::g_mu, std::try_to_lock);
++		if (lk.owns_lock()) {
++			open_now = rc454::g_recs.size();
++			held_now = rc454::g_items.size();
++		}
++	}
++#ifdef BC5_LEAN
++	if (rc454::g_seen.load() == 0) return;
++#endif
++	std::fprintf(stderr,
++	             "[bc5] exp 0454 (tag rc454): exit: revision d, BC5_0454_REWIND_CONT=%d; open ends seen %" PRIu64 ", continuations submitted %" PRIu64 " (%" PRIu64 " ended at another open end), max wait %.2f ms, held submits %" PRIu64
++	             " (%" PRIu64 " of them EOP flips); closed with no continuation: nothing behind the REWIND %" PRIu64 ", memory reused or unmapped %" PRIu64 ", target not GPU-mapped %" PRIu64 ", empty link %" PRIu64 "; flip-gate releases %" PRIu64
++	             "; at the exit: %zu open, %zu held and not submitted (+%" PRIu64 " dropped); REWINDs with VALID clear in a COND_EXEC range, left as before %" PRIu64
++	             "; ends no job named %" PRIu64 ", last resorts after 3 s %" PRIu64 ", link written with VALID still clear just after the submit %" PRIu64 " (normal build only); held by kind cc %" PRIu64 " hib %" PRIu64 " dcb %" PRIu64 " flip %" PRIu64
++	             ", flip calls paced before the hold %" PRIu64 ", flip completion calls not held %" PRIu64 "\n",
++	             on ? 1 : 0, rc454::g_seen.load(), rc454::g_conts.load(), rc454::g_conts_open.load(), static_cast<double>(rc454::g_max_wait_ns.load()) / 1e6, rc454::g_held.load(), rc454::g_held_flips.load(), rc454::g_ended.load(),
++	             rc454::g_gone.load(), rc454::g_unmapped.load(), rc454::g_empty.load(), rc454::g_gate.load(), open_now, held_now, rc454::g_dropped.load(), rc454::g_other.load(), rc454::g_nojob.load(), rc454::g_late_arm.load(), rc454::g_filled.load(),
++	             rc454::g_held_k[0].load(), rc454::g_held_k[1].load(), rc454::g_held_k[2].load(), rc454::g_held_k[3].load(), rc454::g_paced.load(), rc454::g_compl.load());
++}
+ static void submit(const uint32_t* ib, uint32_t num_dwords, const char* kind) {
+ 	const EfAtEnd ef_end; // exp 0439 (tag ef439): the flips whose marker this submit carried
+ 	mem_line_start(); // experiment 0401 series e3
+ 	if (!chain_on()) SoftCp::clear_gpu_executed(); // the soft CP runs this buffer next, on this thread (ADR 0010: per call, chain_begin)
+ 	if (g_stage == Stage::Off || !g_dev || ib == nullptr || num_dwords == 0) return;
+ 	const ChainInSubmit in_submit(chain_cross()); // ADR 0010 section B
++	// exp 0454 (tag rc454d): the REWIND rule for this buffer. Every walk below and the backend's copy take the answers of this
++	// one view; a root that holds the open REWIND itself is handed on up to it.
++	const bool                rc454_on = (std::strcmp(kind, "dcb") == 0 || std::strcmp(kind, "hib") == 0) && rc454::on();
++	bc5::ib_chain::RewindView rc454_view(rc454_on);
++	if (rc454_on) num_dwords = static_cast<uint32_t>(rc454_view.root(ib, num_dwords));
+ #ifndef BC5_LEAN
+ 	if (std::strcmp(kind, "dcb") == 0) wl_note(-1, ib, num_dwords); // exp 0439 (tag wl439)
+ #endif
+@@ -17171,6 +17735,7 @@
+ 		return;
+ 	}
+ 	submit_split(ib, num_dwords, kind);
++	if (rc454_on) rc454::submit_end(rc454_view, ib, num_dwords); // exp 0454 (tag rc454d): an open end is recorded while the graphics gate is held
+ }
+ 
+ // After a fence timeout: learn the fault, wait out the kernel's reset and
+@@ -17448,6 +18013,7 @@
+ }
+ #ifndef BC5_LEAN
+ static std::atomic<int> g_rr_probes {0}; // exp 0439 (tag rr439b): timeout probes still running
++namespace sp454 { static bool taken(); } // exp 0454 (tag rc454e), defined with the completion thread
+ static uint32_t         rr439_fences_pending(); // defined with the job table
+ static int              rr439_mode();
+ static void             rr439_dump(const char* why);
+@@ -17473,7 +18039,8 @@
+ 		// (sudo -n eu-stack, at most 3 s), then the hang helper, then the kernel side of every thread
+ 		const std::string pid = std::to_string(getpid());
+ 		std::string cmd = "echo '=== user stacks (exp 0448, tag th448b)' > " + qk107_tmp + "; sudo -n /usr/bin/timeout 3 /usr/bin/eu-stack -p " + pid + " >> " +
+-		                  qk107_tmp + " 2>&1; sudo -n /usr/local/bin/bc5-gpu-hang-quick >> " + qk107_tmp + " 2>&1";
++		                  qk107_tmp + " 2>&1";
++		if (!sp454::taken()) cmd += "; sudo -n /usr/local/bin/bc5-gpu-hang-quick >> " + qk107_tmp + " 2>&1"; // exp 0454 (tag rc454e): else regs-<pid>.txt has it
+ 		// exp 0448 (tag th448): then every thread of this process: its name, wchan and kernel stack (root reads the stack)
+ 		cmd += "; echo '=== threads (exp 0448, tag th448)' >> " + qk107_tmp + "; sudo -n /usr/bin/sh -c 'for t in /proc/" + pid +
+ 		       "/task/*; do echo \"== tid ${t##*/} $(cat $t/comm) wchan $(cat $t/wchan)\"; cat $t/stack; done' >> " + qk107_tmp + " 2>&1";
+@@ -17483,7 +18050,7 @@
+ #ifndef BC5_LEAN
+ 	if (rr439_mode() != 0) { // exp 0439 (tag rr439b): let the other probes reach the record
+ 		const uint64_t t0 = SoftCp::now_ns();
+-		while ((g_rr_probes.load() > 0 || (SoftCp::now_ns() - t0 < 3'000'000'000ull && rr439_fences_pending() > 1)) && SoftCp::now_ns() - t0 < 8'000'000'000ull)
++		while ((g_rr_probes.load() > 0 || (SoftCp::now_ns() - t0 < (sp454::taken() ? 0ull : 3'000'000'000ull) && rr439_fences_pending() > 1)) && SoftCp::now_ns() - t0 < 8'000'000'000ull)
+ 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+ 		journal("rr439: fault record after %.0f ms of waiting for probes (%d still running, %u fences pending)\n", static_cast<double>(SoftCp::now_ns() - t0) / 1e6, g_rr_probes.load(), rr439_fences_pending());
+ 	}
+@@ -17643,6 +18210,8 @@
+ 			if (n != 0) std::fprintf(f, "%.3f s before this record\n", static_cast<double>(SoftCp::now_ns() - tl) / 1e9);
+ 		}
+ #endif
++		rc454_fault_state(f); // exp 0454 (tag rc454b): what the graphics queue stood at and held
++		rc454_exit_line();    // its counters on the fault exit too
+ 		std::fprintf(f, "memory: pinned direct %.1f MiB in %zu buffers, private %.1f MiB in %zu; %zu GPU mappings (meminfo.txt, pressure.txt)\n", static_cast<double>(g_d[0].bytes) / 1048576.0, g_d[0].bos.size(),
+ 		             static_cast<double>(g_d[1].bytes) / 1048576.0, g_d[1].bos.size(), n_maps);
+ 		std::fprintf(f, "saves (tag sg412): %s. At the request: %d save call(s) of the host in flight, %d save mount(s) written and not yet unmounted, the last save call began %" PRId64 " ms before (-1: none in this run). "
+@@ -21333,6 +21902,232 @@
+ static uint64_t soft_wait_ns() {
+ 	return 8ull * 1'000'000ull; // exp 0448 (tag dc448c): 8 ms; its word was taken out of the environment at start
+ }
++#ifndef BC5_LEAN
++// exp 0454 (tag rc454e): what a hang must leave, before anything slow. At the first fence timeout, ahead of the job table,
++// the probe and the piece dumps (they used up the 10 s the kernel gives: no register was kept of two of the last hangs):
++//   - the hang helper (registers, headers, fences) on a thread of its own, again if its register list came back empty:
++//     <faults>/regs-<pid>.txt;
++//   - meanwhile <faults>/span-<pid>.txt: the oldest graphics job in flight, and the timed-out job if that is another one.
++//     From the last of its releases whose value landed to the first that did not: each draw's and dispatch's indirect
++//     arguments right after the submit and now, the registers in force at the first one and what changes at each later one
++//     (bc5::full_state from the job's first dword, the tables as they read now, a pop restores), and the programs' words.
++// Both are on the disk when this returns. Normal build only; BC5_0454_SPAN=0 turns it off.
++namespace sp454 {
++static bool on() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0454_SPAN");
++		return e == nullptr || std::strcmp(e, "0") != 0;
++	}();
++	return v;
++}
++struct Job {
++	std::vector<uint32_t> root, args; // args: 6 dwords per indirect packet in stream order: readable, then five words
++};
++static std::mutex              g_mu;
++static std::map<uint64_t, Job> g_jobs; // the graphics jobs in flight, by submission number
++static std::atomic<bool>       g_taken {false};
++using Cov = std::function<bool(uint64_t, uint64_t)>;
++static uint32_t len_of(uint32_t h) {
++	const uint32_t t = h >> 30u, c = (h >> 16u) & 0x3fffu;
++	return (t == 3 || t == 0) && c != 0x3fffu ? c + 2 : 1;
++}
++static uint64_t addr_of(uint32_t lo, uint32_t hi) { return (lo & ~3u) | (static_cast<uint64_t>(hi & 0xffffu) << 32u); }
++static bool     indirect(uint32_t op) { return op == 0x16 || op == 0x24 || op == 0x25 || op == 0x2c || op == 0x38; }
++static bool     draws(uint32_t op) { return indirect(op) || op == 0x15 || op == 0x27 || op == 0x2d || op == 0x35; }
++static void     args_at(uint64_t a, const Cov& cov, uint32_t out[6]) {
++    for (int k = 0; k < 6; k++) out[k] = 0;
++    if (a == 0 || !cov(a, 20)) return;
++    out[0] = 1;
++    for (int k = 0; k < 5; k++) out[k + 1] = reinterpret_cast<const volatile uint32_t*>(a)[k];
++}
++// f(piece, offset, packet, its dwords, the indirect arguments' address) over a job's packets, the pieces in stream order
++template <class F> static void walk(const uint32_t* root, size_t n, const Cov& cov, F f) {
++	const auto cr   = bc5::ib_chain::collect(root, n, cov, true);
++	uint64_t   base = 0;
++	for (size_t p = 0; p < cr.pieces.size(); p++) {
++		const uint32_t* w = cr.pieces[p].src;
++		const size_t    m = cr.pieces[p].n;
++		for (size_t i = 0; i < m;) {
++			const uint32_t h = w[i], l = len_of(h), op = (h >> 8u) & 0xffu;
++			if (i + l > m) break;
++			if ((h >> 30u) == 3) {
++				if (op == 0x11 && l >= 4 && (w[i + 1] & 0xfu) == 1) base = addr_of(w[i + 2], w[i + 3]);
++				f(p, i, w + i, l, indirect(op) && l >= 2 && base != 0 ? base + w[i + 1] : uint64_t {0}, reinterpret_cast<uint64_t>(w));
++			}
++			i += l;
++		}
++	}
++}
++static void at_submit(uint64_t n, const char* kind, const uint32_t* root, size_t dw) {
++	if (!on() || std::strncmp(kind, "acb", 3) == 0 || root == nullptr || dw == 0 || !g_dev || g_taken.load()) return;
++	const auto pm  = g_dev->sorted_mappings();
++	const Cov  cov = [&pm](uint64_t a, uint64_t b) { return covered_sorted(*pm, a, b); };
++	Job        j;
++	j.root.assign(root, root + dw);
++	walk(root, dw, cov, [&](size_t, size_t, const uint32_t* w, uint32_t, uint64_t a, uint64_t) {
++		if (!indirect((w[0] >> 8u) & 0xffu)) return;
++		uint32_t v[6];
++		args_at(a, cov, v);
++		j.args.insert(j.args.end(), v, v + 6);
++	});
++	std::lock_guard lk(g_mu);
++	g_jobs[n] = std::move(j);
++	if (g_jobs.size() > 128) g_jobs.erase(g_jobs.begin());
++}
++static void done(uint64_t n) {
++	std::lock_guard lk(g_mu);
++	if (!g_taken.load()) g_jobs.erase(n);
++}
++static void span(FILE* f, uint64_t n, const char* kind, const Job& j, const Cov& cov) {
++	struct Rel {
++		size_t   piece, at, k;
++		uint64_t a;
++		uint32_t v, now;
++		bool     ok;
++	};
++	std::vector<Rel> rel;
++	size_t           k = 0, pieces = 0;
++	walk(j.root.data(), j.root.size(), cov, [&](size_t p, size_t i, const uint32_t* w, uint32_t l, uint64_t, uint64_t) {
++		pieces = p + 1;
++		if (((w[0] >> 8u) & 0xffu) == 0x49 && l >= 7) {
++			const uint32_t sel = w[2] >> 29u;
++			const uint64_t a   = addr_of(w[3], w[4]);
++			if ((sel == 1 || sel == 2) && w[5] != 0 && a != 0 && cov(a, 4)) {
++				const uint32_t now = *reinterpret_cast<const volatile uint32_t*>(a);
++				rel.push_back({p, i, k, a, w[5], now, now == w[5]});
++			}
++		}
++		k++;
++	});
++	size_t lo = rel.size(), hi = rel.size();
++	for (size_t r = 0; r < rel.size(); r++)
++		if (rel[r].ok) lo = r;
++	for (size_t r = lo == rel.size() ? 0 : lo + 1; r < rel.size() && hi == rel.size(); r++) hi = r;
++	// a counter that went on past the last equal value (a later release landed, its own word overwritten since) is not seen here: the lines below show it
++	const size_t from = lo == rel.size() ? 0 : rel[lo].k, to = hi == rel.size() ? k : rel[hi].k;
++	std::fprintf(f, "== job #%" PRIu64 " %s: %zu dwords, %zu pieces, %zu packets, %zu releases with a value; the span: packets %zu to %zu\n", n, kind, j.root.size(), pieces, k, rel.size(), from, to);
++	for (size_t r = 0; r < rel.size(); r++)
++		if ((lo == rel.size() || r + 6 >= lo) && r <= (hi == rel.size() ? lo : hi) + 12)
++			std::fprintf(f, "release p%zu+%zu 0x%" PRIx64 " = 0x%x, now 0x%x%s\n", rel[r].piece, rel[r].at, rel[r].a, rel[r].v, rel[r].now, r == lo ? "  <- the last landed" : r == hi ? "  <- the first missing" : "");
++	bc5::full_state::Tracker              t;
++	bc5::full_state::Stats                st;
++	const bc5::full_state::Tracker::Reader read = [&cov](uint64_t a, uint64_t b) { return a != 0 && cov(a, b) ? reinterpret_cast<const uint32_t*>(a) : nullptr; };
++	constexpr uint32_t                    kRegs = 0x400;
++	static const char* const              name[3] = {"ctx", "sh", "uc"};
++	const bc5::full_state::Space          space[3] = {bc5::full_state::Context, bc5::full_state::Sh, bc5::full_state::Uconfig};
++	std::vector<uint64_t>                 last(3 * kRegs, 0); // bit 32: tracked
++	std::vector<std::pair<uint64_t, uint32_t>> pgm;
++	size_t                                q = 0, shown = 0, ind = 0;
++	walk(j.root.data(), j.root.size(), cov, [&](size_t p, size_t i, const uint32_t* w, uint32_t l, uint64_t a, uint64_t) {
++		const uint32_t op = (w[0] >> 8u) & 0xffu;
++		const size_t   at = q++, in = indirect(op) ? ind++ : 0;
++		if (at > to) return;
++		if (op != 0x3f && op != 0x33) t.apply(std::span<const uint32_t>(w, l), read, st); // the walk follows the pieces itself
++		if (at < from) return;
++		if (op == 0x46 || op == 0x12 || op == 0x28 || op == 0x50 || op == 0x58) {
++			std::fprintf(f, "p%zu+%zu op %02x:", p, i, op);
++			for (uint32_t x = 1; x < l; x++) std::fprintf(f, " %08x", w[x]);
++			std::fprintf(f, "\n");
++		}
++		if (!draws(op) || shown >= 2048) return;
++		std::fprintf(f, "p%zu+%zu op %02x:", p, i, op);
++		for (uint32_t x = 1; x < l; x++) std::fprintf(f, " %08x", w[x]);
++		if (indirect(op)) {
++			uint32_t now[6];
++			args_at(a, cov, now);
++			std::fprintf(f, " | args 0x%" PRIx64 " submit", a);
++			if (in * 6 + 6 > j.args.size() || j.args[in * 6] == 0) std::fprintf(f, " -");
++			else
++				for (int x = 1; x < 6; x++) std::fprintf(f, " %08x", j.args[in * 6 + static_cast<size_t>(x)]);
++			std::fprintf(f, " now");
++			if (now[0] == 0) std::fprintf(f, " -");
++			else
++				for (int x = 1; x < 6; x++) std::fprintf(f, " %08x", now[x]);
++		}
++		std::fprintf(f, "\n");
++		for (int s = 0; s < 3; s++) {
++			bool any = false;
++			for (uint32_t r = 0; r < kRegs; r++) {
++				uint32_t       v    = 0;
++				const uint64_t x    = t.get(space[s], r, v) ? (1ull << 32u) | v : 0ull;
++				uint64_t&      was  = last[static_cast<size_t>(s) * kRegs + r];
++				const bool     same = x == was;
++				was                 = x;
++				if (same) continue;
++				if (!any) std::fprintf(f, " %s", name[s]);
++				any = true;
++				if (x == 0) std::fprintf(f, " %x=-", r);
++				else std::fprintf(f, " %x=%x", r, v);
++			}
++			if (any) std::fprintf(f, "\n");
++		}
++		const bool comp = op == 0x15 || op == 0x16;
++		for (const uint32_t r: {0x8u, 0x88u, 0xc8u, 0x108u, 0x148u, 0x20cu}) { // PS, GS, ES, HS, LS, CS: PGM_LO/HI (Mesa gfx10 register JSON, as timeout_probe reads them)
++			uint32_t v = 0, h = 0;
++			if ((r == 0x20cu) != comp || !t.get(bc5::full_state::Sh, r, v)) continue;
++			t.get(bc5::full_state::Sh, r + 1, h);
++			const uint64_t pa = (static_cast<uint64_t>(h & 0xffu) << 40u) | (static_cast<uint64_t>(v) << 8u);
++			bool           seen = pa == 0;
++			for (const auto& x: pgm) seen = seen || x.first == pa;
++			if (!seen && pgm.size() < 128) pgm.emplace_back(pa, r);
++		}
++		shown++;
++	});
++	std::fprintf(f, "== %zu draws and dispatches in the span; tables read %" PRIu64 ", not readable %" PRIu64 "\n", shown, st.tables, st.unreadable_tables);
++	std::fflush(f);
++	for (const auto& [pa, r]: pgm) {
++		std::fprintf(f, "program 0x%" PRIx64 " (sh %x):", pa, r);
++		uint32_t m = 2048;
++		while (m != 0 && !cov(pa, m * 4ull)) m /= 2;
++		for (uint32_t x = 0; x < m; x++) {
++			const uint32_t v = reinterpret_cast<const volatile uint32_t*>(pa)[x];
++			std::fprintf(f, " %x", v);
++			if (v == 0xbf810000u) break; // S_ENDPGM: the end of most programs
++		}
++		std::fprintf(f, "%s\n", m == 0 ? " -" : "");
++	}
++}
++static std::string path(const char* what) {
++	const char* h = std::getenv("HOME");
++	return std::string(h != nullptr ? h : ".") + "/bc5-data/captures/faults/" + what + "-" + std::to_string(getpid()) + ".txt";
++}
++static bool taken() { return g_taken.load(); }
++// n, kind, root: the timed-out job
++static void first(uint64_t n, const char* kind, const std::vector<uint32_t>& root) {
++	if (!on() || !g_dev || g_taken.exchange(true)) return;
++	const double t0 = timing_now();
++	std::atomic<double> t_regs {0};
++	std::atomic<int>    rc {0};
++	std::thread regs([&] {
++		const std::string o = path("regs");
++		const std::string c = ": > " + o + "; for k in 1 2; do sudo -n /usr/local/bin/bc5-gpu-hang-quick >> " + o + " 2>&1; sync " + o + "; grep -q 'GRBM_STATUS =>' " + o + " && break; done";
++		rc     = access("/usr/local/bin/bc5-gpu-hang-quick", X_OK) == 0 ? qk439_run(c.c_str(), 6.0) : -1;
++		t_regs = timing_now() - t0;
++	});
++	if (FILE* f = std::fopen(path("span").c_str(), "w"); f != nullptr) {
++		const auto pm  = g_dev->sorted_mappings();
++		const Cov  cov = [&pm](uint64_t a, uint64_t b) { return covered_sorted(*pm, a, b); };
++		std::map<uint64_t, Job> jobs;
++		{
++			std::lock_guard lk(g_mu);
++			jobs = g_jobs;
++		}
++		if (!jobs.empty()) span(f, jobs.begin()->first, "gfx", jobs.begin()->second, cov);
++		if ((jobs.empty() || jobs.begin()->first != n) && !root.empty()) {
++			const auto it = jobs.find(n);
++			span(f, n, kind, it != jobs.end() ? it->second : Job {root, {}}, cov);
++		}
++		std::fflush(f);
++		fsync(fileno(f));
++		std::fclose(f);
++	}
++	const double t_span = timing_now() - t0;
++	regs.join();
++	journal("sp454: at the first timeout (#%" PRIu64 " %s): the span written in %.3f s, the registers in %.3f s (rc %d)\n", n, kind, t_span, t_regs.load(), rc.load());
++	if (FILE* f = journal_min_file(true); f != nullptr) fsync(fileno(f));
++}
++} // namespace sp454
++#endif
+ static void completion_thread(int index) {
+ 	{
+ 		char name[16];
+@@ -21462,8 +22257,10 @@
+ #ifndef BC5_LEAN // exp 0430: the probe is a diagnostic; the lean build has none of it
+ 			if (r.timed_out) { // exp 0439 (tag rr439b): the job table first, then the probe, counted for the fault record
+ 				g_rr_probes++;
++				sp454::first(j.n, j.kind, j.ib_copy); // exp 0454 (tag rc454e): the registers and the open span, on the disk before the rest
+ 				rr439_dump("a fence timeout (before the probe)");
+ 			}
++			if (r.ok) sp454::done(j.n); // exp 0454 (tag rc454e)
+ 			if (r.timed_out && !j.ib_copy.empty()) timeout_probe(j.ib_copy.data(), static_cast<uint32_t>(j.ib_copy.size()), j.kind, j.n, &j.ran_copy, &j.ge_probe); // experiment 0160
+ #ifndef BC5_LEAN
+ 			if (r.timed_out) pf448_dump(j, r); // exp 0448 (tag pf448)
+@@ -22376,6 +23173,7 @@
+ 		return;
+ 	}
+ 	pl439_gate(); // exp 0439 (tag pl439): the exit drain's block, and its arming at the first pinned submit
++	const bc5::ib_chain::RewindView::Suspend rc454_compute(ring != bc5::direct::kGfxRing || std::strncmp(kind, "acb", 3) == 0); // exp 0454 (tag rc454d): a compute job sent from inside a graphics submit is not its stream
+ #ifndef BC5_LEAN
+ 	zw448_submit(ib, num_dwords, kind, ring); // exp 0448 (tag zw448)
+ #endif
+@@ -23721,6 +24519,7 @@
+ 		mec_back(r.executed_offsets);
+ 		fl_back(r.executed_offsets); // experiment 0404
+ 	}
++	rc454::at_job(r); // exp 0454 (tag rc454d): where the job's stream stops, as the backend copied it
+ 	if (!r.ok && !r.timed_out && !r.pending && r.rc != 0 && d432::refused_ends()) { // exp 0432 (tag r432)
+ 		journal("exp 0432 (tag r432): submit #%" PRIu64 " %s %u dwords on ring %d was REFUSED by the device (rc %d%s): a host bug; the game ends here with a record\n", n, kind, num_dwords,
+ 		        qring, r.rc, retried ? ", after the -EFAULT retry" : "");
+@@ -23748,6 +24547,7 @@
+ 		it.job.cs448_ring = r.ring; // exp 0448 (tag cs448)
+ 		if (BC5_LEAN_OR(false, BC5_DIAG_ENV("BC5_DIRECT_TIMEOUT_PROBE") != nullptr)) { if (fl_ib.empty()) it.job.ib_copy.assign(sub_ib, sub_ib + sub_n); else it.job.ib_copy.assign(ib, ib + num_dwords); it.job.ran_copy = r.executed_offsets; } // experiment 0160 (+ exp 0404: without the crumbs)
+ #ifndef BC5_LEAN
++		sp454::at_submit(n, kind, sub_ib, sub_n); // exp 0454 (tag rc454e): the arguments, for the span at a timeout
+ 		if (pf448_on() && sub_ib != nullptr && sub_n != 0) pf448_take(it.job, sub_ib, sub_n, opt); // exp 0448 (tag pf448)
+ #endif
+ 		it.job.catch_slots.swap(catch_slots); // experiment 0401 series e
+@@ -24938,6 +25738,14 @@
+ static void chain_observe() {}
+ static void chain_soft_push(const uint32_t*, uint32_t, const char*) {}
+ static void chain_soft_push_copy(const uint32_t*, uint32_t, const char*) {}
++static bool rc454_cut(const uint32_t*) { return false; }                          // exp 0454 (tag rc454)
++static bool rc454_hold(int, const uint32_t*, uint32_t, const char*) { return false; } // exp 0454 (tag rc454)
++static bool rc454_hold_flip(int, int, int, int64_t) { return false; }             // exp 0454 (tag rc454)
++static void rc454_call_end() {}                                                   // exp 0454 (tag rc454)
++static bool rc454_gate_release() { return false; }                                // exp 0454 (tag rc454)
++static bool rc454_runner() { return false; }                                      // exp 0454 (tag rc454b)
++static void rc454_exit_line() {}                                                  // exp 0454 (tag rc454)
++struct Rc454Gate { Rc454Gate() {} };                                              // exp 0454 (tag rc454d)
+ static void set_source(int) {}
+ static bool async_on() { return false; }
+ static bool on_game_thread() { return true; }
+@@ -25001,6 +25809,9 @@
+ 		     pkt[0], addr, size);
+ 	}
+ 	auto* dcb = reinterpret_cast<uint32_t*>(addr);
++	if (Direct::rc454_hold(1, dcb, size, kind)) return; // exp 0454 (tag rc454): before the gate, so that a title thread does not wait for bc5-rwcont's submit
++	const Direct::Rc454Gate rc454_gate_; // exp 0454 (tag rc454d)
++	if (Direct::rc454_hold(1, dcb, size, kind)) return; // exp 0454 (tag rc454): the graphics queue stands at an open REWIND; bc5-rwcont submits this in its turn
+ 	dump_cb(kind, dcb, size);
+ 	Direct::submit(dcb, size, kind);
+ 	if (use_soft_cp() && Direct::chain_cross()) { // ADR 0010 section B: posted behind the chain's fence, once it is submitted
+@@ -25018,6 +25829,9 @@
+ 	if (dwords == nullptr || num == 0 || dwords[0] == 0) {
+ 		return;
+ 	}
++	if (Direct::rc454_hold(0, dwords, num, kind)) return;
++	const Direct::Rc454Gate rc454_gate_; // exp 0454 (tag rc454d)
++	if (Direct::rc454_hold(0, dwords, num, kind)) return; // exp 0454 (tag rc454)
+ 	dump_cb(kind, dwords, num);
+ 	Direct::submit(dwords, num, kind);
+ 	if (use_soft_cp() && Direct::chain_cross()) { // ADR 0010 section B
+@@ -25040,6 +25854,27 @@
+ 	}
+ }
+ 
++// exp 0454 (tag rc454): one buffer submitted by bc5-rwcont as the submit ioctl would: a continuation (the link's target,
++// what 1) or a buffer that was held (what 0: submit_raw's, what 1: an IB packet's target). The hold does not apply to
++// this thread. rc454_call_end submits the thread's chain and arms an open end the buffer itself ended at.
++static void rc454_run(int what, const uint32_t* p, uint32_t n, const char* kind) {
++	Direct::chain_begin();
++	{
++		const Direct::Sg448Call sg448_call_; // as the ioctl: the work starts on the GPU once the call is made
++		if (what == 1) {
++			const uint64_t a      = reinterpret_cast<uint64_t>(p);
++			const uint32_t pkt[4] = {0xc0023f00u, static_cast<uint32_t>(a), static_cast<uint32_t>(a >> 32u), n & 0xfffffu}; // the packet submit_ib_packet unwraps
++			submit_ib_packet(pkt, kind);
++		} else {
++			submit_raw(p, n, kind);
++		}
++		Direct::chain_end();
++		soft_posts_end();
++		Direct::rc454_call_end();
++	}
++}
++[[maybe_unused]] static const bool g_rc454_wired = (Direct::g_rc454_run = &rc454_run, true);
++
+ #ifndef BC5_LEAN
+ // Experiment 0418 section 3b (diagnostic, compiled out of the lean build): BC5_GC_IOCTL_TRACE=1 writes the first
+ // bc5::gc_trace::kCallsPerCode calls of each /dev/gc request code to stderr ("[bc5-gc-trace]"): the bytes passed in, as
+@@ -25211,6 +26046,7 @@
+ 			}
+ 			Direct::chain_end();
+ 			soft_posts_end();
++			Direct::rc454_call_end(); // exp 0454 (tag rc454): an open end found in this call is armed
+ 			a->status = 0;
+ 			return 0;
+ 		}
+@@ -25245,6 +26081,7 @@
+ 			}
+ 			Direct::chain_end();
+ 			soft_posts_end();
++			Direct::rc454_call_end(); // exp 0454 (tag rc454): an open end found in this call is armed
+ 			a->status = 0;
+ 			return 0;
+ 		}
+@@ -25264,6 +26101,7 @@
+ 			}
+ 			Direct::chain_end();
+ 			soft_posts_end();
++			Direct::rc454_call_end(); // exp 0454 (tag rc454): an open end found in this call is armed
+ 			return 0;
+ 		}
+ 		case 0xc020810c: { // submit and write eop
+@@ -25286,6 +26124,7 @@
+ 			}
+ 			Direct::chain_end();
+ 			soft_posts_end();
++			Direct::rc454_call_end(); // exp 0454 (tag rc454): an open end found in this call is armed
+ 			// TODO(bc5): where the EOP value is written on the console is not known yet (RPCSX
+ 			// has its own submitWriteEop); the submit-done page gets it for now.
+ 			if (g_submit_area != nullptr) {
+@@ -26154,6 +26993,10 @@
+ 	bc5_tl439(10, static_cast<unsigned long long>(index)); // exp 0439 (tag tl108): the title's flip call (each entry)
+ #endif
+ 	PRINT_NAME();
++	{ // exp 0454 (tag rc454): while the graphics queue stands at an open REWIND the flip is queued behind it; the call returns
++		[[maybe_unused]] static const bool rc454_wired = (Bc5Gc::Direct::g_rc454_run_flip = [](int h, int i, int m, int64_t a) { SubmitEopFlip(h, i, m, a, nullptr); }, true);
++		if (Bc5Gc::Direct::rc454_hold_flip(handle, index, flip_mode, flip_arg)) return 0;
++	}
+ 	if (Bc5Gc::Direct::ef_request(handle, index, flip_mode, flip_arg, [](int h, int i, int m, int64_t a) { SubmitEopFlip(h, i, m, a, nullptr); })) // exp 0439 (tag ef439)
+ 		return 0;
+ 	static int flip_logged = 0;

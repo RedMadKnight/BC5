@@ -1,0 +1,445 @@
+--- a/libAmpr.cpp
++++ b/libAmpr.cpp
+@@ -2280,6 +2280,7 @@
+ 	bool                              ls_taken = false;
+ #ifndef BC5_LEAN
+ 	bool                              ao454_amm = false; // exp 0454 (tag ao454): an AMM-only buffer parked with the switch off
++	std::chrono::steady_clock::time_point sb454_t0 = std::chrono::steady_clock::now(); // exp 0454 (tag sb454): queued at
+ #endif
+ };
+ 
+@@ -2437,6 +2438,57 @@
+ 	do {                                                \
+ 	} while (0)
+ #endif
++#ifndef BC5_LEAN // exp 0454 (tag sb454), read-only: BC5_0454_STREAM_LOG, on unless "0". The streaming backlog every 10 s.
++static bool Sb454On() {
++	static const bool v = [] {
++		const char* e = std::getenv("BC5_0454_STREAM_LOG");
++		return e == nullptr || std::strcmp(e, "0") != 0;
++	}();
++	return v;
++}
++struct Sb454Reads { // since the last line
++	std::mutex mu;
++	uint64_t   n = 0, bytes = 0, sum_ns = 0, max_ns = 0, busy_ns = 0, failed = 0;
++	uint32_t   in_flight = 0;
++	std::chrono::steady_clock::time_point busy_t0;
++};
++static Sb454Reads& Sb454ReadStats() {
++	static auto* r = new Sb454Reads; // never destroyed: detached threads use it at the exit
++	return *r;
++}
++static uint64_t Sb454Ns(std::chrono::steady_clock::duration d) {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
++}
++struct Sb454Read { // one package read; busy_ns is the time with at least one read outstanding
++	uint64_t                              bytes = 0;
++	bool                                  ok    = false;
++	const bool                            on    = Sb454On();
++	std::chrono::steady_clock::time_point t0    = std::chrono::steady_clock::now();
++	Sb454Read() {
++		if (!on) return;
++		auto&           r = Sb454ReadStats();
++		std::scoped_lock lock(r.mu);
++		if (r.in_flight++ == 0) r.busy_t0 = t0;
++	}
++	~Sb454Read() {
++		if (!on) return;
++		const auto       t1 = std::chrono::steady_clock::now();
++		const uint64_t   ns = Sb454Ns(t1 - t0);
++		auto&            r  = Sb454ReadStats();
++		std::scoped_lock lock(r.mu);
++		r.n++, r.bytes += bytes, r.sum_ns += ns, r.max_ns = std::max(r.max_ns, ns), r.failed += ok ? 0 : 1;
++		if (--r.in_flight == 0 && t1 > r.busy_t0) r.busy_ns += Sb454Ns(t1 - r.busy_t0);
++	}
++	Sb454Read(const Sb454Read&)            = delete;
++	Sb454Read& operator=(const Sb454Read&) = delete;
++};
++struct Sb454Queue { // since the last line, under g_apr_queue_mutex
++	uint64_t done = 0, done_bytes = 0, age_sum_ns = 0, age_max_ns = 0;
++	uint32_t s_idle = 0, s_wait = 0, s_run = 0; // one sample a second of the queue's front
++};
++static std::array<Sb454Queue, APR_QUEUES> g_sb454_q {};
++static void                               Sb454Start(); // beside the counters, below
++#endif
+ static bool RunOrderedAprCommands(uint64_t command_buffer, const CommandBufferState& state,
+                                   const std::vector<OrderedCommand>& ordered, size_t* next,
+                                   int32_t* execution_result, uint32_t* error_offset,
+@@ -2642,6 +2694,17 @@
+ 	bc5::load_stat::delay(bc5::load_stat::kAprBuffer); // experiment 0415 (ls415): measurement only
+ 	bc5::load_stat::end(bc5::load_stat::kAprBuffer, b.ls_t0);
+ 	bc5::load_stat::apr_leave();
++#ifndef BC5_LEAN // exp 0454 (tag sb454): the callers hold g_apr_queue_mutex
++	if (Sb454On()) {
++		for (size_t q = 0; q < g_apr_parked.size(); q++) {
++			if (g_apr_parked[q].empty() || &g_apr_parked[q].front() != &b) continue;
++			const uint64_t age = Sb454Ns(std::chrono::steady_clock::now() - b.sb454_t0);
++			auto&          c   = g_sb454_q[q];
++			c.done++, c.age_sum_ns += age, c.age_max_ns = std::max(c.age_max_ns, age);
++			for (const auto& r: b.state.read_file_commands) c.done_bytes += r.size;
++		}
++	}
++#endif
+ 	if (b.state.bc5_journal) { // BC5 (experiment 0203)
+ 		AprJournal("finish cb 0x%016" PRIx64 " sub %u = 0x%08x at 0x%x", b.command_buffer, b.submission_id,
+ 		           static_cast<unsigned>(result), offset);
+@@ -2873,6 +2936,13 @@
+ 	if (size == 0) {
+ 		return OK;
+ 	}
++#ifndef BC5_LEAN // exp 0454 (tag sb454): the destructor runs before the caller sees *out; its size is the bytes read
++	struct Sb454Out {
++		Sb454Read             r;
++		std::vector<uint8_t>* out;
++		~Sb454Out() { r.bytes = out->size(), r.ok = !out->empty(); }
++	} sb454 {{}, out};
++#endif
+ #if defined(__linux__)
+ 	if (AprPosixMode() != 0) { // experiment 0415 (ls415b)
+ 		uint64_t  readable = 0;
+@@ -3154,6 +3224,9 @@
+ 
+ 	const bool amm_only = !state.amm_map_commands.empty() && state.read_file_commands.empty();
+ 	const size_t qi = AprQueueIndex(priority);
++#ifndef BC5_LEAN // exp 0454 (tag sb454)
++	if (Sb454On()) Sb454Start();
++#endif
+ 	std::scoped_lock queue_lock(g_apr_queue_mutex);
+ 	auto& queue = g_apr_parked[qi];
+ 	if (state.bc5_journal) { // BC5 (experiment 0203)
+@@ -3309,6 +3382,13 @@
+ 	if (!AprShared::IsValidGuestRange(destination, size, true)) {
+ 		return LibKernel::KERNEL_ERROR_EFAULT;
+ 	}
++#ifndef BC5_LEAN // exp 0454 (tag sb454)
++	struct Sb454Guest {
++		Sb454Read       r;
++		const uint64_t* n;
++		~Sb454Guest() { r.bytes = *n, r.ok = *n != 0; }
++	} sb454 {{}, bytes_read};
++#endif
+ 
+ #if defined(__linux__)
+ 	if (const int posix_mode = AprPosixMode(); posix_mode != 0) { // experiment 0415 (ls415b)
+@@ -5340,6 +5420,117 @@
+ 	}
+ }
+ 
++#ifndef BC5_LEAN // exp 0454 (tag sb454): see Sb454On
++// A queue's front: 0 the queue is empty, 1 it stands at a wait that is not met, 2 it runs (reads, maps). *at is its command.
++static int Sb454Front(size_t q, size_t* at) {
++	const auto& queue = g_apr_parked[q];
++	if (queue.empty()) return 0;
++	const auto& b = queue.front();
++	*at           = __atomic_load_n(&b.next, __ATOMIC_RELAXED); // the worker writes it without the lock
++	if (*at >= b.ordered.size()) return 2;
++	const auto& e = b.ordered[*at];
++	if (e.kind == CommandKind::WaitAddress) return AprWaitSatisfied(b.state.wait_address_commands[e.index]) ? 2 : 1;
++	if (e.kind != CommandKind::Bc5Counter) return 2;
++	const auto& c = b.state.bc5_counter_commands[e.index];
++	return c.kind == 1 && Bc5RunCounterCommand0401(c) == 1 ? 1 : 2; // a counter wait only compares
++}
++// The queued buffer that writes counter n first in its queue, as queue:position, with the read bytes queued before it.
++static void Sb454Writer(uint32_t n, char* out, size_t size) {
++	size_t len = 0;
++	out[0]     = 0;
++	for (size_t q = 0; q < g_apr_parked.size(); q++) {
++		uint64_t ahead = 0;
++		size_t   pos   = 0;
++		for (const auto& b: g_apr_parked[q]) {
++			bool writes = false;
++			for (const auto& c: b.state.bc5_counter_commands) writes = writes || (c.kind == 0 && c.counter == n);
++			if (writes) {
++				if (len < size) len += static_cast<size_t>(std::snprintf(out + len, size - len, " %zu:%zu(%.1f MiB before it)", q, pos, static_cast<double>(ahead) / 1048576.0));
++				break;
++			}
++			ahead += AprReadBytes(b);
++			pos++;
++		}
++	}
++	if (len == 0) std::snprintf(out, size, " none queued");
++}
++static void Sb454Thread() {
++	pthread_setname_np(pthread_self(), "bc5-sb454");
++	const auto start = std::chrono::steady_clock::now();
++	auto       last  = start;
++	uint64_t   zero0 = 0, back0 = 0;
++	for (uint32_t tick = 1;; tick++) {
++		std::this_thread::sleep_for(std::chrono::seconds(1));
++		const bool  line = tick % 10 == 0;
++		std::string text;
++		char        buf[512];
++		const auto  now = std::chrono::steady_clock::now();
++		{
++			std::scoped_lock lock(g_apr_queue_mutex);
++			for (size_t q = 0; q < g_apr_parked.size(); q++) {
++				auto&     c     = g_sb454_q[q];
++				size_t    at    = 0;
++				const int front = Sb454Front(q, &at);
++				(front == 0 ? c.s_idle : front == 1 ? c.s_wait : c.s_run)++;
++				if (!line) continue;
++				const auto& queue = g_apr_parked[q];
++				if (c.done != 0 || !queue.empty()) {
++					uint64_t pending = 0;
++					for (const auto& b: queue) pending += AprReadBytes(b);
++					const uint64_t oldest = queue.empty() ? 0 : Sb454Ns(now - queue.front().sb454_t0);
++					std::snprintf(buf, sizeof(buf), "; q%zu: done %" PRIu64 " (%.1f MiB, submit to end %.0f ms avg %.0f max), queued %zu (%.1f MiB, oldest %.1f s), front empty/waits/runs %u/%u/%u",
++					              q, c.done, static_cast<double>(c.done_bytes) / 1048576.0, c.done != 0 ? static_cast<double>(c.age_sum_ns) / 1e6 / static_cast<double>(c.done) : 0.0,
++					              static_cast<double>(c.age_max_ns) / 1e6, queue.size(), static_cast<double>(pending) / 1048576.0, static_cast<double>(oldest) / 1e9, c.s_idle, c.s_wait, c.s_run);
++					text += buf;
++					if (front == 1) {
++						const auto& b = queue.front();
++						const auto& e = b.ordered[at];
++						if (e.kind == CommandKind::Bc5Counter) {
++							const auto& w = b.state.bc5_counter_commands[e.index];
++							char        who[256];
++							Sb454Writer(w.counter, who, sizeof(who));
++							std::snprintf(buf, sizeof(buf), ", at counter %u (reads 0x%" PRIx64 ", compare %u, reference 0x%" PRIx64 "), writers%s", w.counter,
++							              Bc5ReadCounter(w.counter, w.access), w.compare, w.value, who);
++							text += buf;
++						} else {
++							text += ", at an address wait";
++						}
++					}
++				}
++				c = Sb454Queue {};
++			}
++		}
++		if (!line) continue;
++		uint64_t zero = 0, back = 0, pages = 0;
++		{
++			std::scoped_lock lock(g_bc5_amm_mutex);
++			zero = g_bc5_journal_zero, back = g_bc5_journal_back, pages = g_bc5_amm_pages.size();
++		}
++		uint64_t n = 0, bytes = 0, sum = 0, max = 0, busy = 0, failed = 0;
++		uint32_t in_flight = 0;
++		{
++			auto&            r = Sb454ReadStats();
++			std::scoped_lock lock(r.mu);
++			const auto       t1 = std::chrono::steady_clock::now();
++			if (r.in_flight != 0 && t1 > r.busy_t0) r.busy_ns += Sb454Ns(t1 - r.busy_t0), r.busy_t0 = t1;
++			n = r.n, bytes = r.bytes, sum = r.sum_ns, max = r.max_ns, busy = r.busy_ns, failed = r.failed, in_flight = r.in_flight;
++			r.n = r.bytes = r.sum_ns = r.max_ns = r.busy_ns = r.failed = 0;
++		}
++		const double window = static_cast<double>(Sb454Ns(now - last)) / 1e9;
++		std::fprintf(stderr, "[bc5] exp 0454 (tag sb454): %.0f s after the first submit, last %.1f s: %" PRIu64 " reads, %.1f MiB (%.1f MiB/s), %.1f ms avg %.0f max, a read outstanding %.0f %%, %u now, %" PRIu64
++		             " failed or empty; PRT: +%" PRIu64 " backings, +%" PRIu64 " zero ranges, %.1f MiB backed%s\n",
++		             static_cast<double>(Sb454Ns(now - start)) / 1e9, window, n, static_cast<double>(bytes) / 1048576.0, static_cast<double>(bytes) / 1048576.0 / window,
++		             n != 0 ? static_cast<double>(sum) / 1e6 / static_cast<double>(n) : 0.0, static_cast<double>(max) / 1e6, static_cast<double>(busy) / 1e7 / window, in_flight, failed,
++		             back - back0, zero - zero0, static_cast<double>(pages * AMM_PAGE_SIZE) / 1048576.0, text.c_str());
++		last = now, zero0 = zero, back0 = back;
++	}
++}
++static void Sb454Start() {
++	static std::once_flag once;
++	std::call_once(once, [] { std::thread(Sb454Thread).detach(); });
++}
++#endif
++
+ // ---- the recorders ----
+ static bool Bc5AppendCounterRecord(void* command_buffer, CommandBufferState::Bc5CounterCommand command) {
+ 	const auto            cb = reinterpret_cast<uint64_t>(command_buffer);
+--- a/src/libs/libAmpr.cpp
++++ b/src/libs/libAmpr.cpp
+@@ -133,6 +133,16 @@
+ 	}
+ 
+ namespace Libs {
++
++#ifndef BC5_LEAN // exp 0454 (tag sb454): counters kept by memory.cpp and gpuResourceManager.cpp
++namespace LibKernel::Memory {
++void Bc5AmmSplitStart454();
++void Bc5AmmSplitTake454(uint64_t* lock_ns, uint64_t* notify_ns, uint64_t* notify_n);
++} // namespace LibKernel::Memory
++namespace Graphics {
++void Bc5UnmapCounts454(uint64_t* queued, uint64_t* waited, uint64_t* done, uint64_t* late_max_ns);
++} // namespace Graphics
++#endif
+ 
+ namespace AprShared {
+ 
+@@ -2487,6 +2497,30 @@
+ 	uint32_t s_idle = 0, s_wait = 0, s_run = 0; // one sample a second of the queue's front
+ };
+ static std::array<Sb454Queue, APR_QUEUES> g_sb454_q {};
++struct Sb454Kind { // AMM commands of one kind since the last line
++	uint64_t n = 0, total_ns = 0, max_ns = 0, lock_ns = 0, notify_ns = 0, notify_n = 0;
++};
++static std::mutex                g_sb454_kind_mu;
++static std::array<Sb454Kind, 16> g_sb454_kind {};
++struct Sb454Op { // one AMM command from its start to its end: the memory lock, the renderer notices, and the rest
++	const size_t                          kind;
++	const bool                            on = Sb454On();
++	std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
++	explicit Sb454Op(AmmCommandKind k): kind(std::min<size_t>(static_cast<size_t>(k), 15)) {
++		if (on) LibKernel::Memory::Bc5AmmSplitStart454();
++	}
++	~Sb454Op() {
++		if (!on) return;
++		uint64_t lock = 0, notify = 0, n = 0;
++		LibKernel::Memory::Bc5AmmSplitTake454(&lock, &notify, &n);
++		const uint64_t   ns = Sb454Ns(std::chrono::steady_clock::now() - t0);
++		std::scoped_lock guard(g_sb454_kind_mu);
++		auto&            c = g_sb454_kind[kind];
++		c.n++, c.total_ns += ns, c.max_ns = std::max(c.max_ns, ns), c.lock_ns += lock, c.notify_ns += notify, c.notify_n += n;
++	}
++	Sb454Op(const Sb454Op&)            = delete;
++	Sb454Op& operator=(const Sb454Op&) = delete;
++};
+ static void                               Sb454Start(); // beside the counters, below
+ #endif
+ static bool RunOrderedAprCommands(uint64_t command_buffer, const CommandBufferState& state,
+@@ -2645,6 +2679,9 @@
+ 			case CommandKind::AmmMap: {
+ 				const auto& command = state.amm_map_commands[entry.index];
+ 				int         result  = OK;
++#ifndef BC5_LEAN
++				const Sb454Op sb454_op(command.kind); // exp 0454 (tag sb454)
++#endif
+ 				// experiment 0401 series e4: the new kinds, and an unmap while the AMM page table runs
+ 				if (command.kind > AmmCommandKind::Unmap || (command.kind == AmmCommandKind::Unmap && Bc5AmmPagesOn())) {
+ 					result = Bc5ExecuteAmm0401(command);
+@@ -5522,6 +5559,26 @@
+ 		             static_cast<double>(Sb454Ns(now - start)) / 1e9, window, n, static_cast<double>(bytes) / 1048576.0, static_cast<double>(bytes) / 1048576.0 / window,
+ 		             n != 0 ? static_cast<double>(sum) / 1e6 / static_cast<double>(n) : 0.0, static_cast<double>(max) / 1e6, static_cast<double>(busy) / 1e7 / window, in_flight, failed,
+ 		             back - back0, zero - zero0, static_cast<double>(pages * AMM_PAGE_SIZE) / 1048576.0, text.c_str());
++		std::array<Sb454Kind, 16> kinds;
++		{
++			std::scoped_lock lock(g_sb454_kind_mu);
++			kinds        = g_sb454_kind;
++			g_sb454_kind = {};
++		}
++		text.clear();
++		for (size_t k = 0; k < kinds.size(); k++) {
++			const auto& c = kinds[k];
++			if (c.n == 0) continue;
++			const double d = 1e6 * static_cast<double>(c.n);
++			std::snprintf(buf, sizeof(buf), "; %s %" PRIu64 ": %.3f ms avg %.1f max = lock %.3f + notice %.3f (%" PRIu64 " notices) + rest %.3f", Bc5AmmKindName(static_cast<AmmCommandKind>(k)), c.n,
++			              static_cast<double>(c.total_ns) / d, static_cast<double>(c.max_ns) / 1e6, static_cast<double>(c.lock_ns) / d, static_cast<double>(c.notify_ns) / d, c.notify_n,
++			              (static_cast<double>(c.total_ns) - static_cast<double>(c.lock_ns) - static_cast<double>(c.notify_ns)) / d);
++			text += buf;
++		}
++		uint64_t queued = 0, waited = 0, done = 0, late = 0;
++		Graphics::Bc5UnmapCounts454(&queued, &waited, &done, &late);
++		std::fprintf(stderr, "[bc5] exp 0454 (tag sb454): AMM commands, last %.1f s%s; all unmap notices so far: %" PRIu64 " queued (%" PRIu64 " done, at most %.1f ms late since the last line), %" PRIu64 " waited for\n",
++		             window, text.empty() ? "; none" : text.c_str(), queued, done, static_cast<double>(late) / 1e6, waited);
+ 		last = now, zero0 = zero, back0 = back;
+ 	}
+ }
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -153,6 +153,39 @@
+ 	}
+ }
+ 
++#ifndef BC5_LEAN // exp 0454 (tag sb454), read-only: where one AMM command's time goes, on the thread that runs it
++struct Sb454Split {
++	bool     on      = false;
++	uint64_t lock_ns = 0, notify_ns = 0, notify_n = 0;
++};
++static thread_local Sb454Split g_sb454_split;
++static uint64_t Sb454Now() {
++	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++void Bc5AmmSplitStart454() {
++	g_sb454_split = Sb454Split {true};
++}
++void Bc5AmmSplitTake454(uint64_t* lock_ns, uint64_t* notify_ns, uint64_t* notify_n) {
++	*lock_ns = g_sb454_split.lock_ns, *notify_ns = g_sb454_split.notify_ns, *notify_n = g_sb454_split.notify_n;
++	g_sb454_split.on = false;
++}
++struct Sb454MemLock { // the counted lock, with the wait added to the thread's split
++	uint64_t                                          t0;
++	bc5::load_stat::CountedLock<std::recursive_mutex> lock;
++	Sb454MemLock(std::recursive_mutex& m, unsigned cause): t0(g_sb454_split.on ? Sb454Now() : 0), lock(m, cause) {
++		if (t0 != 0) g_sb454_split.lock_ns += Sb454Now() - t0;
++	}
++};
++struct Sb454Notify { // the call into the renderer's resource manager
++	uint64_t t0 = g_sb454_split.on ? Sb454Now() : 0;
++	~Sb454Notify() {
++		if (t0 != 0) g_sb454_split.notify_ns += Sb454Now() - t0, g_sb454_split.notify_n++;
++	}
++};
++#else
++using Sb454MemLock = bc5::load_stat::CountedLock<std::recursive_mutex>;
++#endif
++
+ static Graphics::GpuResourceManager& GetGpuResources() {
+ 	EXIT_IF(g_gpu_resources == nullptr);
+ 	return *g_gpu_resources;
+@@ -167,6 +200,9 @@
+ 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+ 		return;
+ 	}
++#ifndef BC5_LEAN
++	const Sb454Notify sb454; // exp 0454 (tag sb454)
++#endif
+ 	GetGpuResources().MapMemory(vaddr, size);
+ }
+ 
+@@ -174,6 +210,9 @@
+ 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+ 		return;
+ 	}
++#ifndef BC5_LEAN
++	const Sb454Notify sb454; // exp 0454 (tag sb454)
++#endif
+ 	GetGpuResources().UnmapMemory(vaddr, size);
+ }
+ 
+@@ -5667,7 +5706,7 @@
+ int KYTY_SYSV_ABI KernelSetVirtualRangeName(const void* addr, uint64_t len, const char* name) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	auto vaddr = reinterpret_cast<uint64_t>(addr);
+ 
+@@ -5839,7 +5878,7 @@
+ static int Bc5Ff_KernelMunmap(uint64_t vaddr, size_t len) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	LOGF("\t start = 0x%016" PRIx64 "\n"
+ 	     "\t len   = 0x%016" PRIx64 "\n",
+@@ -6325,7 +6364,7 @@
+                                         int64_t direct_memory_start, size_t alignment) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	if (addr == nullptr) {
+ 		return KERNEL_ERROR_EFAULT;
+@@ -6515,7 +6554,7 @@
+                                          int64_t direct_memory_start, size_t alignment) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	LOGF("\t type = %d\n", type);
+ 
+@@ -6823,7 +6862,7 @@
+ static int Bc5Ff_KernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	const auto in_addr = (addr != nullptr ? reinterpret_cast<uint64_t>(*addr) : 0);
+ 
+@@ -7561,7 +7600,7 @@
+ static int Bc5Ff_KernelMprotect(const void* addr, size_t len, int prot) {
+ 	PRINT_NAME();
+ 
+-	bc5::load_stat::CountedLock<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
++	Sb454MemLock memory_operation_lock(g_memory_operation_mutex, bc5::load_stat::kMemLockWait); // exp 0415 (ls415): a lock_guard with the wait counted
+ 
+ 	auto vaddr = reinterpret_cast<uint64_t>(addr);
+ 
